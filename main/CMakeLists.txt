@@ -4,6 +4,7 @@ idf_component_register(
          "chat_net.c"
          "chat_relay.c"
          "../assets/fonts/app_font_tc16.c"
+         "../assets/avatar/avatar_img.c"
     INCLUDE_DIRS "."
     REQUIRES bsp esp_event esp_netif esp_wifi nvs_flash esp_http_client esp_http_server
              esp-tls mbedtls esp_timer esp_hw_support

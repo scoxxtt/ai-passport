@@ -7,6 +7,7 @@
 //
 // 按鍵回呼跑在 esp_timer task，只設旗標、丟事件；錄音、連網都在 app task。
 #include "bsp_audio.h"
+#include "bsp_battery.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_i2c.h"
@@ -98,9 +99,10 @@ static void volume_task(void *arg)
 
 // ---- 對講回呼 ----
 static void cb_seconds(int sec) { chat_ui_set_seconds(sec); }
-static void cb_thinking(void) { chat_ui_set_state(CHAT_UI_THINKING, "Gemini 思考中…"); }
+static void cb_thinking(void) { chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static void cb_text(const char *t) { chat_ui_set_answer(t); }
 static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
+static void cb_level(int lv) { chat_ui_set_level(lv); }
 
 static void show_idle(void)
 {
@@ -130,6 +132,7 @@ static void do_talk(void)
         .on_thinking = cb_thinking,
         .on_text = cb_text,
         .on_speaking = cb_speaking,
+        .on_level = cb_level,
         .error = err,
         .error_cap = sizeof(err),
     };
@@ -160,6 +163,46 @@ static void do_setup(void)
     show_idle();
     xQueueReset(s_queue);
     s_busy = false;
+}
+
+// ---- 電量 ----
+// 電量計（CW2017）只給電量 % 和電壓，硬體沒有「正在充電」的訊號，所以用電壓變化來猜：
+// 插上充電線時電池電壓會往上跳，拔掉時會往下掉；電量 % 一直往上升也代表在充電。
+// 講話／播放時喇叭耗電會讓電壓下降，這段期間不判斷。
+#define BATT_POLL_MS   4000
+#define BATT_JUMP_MV   60
+
+static void battery_task(void *arg)
+{
+    (void)arg;
+    bool ok = bsp_battery_init() == ESP_OK;
+    bool charging = false;
+    int low_mv = 0, high_mv = 0, base_soc = -1, last_soc = -1;
+    for (;;) {
+        int soc = ok ? bsp_battery_soc() : -1;
+        int mv = ok ? bsp_battery_mv() : -1;
+        if (soc >= 0 && mv > 0 && !s_busy) {
+            if (!low_mv) { low_mv = high_mv = mv; base_soc = soc; }
+            if (!charging) {
+                if (mv < low_mv) low_mv = mv;
+                if (soc < base_soc) base_soc = soc;
+                if (mv >= low_mv + BATT_JUMP_MV || soc >= base_soc + 2) {
+                    charging = true;
+                    high_mv = mv;
+                }
+            } else {
+                if (mv > high_mv) high_mv = mv;
+                if (mv <= high_mv - BATT_JUMP_MV) {
+                    charging = false;
+                    low_mv = mv;
+                    base_soc = soc;
+                }
+            }
+        }
+        if (soc >= 0) last_soc = soc;
+        chat_ui_set_battery(last_soc, charging);
+        vTaskDelay(pdMS_TO_TICKS(BATT_POLL_MS));
+    }
 }
 
 static void app_task(void *arg)
@@ -232,4 +275,5 @@ void app_main(void)
     if (bsp_button_init(on_key, NULL) != ESP_OK) ESP_LOGE(TAG, "button init failed");
     // 錄音迴圈 + HTTPS 需要較大的堆疊
     xTaskCreate(app_task, "chat_app", 8192, NULL, 4, NULL);
+    xTaskCreate(battery_task, "chat_batt", 3072, NULL, 2, NULL);
 }

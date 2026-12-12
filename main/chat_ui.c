@@ -1,11 +1,14 @@
-// main/chat_ui.c —— Gemini 對講工牌的畫面（240×320 直式）。
+// main/chat_ui.c —— 對講工牌的畫面（240×320 直式）。
 //
 // 版面（由上到下）：
-//   頂列     Wi-Fi 狀態 ……………… 音量
-//   狀態圓   依狀態變色：待機灰綠 / 錄音紅 / 思考琥珀 / 播放綠 / 錯誤暗紅
-//   狀態字   「按住 OK 說話」「錄音中 3 秒」…
-//   回答卡   Gemini 的回答（繁中，自動換行）
+//   頂列     Wi-Fi …… 音量 …… 電量（充電時顯示閃電）
+//   頭像     140×140 卡通頭像：待機會眨眼，說話時嘴巴跟著音量開合
+//   狀態字   「按住 OK 說話」「錄音中 3 秒」…，顏色代表狀態
+//   回答卡   AI 的回答（太長時會自動慢慢往下捲）
 //   底列     裝置 ID（要填進 Cloudflare 的 DEVICE_IDS）
+//
+// 頭像圖檔由 tools/avatar/make_avatar.py 產生（assets/avatar/avatar_img.c）：
+// 基本圖整張，閉眼、嘴巴只存不同的那一小塊，疊在上面換，重畫範圍很小。
 #include "chat_ui.h"
 
 #include "bsp_display.h"
@@ -14,9 +17,17 @@
 #include <string.h>
 
 LV_FONT_DECLARE(app_font_tc16);
+LV_IMAGE_DECLARE(avatar_base);
+LV_IMAGE_DECLARE(avatar_eyes_open);
+LV_IMAGE_DECLARE(avatar_eyes_closed);
+LV_IMAGE_DECLARE(avatar_mouth_closed);
+LV_IMAGE_DECLARE(avatar_mouth_half);
+LV_IMAGE_DECLARE(avatar_mouth_open);
+extern const int avatar_eyes_xy[2];
+extern const int avatar_mouth_xy[2];
 
-#define COL_BG       0x0B0F14
-#define COL_CARD     0x161D26
+#define COL_BG       0x0E1731   // 跟頭像背景同色，看起來是一體的
+#define COL_CARD     0x18233F
 #define COL_INK      0xE8EEF2
 #define COL_DIM      0x7D8A96
 #define COL_IDLE     0x3FA97A
@@ -26,7 +37,10 @@ LV_FONT_DECLARE(app_font_tc16);
 #define COL_ERROR    0x9C3A3A
 #define COL_OFFLINE  0x55606B
 
-#define ORB_SIZE 64
+#define AVATAR_SIZE  140
+#define AVATAR_Y     28
+#define CARD_Y       194
+#define CARD_H       120
 
 static lv_font_t s_font;          // 繁中字型 + Montserrat 備援（符號、英數）
 static bool s_font_ready;
@@ -35,11 +49,18 @@ static char s_device_id[24];
 static lv_obj_t *s_scr;
 static lv_obj_t *s_wifi;
 static lv_obj_t *s_volume;
-static lv_obj_t *s_orb;
-static lv_obj_t *s_orb_icon;
+static lv_obj_t *s_battery;
+static lv_obj_t *s_eyes;
+static lv_obj_t *s_mouth;
 static lv_obj_t *s_status;
 static lv_obj_t *s_answer;
-static lv_anim_t s_pulse;
+static lv_obj_t *s_card;
+static lv_timer_t *s_face_timer;
+static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
+static int s_blink_left;          // 還要閉眼幾格
+static int s_blink_wait = 40;     // 距離下次眨眼幾格
+static int s_battery_soc = -1;
+static bool s_charging;
 static chat_ui_state_t s_state = CHAT_UI_OFFLINE;
 static bool s_wifi_ok;
 static int s_volume_pct = 70;
@@ -63,10 +84,11 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
 // 先把舊畫面的指標清掉（新畫面載入後才刪舊畫面，不刪正在顯示的 screen）。
 static lv_obj_t *detach_screen(void)
 {
-    if (s_orb) lv_anim_delete(s_orb, NULL);
+    if (s_face_timer) { lv_timer_delete(s_face_timer); s_face_timer = NULL; }
+    if (s_card) lv_anim_delete(s_card, NULL);
     lv_obj_t *old = s_scr;
     s_scr = NULL;
-    s_wifi = s_volume = s_orb = s_orb_icon = s_status = s_answer = NULL;
+    s_wifi = s_volume = s_battery = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     return old;
 }
 
@@ -83,11 +105,6 @@ static lv_obj_t *new_screen(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     return scr;
-}
-
-static void pulse_cb(void *obj, int32_t v)
-{
-    lv_obj_set_style_shadow_width(obj, v, 0);
 }
 
 static uint32_t state_color(chat_ui_state_t st)
@@ -116,32 +133,83 @@ static const char *state_icon(chat_ui_state_t st)
 
 static void apply_state(void)
 {
-    if (!s_orb) return;
-    uint32_t c = state_color(s_state);
-    lv_obj_set_style_bg_color(s_orb, lv_color_hex(c), 0);
-    lv_obj_set_style_shadow_color(s_orb, lv_color_hex(c), 0);
-    lv_label_set_text(s_orb_icon, state_icon(s_state));
+    if (!s_status) return;
+    lv_obj_set_style_text_color(s_status, lv_color_hex(s_state == CHAT_UI_IDLE ? COL_INK : state_color(s_state)), 0);
+}
 
-    lv_anim_delete(s_orb, pulse_cb);
-    lv_obj_set_style_shadow_width(s_orb, 0, 0);
-    if (s_state == CHAT_UI_RECORDING || s_state == CHAT_UI_THINKING || s_state == CHAT_UI_SPEAKING) {
-        lv_anim_init(&s_pulse);
-        lv_anim_set_var(&s_pulse, s_orb);
-        lv_anim_set_exec_cb(&s_pulse, pulse_cb);
-        lv_anim_set_values(&s_pulse, 4, 24);
-        lv_anim_set_duration(&s_pulse, s_state == CHAT_UI_THINKING ? 450 : 700);
-        lv_anim_set_playback_duration(&s_pulse, s_state == CHAT_UI_THINKING ? 450 : 700);
-        lv_anim_set_repeat_count(&s_pulse, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_start(&s_pulse);
+// 每 60ms 一次：眨眼、對嘴
+static void face_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_eyes || !s_mouth) return;
+
+    // 眨眼：隨機 2.5～5 秒一次，閉 2 格（約 120ms）；思考中眨得比較慢
+    if (s_blink_left > 0) {
+        if (--s_blink_left == 0) lv_image_set_src(s_eyes, &avatar_eyes_open);
+    } else if (--s_blink_wait <= 0) {
+        s_blink_left = s_state == CHAT_UI_THINKING ? 5 : 2;
+        s_blink_wait = 40 + (int)(lv_rand(0, 40));
+        lv_image_set_src(s_eyes, &avatar_eyes_closed);
     }
+
+    // 嘴巴：只有在念回答時才動
+    const void *m = &avatar_mouth_closed;
+    if (s_state == CHAT_UI_SPEAKING) {
+        int lv = s_level;
+        if (lv >= 30) m = &avatar_mouth_open;
+        else if (lv >= 8) m = &avatar_mouth_half;
+    }
+    if (lv_image_get_src(s_mouth) != m) lv_image_set_src(s_mouth, m);
+}
+
+// 回答太長時，慢慢把卡片往下捲到底
+static void card_scroll_cb(void *obj, int32_t v)
+{
+    lv_obj_scroll_to_y(obj, v, LV_ANIM_OFF);
+}
+
+static void start_card_scroll(void)
+{
+    if (!s_card || !s_answer) return;
+    lv_anim_delete(s_card, card_scroll_cb);
+    lv_obj_scroll_to_y(s_card, 0, LV_ANIM_OFF);
+    lv_obj_update_layout(s_card);
+    int32_t extra = lv_obj_get_height(s_answer) - (CARD_H - 20);
+    if (extra <= 0) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_card);
+    lv_anim_set_exec_cb(&a, card_scroll_cb);
+    lv_anim_set_values(&a, 0, extra);
+    lv_anim_set_delay(&a, 2500);
+    lv_anim_set_duration(&a, (uint32_t)extra * 120);   // 大約跟念的速度差不多
+    lv_anim_start(&a);
+}
+
+static const char *battery_symbol(int soc)
+{
+    if (soc >= 85) return LV_SYMBOL_BATTERY_FULL;
+    if (soc >= 60) return LV_SYMBOL_BATTERY_3;
+    if (soc >= 35) return LV_SYMBOL_BATTERY_2;
+    if (soc >= 12) return LV_SYMBOL_BATTERY_1;
+    return LV_SYMBOL_BATTERY_EMPTY;
 }
 
 static void refresh_topbar(void)
 {
     if (!s_wifi) return;
-    lv_label_set_text(s_wifi, s_wifi_ok ? LV_SYMBOL_WIFI " 已連線" : LV_SYMBOL_WIFI " 未連線");
+    lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
     lv_obj_set_style_text_color(s_wifi, lv_color_hex(s_wifi_ok ? COL_IDLE : COL_DIM), 0);
     lv_label_set_text_fmt(s_volume, LV_SYMBOL_VOLUME_MID " %d%%", s_volume_pct);
+    if (s_battery_soc < 0) {
+        lv_label_set_text(s_battery, s_charging ? LV_SYMBOL_CHARGE : "");
+    } else if (s_charging) {
+        lv_label_set_text_fmt(s_battery, LV_SYMBOL_CHARGE " %d%%", s_battery_soc);
+    } else {
+        lv_label_set_text_fmt(s_battery, "%s %d%%", battery_symbol(s_battery_soc), s_battery_soc);
+    }
+    uint32_t bc = s_charging ? COL_IDLE : (s_battery_soc >= 0 && s_battery_soc < 15 ? COL_REC : COL_DIM);
+    lv_obj_set_style_text_color(s_battery, lv_color_hex(bc), 0);
 }
 
 void chat_ui_init(const char *device_id)
@@ -158,34 +226,37 @@ void chat_ui_show_main(void)
     lv_obj_t *old = detach_screen();
     s_scr = new_screen();
 
-    // 頂列
-    s_wifi = label(s_scr, &s_font, COL_DIM);
-    lv_obj_set_pos(s_wifi, 30, 12);
+    // 頂列：Wi-Fi（左）、音量（中）、電量（右）
+    s_wifi = label(s_scr, &lv_font_montserrat_14, COL_DIM);
+    lv_obj_set_pos(s_wifi, 12, 7);
     s_volume = label(s_scr, &lv_font_montserrat_14, COL_DIM);
-    lv_obj_align(s_volume, LV_ALIGN_TOP_RIGHT, -30, 14);
+    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 7);
+    s_battery = label(s_scr, &lv_font_montserrat_14, COL_DIM);
+    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -12, 7);
 
-    // 狀態圓
-    s_orb = lv_obj_create(s_scr);
-    lv_obj_set_size(s_orb, ORB_SIZE, ORB_SIZE);
-    lv_obj_align(s_orb, LV_ALIGN_TOP_MID, 0, 42);
-    lv_obj_set_style_radius(s_orb, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(s_orb, 0, 0);
-    lv_obj_set_style_shadow_spread(s_orb, 2, 0);
-    lv_obj_set_style_shadow_opa(s_orb, LV_OPA_60, 0);
-    lv_obj_remove_flag(s_orb, LV_OBJ_FLAG_SCROLLABLE);
-    s_orb_icon = label(s_orb, &lv_font_montserrat_20, 0x0B0F14);
-    lv_obj_center(s_orb_icon);
+    // 頭像：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
+    lv_obj_t *face = lv_image_create(s_scr);
+    lv_image_set_src(face, &avatar_base);
+    lv_obj_align(face, LV_ALIGN_TOP_MID, 0, AVATAR_Y);
+    s_eyes = lv_image_create(face);
+    lv_image_set_src(s_eyes, &avatar_eyes_open);
+    lv_obj_set_pos(s_eyes, avatar_eyes_xy[0], avatar_eyes_xy[1]);
+    s_mouth = lv_image_create(face);
+    lv_image_set_src(s_mouth, &avatar_mouth_closed);
+    lv_obj_set_pos(s_mouth, avatar_mouth_xy[0], avatar_mouth_xy[1]);
+    s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
     // 狀態字
     s_status = label(s_scr, &s_font, COL_INK);
-    lv_obj_set_width(s_status, 200);
+    lv_obj_set_width(s_status, 220);
     lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, 116);
+    lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, AVATAR_Y + AVATAR_SIZE + 4);
 
     // 回答卡
     lv_obj_t *card = lv_obj_create(s_scr);
-    lv_obj_set_size(card, 220, 150);
-    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 142);
+    s_card = card;
+    lv_obj_set_size(card, 224, CARD_H);
+    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, CARD_Y);
     lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
     lv_obj_set_style_border_width(card, 0, 0);
     lv_obj_set_style_radius(card, 14, 0);
@@ -195,12 +266,7 @@ void chat_ui_show_main(void)
     lv_obj_set_width(s_answer, 200);
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_answer, 2, 0);
-    lv_label_set_text(s_answer, "按住 OK 問我任何問題，放開就送出。上下鍵調整音量。");
-
-    // 底列：裝置 ID
-    lv_obj_t *id = label(s_scr, &lv_font_montserrat_14, COL_DIM);
-    lv_label_set_text_fmt(id, "ID %s", s_device_id);
-    lv_obj_align(id, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_label_set_text_fmt(s_answer, "按住 OK 問我任何問題，放開就送出。上下鍵調整音量。\nID %s", s_device_id);
 
     refresh_topbar();
     lv_label_set_text(s_status, "");
@@ -223,7 +289,7 @@ void chat_ui_set_answer(const char *text)
     if (!bsp_lvgl_lock(500)) return;
     if (s_answer) {
         lv_label_set_text(s_answer, text ? text : "");
-        lv_obj_scroll_to_y(lv_obj_get_parent(s_answer), 0, LV_ANIM_OFF);
+        start_card_scroll();
     }
     bsp_lvgl_unlock();
 }
@@ -292,5 +358,19 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
     lv_obj_align(id, LV_ALIGN_BOTTOM_MID, 0, -4);
 
     load_screen(old);
+    bsp_lvgl_unlock();
+}
+
+void chat_ui_set_level(int level)
+{
+    s_level = level;   // 不拿鎖：畫面 timer 自己會來讀
+}
+
+void chat_ui_set_battery(int soc, bool charging)
+{
+    if (!bsp_lvgl_lock(200)) return;
+    s_battery_soc = soc;
+    s_charging = charging;
+    refresh_topbar();
     bsp_lvgl_unlock();
 }
