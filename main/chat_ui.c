@@ -26,16 +26,81 @@ LV_IMAGE_DECLARE(avatar_mouth_open);
 extern const int avatar_eyes_xy[2];
 extern const int avatar_mouth_xy[2];
 
-#define COL_BG       0x0E1731   // 跟頭像背景同色，看起來是一體的
-#define COL_CARD     0x18233F
-#define COL_INK      0xE8EEF2
-#define COL_DIM      0x7D8A96
-#define COL_IDLE     0x3FA97A
-#define COL_REC      0xE5484D
-#define COL_THINK    0xF0A63A
-#define COL_SPEAK    0x46C2F0
-#define COL_ERROR    0x9C3A3A
-#define COL_OFFLINE  0x55606B
+// ---- 主題 ----
+// 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
+// 經典：原本的深藍圓角風格。
+typedef struct {
+    uint32_t bg, card, ink, dim;
+    uint32_t idle, rec, think, speak, error, offline;
+    uint32_t title;       // 頁面標題
+    uint32_t accent;      // 回答卡左側色條、頂列分隔線
+    uint32_t frame;       // 頭像外框（0 = 不畫）
+    uint32_t sel_bg, sel_ink, value;   // 選單：選中列底色／字色、設定值字色
+    uint8_t radius;
+    bool cyber;
+} theme_t;
+
+static const theme_t THEMES[] = {
+    {   // 賽博
+        .bg = 0x05060A, .card = 0x0E1018, .ink = 0xE6F9FF, .dim = 0x4F6A75,
+        .idle = 0xFCEE0A, .rec = 0xFF2A6D, .think = 0xFCEE0A, .speak = 0x00F0FF,
+        .error = 0xFF2A6D, .offline = 0x4F6A75,
+        .title = 0xFF2A6D, .accent = 0xFCEE0A, .frame = 0x00F0FF,
+        .sel_bg = 0xFCEE0A, .sel_ink = 0x05060A, .value = 0x00F0FF,
+        .radius = 0, .cyber = true,
+    },
+    {   // 經典
+        .bg = 0x0E1731, .card = 0x18233F, .ink = 0xE8EEF2, .dim = 0x7D8A96,
+        .idle = 0x3FA97A, .rec = 0xE5484D, .think = 0xF0A63A, .speak = 0x46C2F0,
+        .error = 0x9C3A3A, .offline = 0x55606B,
+        .title = 0x46C2F0, .accent = 0, .frame = 0,
+        .sel_bg = 0x46C2F0, .sel_ink = 0x0B0F14, .value = 0xF0A63A,
+        .radius = 14, .cyber = false,
+    },
+};
+static const theme_t *s_th = &THEMES[0];
+
+#define COL_BG       (s_th->bg)
+#define COL_CARD     (s_th->card)
+#define COL_INK      (s_th->ink)
+#define COL_DIM      (s_th->dim)
+#define COL_IDLE     (s_th->idle)
+#define COL_REC      (s_th->rec)
+#define COL_THINK    (s_th->think)
+#define COL_SPEAK    (s_th->speak)
+#define COL_ERROR    (s_th->error)
+#define COL_OFFLINE  (s_th->offline)
+
+void chat_ui_set_theme(int theme)
+{
+    s_th = &THEMES[(theme >= 0 && theme < (int)(sizeof(THEMES) / sizeof(THEMES[0]))) ? theme : 0];
+}
+
+// 卡片／方塊的共用樣式：賽博＝直角＋左側黃條，經典＝圓角無框
+static void style_card(lv_obj_t *o)
+{
+    lv_obj_set_style_bg_color(o, lv_color_hex(COL_CARD), 0);
+    lv_obj_set_style_radius(o, s_th->radius, 0);
+    if (s_th->accent) {
+        lv_obj_set_style_border_color(o, lv_color_hex(s_th->accent), 0);
+        lv_obj_set_style_border_width(o, 3, 0);
+        lv_obj_set_style_border_side(o, LV_BORDER_SIDE_LEFT, 0);
+    } else {
+        lv_obj_set_style_border_width(o, 0, 0);
+    }
+}
+
+// 細線（分隔線、裝飾）
+static void hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
+{
+    lv_obj_t *l = lv_obj_create(parent);
+    lv_obj_remove_style_all(l);
+    lv_obj_set_size(l, w, h);
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_style_bg_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(l, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+}
 
 #define AVATAR_SIZE  140
 #define AVATAR_Y     28
@@ -134,7 +199,8 @@ static const char *state_icon(chat_ui_state_t st)
 static void apply_state(void)
 {
     if (!s_status) return;
-    lv_obj_set_style_text_color(s_status, lv_color_hex(s_state == CHAT_UI_IDLE ? COL_INK : state_color(s_state)), 0);
+    uint32_t c = s_state == CHAT_UI_IDLE ? (s_th->cyber ? COL_IDLE : COL_INK) : state_color(s_state);
+    lv_obj_set_style_text_color(s_status, lv_color_hex(c), 0);
 }
 
 // 每 60ms 一次：眨眼、對嘴
@@ -199,7 +265,7 @@ static void refresh_topbar(void)
 {
     if (!s_wifi) return;
     lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
-    lv_obj_set_style_text_color(s_wifi, lv_color_hex(s_wifi_ok ? COL_IDLE : COL_DIM), 0);
+    lv_obj_set_style_text_color(s_wifi, lv_color_hex(s_wifi_ok ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : COL_DIM), 0);
     lv_label_set_text_fmt(s_volume, LV_SYMBOL_VOLUME_MID " %d%%", s_volume_pct);
     if (s_battery_soc < 0) {
         lv_label_set_text(s_battery, s_charging ? LV_SYMBOL_CHARGE : "");
@@ -208,7 +274,7 @@ static void refresh_topbar(void)
     } else {
         lv_label_set_text_fmt(s_battery, "%s %d%%", battery_symbol(s_battery_soc), s_battery_soc);
     }
-    uint32_t bc = s_charging ? COL_IDLE : (s_battery_soc >= 0 && s_battery_soc < 15 ? COL_REC : COL_DIM);
+    uint32_t bc = s_charging ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : (s_battery_soc >= 0 && s_battery_soc < 15 ? COL_REC : COL_DIM);
     lv_obj_set_style_text_color(s_battery, lv_color_hex(bc), 0);
 }
 
@@ -234,6 +300,24 @@ void chat_ui_show_main(void)
     s_battery = label(s_scr, &lv_font_montserrat_14, COL_DIM);
     lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -12, 7);
 
+    if (s_th->cyber) {
+        // 頭像外框：青色細框，四角黃色小角標
+        int fx = (240 - AVATAR_SIZE) / 2 - 3, fy = AVATAR_Y - 3, fs = AVATAR_SIZE + 6;
+        lv_obj_t *fr = lv_obj_create(s_scr);
+        lv_obj_remove_style_all(fr);
+        lv_obj_set_size(fr, fs, fs);
+        lv_obj_set_pos(fr, fx, fy);
+        lv_obj_set_style_border_color(fr, lv_color_hex(s_th->frame), 0);
+        lv_obj_set_style_border_width(fr, 1, 0);
+        lv_obj_set_style_border_opa(fr, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(fr, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        const int k = 12;   // 角標長度
+        hline(s_scr, fx - 2, fy - 2, k, 3, s_th->accent);
+        hline(s_scr, fx - 2, fy - 2, 3, k, s_th->accent);
+        hline(s_scr, fx + fs - k + 2, fy + fs - 1, k, 3, s_th->accent);
+        hline(s_scr, fx + fs - 1, fy + fs - k + 2, 3, k, s_th->accent);
+    }
+
     // 頭像：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
     lv_obj_t *face = lv_image_create(s_scr);
     lv_image_set_src(face, &avatar_base);
@@ -257,9 +341,7 @@ void chat_ui_show_main(void)
     s_card = card;
     lv_obj_set_size(card, 224, CARD_H);
     lv_obj_align(card, LV_ALIGN_TOP_MID, 0, CARD_Y);
-    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
-    lv_obj_set_style_border_width(card, 0, 0);
-    lv_obj_set_style_radius(card, 14, 0);
+    style_card(card);
     lv_obj_set_style_pad_all(card, 10, 0);
     lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
     s_answer = label(card, &s_font, COL_INK);
@@ -323,16 +405,14 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
     lv_obj_t *old = detach_screen();
     s_scr = new_screen();
 
-    lv_obj_t *title = label(s_scr, &s_font, COL_SPEAK);
+    lv_obj_t *title = label(s_scr, &s_font, s_th->title);
     lv_label_set_text(title, LV_SYMBOL_WIFI "  設定 Wi-Fi");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 18);
 
     lv_obj_t *card = lv_obj_create(s_scr);
     lv_obj_set_size(card, 220, 196);
     lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 48);
-    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
-    lv_obj_set_style_border_width(card, 0, 0);
-    lv_obj_set_style_radius(card, 14, 0);
+    style_card(card);
     lv_obj_set_style_pad_all(card, 10, 0);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -378,8 +458,8 @@ void chat_ui_set_battery(int soc, bool charging)
 
 // ---- 設定選單 ----
 // 每次變動整個重畫（只有十幾個 label，很快）。上下鍵移動、OK 切換。
-#define MENU_ROW_H  25
-#define MENU_TOP    34
+#define MENU_ROW_H  23
+#define MENU_TOP    32
 
 void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
                        int sel, const char *footer)
@@ -388,25 +468,29 @@ void chat_ui_show_menu(const char *title, int n, const char *const *names, const
     lv_obj_t *old = detach_screen();
     s_scr = new_screen();
 
-    lv_obj_t *t = label(s_scr, &s_font, COL_SPEAK);
+    lv_obj_t *t = label(s_scr, &s_font, s_th->title);
     lv_label_set_text(t, title);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 6);
+    if (s_th->cyber) {
+        hline(s_scr, 0, 28, 240, 1, s_th->frame);
+        hline(s_scr, 0, 27, 46, 3, s_th->accent);
+    }
 
     for (int i = 0; i < n; i++) {
         lv_obj_t *row = lv_obj_create(s_scr);
         lv_obj_set_size(row, 228, MENU_ROW_H - 2);
         lv_obj_set_pos(row, 6, MENU_TOP + i * MENU_ROW_H);
-        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_radius(row, s_th->cyber ? 0 : 8, 0);
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_pad_all(row, 0, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(i == sel ? COL_SPEAK : COL_CARD), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(i == sel ? s_th->sel_bg : COL_CARD), 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        uint32_t ink = i == sel ? 0x0B0F14 : COL_INK;
+        uint32_t ink = i == sel ? s_th->sel_ink : COL_INK;
         lv_obj_t *nm = label(row, &s_font, ink);
         lv_label_set_text(nm, names[i]);
         lv_obj_align(nm, LV_ALIGN_LEFT_MID, 10, 0);
         if (values && values[i] && values[i][0]) {
-            lv_obj_t *v = label(row, &s_font, i == sel ? 0x0B0F14 : COL_THINK);
+            lv_obj_t *v = label(row, &s_font, i == sel ? s_th->sel_ink : s_th->value);
             lv_label_set_text(v, values[i]);
             lv_obj_align(v, LV_ALIGN_RIGHT_MID, -10, 0);
         }

@@ -32,3 +32,6 @@ void chat_ui_show_message(const char *text);
 
 // Wi-Fi 設定畫面
 void chat_ui_show_setup(const char *ap_name, const char *status);
+
+// 畫面主題：0 = 賽博（黑底、黃／青／粉霓虹），1 = 經典（深藍）。下次重畫畫面時生效。
+void chat_ui_set_theme(int theme);

@@ -13,6 +13,7 @@ typedef struct {
 
 static const setting_def_t DEFS[SET_COUNT] = {
     [SET_BRIGHT] = { "亮度", "bri", 3, 5, { "20%", "40%", "60%", "80%", "100%" } },
+    [SET_THEME]  = { "主題", "theme", 0, 2, { "賽博", "經典" } },
     [SET_SCREEN] = { "螢幕關閉", "scr", 1, 4, { "30 秒", "1 分鐘", "3 分鐘", "永不" } },
     [SET_SLEEP]  = { "自動休眠", "slp", 1, 4, { "5 分鐘", "15 分鐘", "30 分鐘", "永不" } },
     [SET_MODE]   = { "對話模式", "mode", 0, 2, { "按住說話", "按一下開始" } },
