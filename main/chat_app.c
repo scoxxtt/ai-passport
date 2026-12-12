@@ -60,6 +60,9 @@ typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
 static QueueHandle_t s_queue;
 static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能調
 static volatile bool s_holding;     // 按住模式：OK 按著；自動模式：對話進行中
+static volatile bool s_log_urgent = true;   // 有新錯誤：紀錄盡快上傳
+static int64_t s_last_log_us;
+static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
 static volatile bool s_busy;        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
 static volatile bool s_up_held;
@@ -137,8 +140,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
             if (ev == BSP_BTN_PRESS) {
                 s_holding = true;
                 if (!s_busy) send_ev(EV_TALK);
+                else s_talk_pending = true;   // 上一輪還在收尾：收完馬上接著錄
             } else if (ev == BSP_BTN_RELEASE) {
                 s_holding = false;
+                s_talk_pending = false;
             }
         }
         return;
@@ -287,6 +292,7 @@ static void do_talk(void)
         return;
     }
     s_busy = true;
+    s_talk_pending = false;
     audio_wake();
     bool tap = settings_tap_mode();
     bool failed = false;
@@ -307,7 +313,10 @@ static void do_talk(void)
     s_audio_used_us = esp_timer_get_time();
     s_last_input_us = esp_timer_get_time();
     xQueueReset(s_queue);   // 對講中多按的事件丟掉
+    bool again = s_talk_pending && s_holding && !tap;
+    s_talk_pending = false;
     s_busy = false;
+    if (again) send_ev(EV_TALK);   // 回答剛結束時就按住了：直接開始下一次錄音
 }
 
 // ---- Wi-Fi 設定 ----
@@ -503,26 +512,28 @@ static void battery_task(void *arg)
 // 不另外開 task（省 8KB 記憶體，設定 Wi-Fi 時記憶體很吃緊），在 app task 的空檔做
 static int64_t s_last_warm_us;
 
-static void warm_check(void)
+static bool warm_due(void)
 {
     int64_t now = esp_timer_get_time();
-    if (now - s_last_warm_us < (int64_t)WARM_EVERY_MS * 1000) return;
+    if (now - s_last_warm_us < (int64_t)WARM_EVERY_MS * 1000) return false;
     s_last_warm_us = now;
-    if (chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF)
-        chat_relay_keep_warm(WARM_IDLE_S);
+    return chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF;
 }
 
 // ---- 遠端除錯：把系統紀錄送上伺服器（開機後第一次、出錯後馬上送，平常 10 分鐘最多一次）----
 #define LOG_UPLOAD_EVERY_US  (10LL * 60 * 1000 * 1000)
-static bool s_log_urgent = true;
-static int64_t s_last_log_us;
 
-static void log_check(void)
+static bool log_due(void)
 {
-    if (!chat_net_connected() || s_busy || s_going_to_sleep) return;
-    if (chat_log_pending() == 0) return;
+    if (!chat_net_connected() || s_busy || s_going_to_sleep) return false;
+    if (chat_log_pending() == 0) return false;
     int64_t now = esp_timer_get_time();
-    if (!s_log_urgent && now - s_last_log_us < LOG_UPLOAD_EVERY_US) return;
+    return s_log_urgent || now - s_last_log_us >= LOG_UPLOAD_EVERY_US;
+}
+
+static void log_upload(void)
+{
+    int64_t now = esp_timer_get_time();
     char *buf = malloc(3100);
     if (!buf) return;
     unsigned mark;
@@ -533,6 +544,30 @@ static void log_check(void)
     }
     s_last_log_us = now;
     free(buf);
+}
+
+// 背景連線工作（保溫、上傳紀錄）另開一個暫時的 task 做，做完就結束、記憶體還回去。
+// 以前放在 app task 裡做：剛好碰上時按確認鍵要等它做完才開始錄音，看起來像「冷卻時間」。
+static volatile bool s_bg_running;
+static volatile bool s_bg_warm, s_bg_log;
+
+static void bg_task(void *arg)
+{
+    if (s_bg_warm) chat_relay_keep_warm(WARM_IDLE_S);
+    if (s_bg_log && !s_busy) log_upload();
+    s_bg_running = false;
+    vTaskDelete(NULL);
+}
+
+static void bg_check(void)
+{
+    if (s_bg_running) return;
+    bool w = warm_due(), l = log_due();
+    if (!w && !l) return;
+    s_bg_warm = w;
+    s_bg_log = l;
+    s_bg_running = true;
+    if (xTaskCreate(bg_task, "chat_bg", 7168, NULL, 3, NULL) != pdPASS) s_bg_running = false;
 }
 
 static void app_task(void *arg)
@@ -572,8 +607,7 @@ static void app_task(void *arg)
             }
         }
         power_check();
-        if (uxQueueMessagesWaiting(s_queue) == 0) warm_check();
-        if (uxQueueMessagesWaiting(s_queue) == 0) log_check();
+        bg_check();
         bool net = chat_net_connected();
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
         offline_ms = net ? 0 : offline_ms + 1000;
