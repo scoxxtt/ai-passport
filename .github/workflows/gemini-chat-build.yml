@@ -28,7 +28,7 @@ jobs:
         with:
           esp_idf_version: v5.5.3
           target: esp32c3
-          command: bash -c 'set -o pipefail; ./tools/validate.sh --firmware 2>&1 | tee build.log'
+          command: ./tools/ci-build.sh
 
       - name: Publish build output to ci-out
         if: always()
