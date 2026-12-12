@@ -48,9 +48,10 @@ const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用�
 一律用台灣慣用的繁體中文口語回答，語氣自然。
 回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列、表情符號或網址。
 如果聽不清楚，就簡短請對方再說一次。
-你可以上網搜尋即時資訊（新聞、天氣、股價、店家、營業時間等），需要最新資料時就先搜尋再回答，不要說你的資料只到某年。
+你可以上網搜尋即時資訊。只要問題牽涉到時事、新聞、天氣、價格、股價、匯率、店家、營業時間、人物近況、比賽結果、產品規格、日期或任何具體數字，一定要先搜尋再回答，不要憑記憶回答，也不要說你的資料只到某年。
 你沒有導航、定位、打電話、設鬧鐘的功能，也不知道使用者在哪裡；需要地點時就問對方在哪一區。
-查不到或不確定的事不要編造，直接說查不到。
+查不到或不確定的事絕對不要編造或猜測，直接說查不到或不確定；寧可少說，也不要說錯。
+如果前面的對話有說錯的地方，以這次查到的資料為準並直接更正。
 你會記得這段對話前面說過的內容，請接著上下文回答。`;
 
 // 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
@@ -356,6 +357,8 @@ function streamAnswer(env, ctx, wavBytes, id) {
         await say("沒聽清楚，可以再說一次嗎？");
       } else {
         let answer = "";
+        // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來
+        await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
           answer = await groqStream(env, heard, hist, say);
         } catch (e) {
@@ -428,8 +431,21 @@ function makeSpeaker(env, write) {
 }
 
 // Groq 串流回答：每湊滿一句（。！？或換行）就交給 onSentence；回傳完整回答
+// 先用大模型（準），額度用完或出錯就自動改用小模型（快）
 async function groqStream(env, heard, hist, onSentence) {
-  const model = env.GROQ_MODEL || "openai/gpt-oss-20b";
+  const main = env.GROQ_MODEL_MAIN || "openai/gpt-oss-120b";
+  const backup = env.GROQ_MODEL || "openai/gpt-oss-20b";
+  const started = { v: false };   // 已經開始講了就不能換模型重講
+  try {
+    return await groqStreamWith(env, main, heard, hist, onSentence, started);
+  } catch (e) {
+    if (started.v || main === backup) throw e;
+    console.log("main model failed, fallback:", String(e.message || e).slice(0, 120));
+    return await groqStreamWith(env, backup, heard, hist, onSentence, started);
+  }
+}
+
+async function groqStreamWith(env, model, heard, hist, onSentence, started) {
   const body = {
     model,
     stream: true,
@@ -439,10 +455,10 @@ async function groqStream(env, heard, hist, onSentence) {
       { role: "user", content: heard },
     ],
     max_completion_tokens: 600,
-    temperature: 0.7,
+    temperature: 0.3,
   };
   if (model.startsWith("openai/gpt-oss")) {
-    body.reasoning_effort = "low";
+    body.reasoning_effort = env.REASONING || "medium";
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
     if (env.WEB_SEARCH !== "0") {
       body.tools = [{ type: "browser_search" }];
@@ -472,9 +488,9 @@ async function groqStream(env, heard, hist, onSentence) {
       if (idx < 0) break;
       const piece = buf.slice(0, idx + 1).trim();
       buf = buf.slice(idx + 1);
-      if (piece) { sentences++; await onSentence(piece); }
+      if (piece) { sentences++; started.v = true; await onSentence(piece); }
     }
-    if (force && buf.trim()) { sentences++; await onSentence(buf.trim()); buf = ""; }
+    if (force && buf.trim()) { sentences++; started.v = true; await onSentence(buf.trim()); buf = ""; }
   };
   for (;;) {
     const { done, value } = await reader.read();
@@ -494,6 +510,7 @@ async function groqStream(env, heard, hist, onSentence) {
   }
   await flush(true);
   if (!full.trim()) throw new Error("empty groq answer");
+  console.log("model", model);
   return full.trim();
 }
 
@@ -525,10 +542,10 @@ async function groqChat(env, heard, hist = []) {
       { role: "user", content: heard },
     ],
     max_completion_tokens: 600,
-    temperature: 0.7,
+    temperature: 0.3,
   };
   if (model.startsWith("openai/gpt-oss")) {
-    body.reasoning_effort = "low";
+    body.reasoning_effort = env.REASONING || "medium";
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
     if (env.WEB_SEARCH !== "0") {
       body.tools = [{ type: "browser_search" }];
