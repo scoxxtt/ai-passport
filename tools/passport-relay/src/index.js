@@ -17,7 +17,7 @@
 //   TTS_PITCH       音高，預設 +25Hz（聽起來比較年輕；+0Hz 是原本的聲音）
 //   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
 //   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
-//   GROQ_MODEL      預設 openai/gpt-oss-120b
+//   GROQ_MODEL      預設 openai/gpt-oss-20b（最快；要更聰明可改 openai/gpt-oss-120b）
 //   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
 //                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
 //   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
@@ -304,7 +304,7 @@ async function groqTranscribe(env, wavBytes) {
 }
 
 async function groqChat(env, heard, hist = []) {
-  const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
+  const model = env.GROQ_MODEL || "openai/gpt-oss-20b";
   const body = {
     model,
     messages: [
