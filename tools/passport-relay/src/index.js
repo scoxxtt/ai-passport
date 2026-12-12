@@ -344,6 +344,8 @@ function streamAnswer(env, ctx, wavBytes, id) {
     const speaker = makeSpeaker(env, (d) => frame("A", d));
     let said = 0;
     const say = async (sentence) => {
+      sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
+      if (!sentence) return;
       if (said === 0) console.log("first sentence", Date.now() - t0, "ms");
       said++;
       await frame("T", enc.encode(sentence));
