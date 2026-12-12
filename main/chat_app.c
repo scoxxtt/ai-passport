@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "v7"
+#define FW_VERSION        "v8"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -63,7 +63,8 @@ static volatile bool s_holding;     // 按住模式：OK 按著；自動模式�
 static volatile bool s_log_urgent = true;   // 有新錯誤：紀錄盡快上傳
 static int64_t s_last_log_us;
 static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
-static volatile bool s_busy;        // 正在對話 / 設定 Wi-Fi
+static volatile bool s_busy;
+static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
 static volatile bool s_up_held;
 static volatile bool s_menu_open;
@@ -102,6 +103,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 {
     (void)user;
     if (s_going_to_sleep) return;
+    if (s_wake_guard) {   // 叫醒用的那一下不算：等放開之後才開始處理按鍵
+        if (ev == BSP_BTN_RELEASE || esp_timer_get_time() > 3000000) s_wake_guard = false;
+        return;
+    }
     if (btn == BSP_BTN_DOWN) {
         if (ev == BSP_BTN_PRESS) s_down_held = true;
         else if (ev == BSP_BTN_RELEASE) s_down_held = false;
@@ -350,6 +355,8 @@ enum { MENU_WIFI = SET_COUNT, MENU_INFO, MENU_EXIT, MENU_ROWS };
 static int s_menu_sel;
 static int64_t s_menu_used_us;
 static int s_battery_soc = -1;
+// 休眠前記下電量：醒來時電量計要重新計算，前幾秒～幾分鐘會讀到 0%，這段期間先顯示睡前的值
+static RTC_DATA_ATTR int s_soc_before_sleep = -1;
 
 static void menu_draw(void)
 {
@@ -426,6 +433,7 @@ static void enter_deep_sleep(void)
     // 等手離開按鍵，免得一睡下去就被叫醒
     for (int i = 0; i < 40 && s_down_held; i++) vTaskDelay(pdMS_TO_TICKS(50));
 
+    s_soc_before_sleep = s_battery_soc;
     esp_wifi_stop();
     int level = 0;
     if (bsp_button_prepare_deep_sleep(&level) != ESP_OK) esp_restart();
@@ -498,7 +506,13 @@ static void battery_task(void *arg)
                 }
             }
         }
-        if (soc >= 0) s_battery_soc = soc;
+        // 電量計剛啟動（休眠醒來）時會先報 0%，但電壓明明還很高：這種讀數不採用
+        bool soc_bogus = soc == 0 && mv >= 3500;
+        if (soc_bogus) {
+            if (s_battery_soc < 0 && s_soc_before_sleep >= 0) s_battery_soc = s_soc_before_sleep;
+        } else if (soc >= 0) {
+            s_battery_soc = soc;
+        }
         chat_ui_set_battery(s_battery_soc, charging);
         vTaskDelay(pdMS_TO_TICKS(BATT_POLL_MS));
     }
@@ -634,6 +648,7 @@ void app_main(void)
         return;
     }
     if (chat_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");   // 也負責初始化 NVS
+    s_wake_guard = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
     settings_load();
     screen_set(SCR_ON);
     chat_net_device_id(s_id, sizeof(s_id));
