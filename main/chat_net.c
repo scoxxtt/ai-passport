@@ -62,6 +62,7 @@ static int s_scan_count;
 
 // 設定網頁 → setup 迴圈
 static SemaphoreHandle_t s_submit;
+static volatile bool s_cancel;          // 設定模式中按 OK 取消
 static char s_new_ssid[33];
 static char s_new_pass[65];
 static bool s_new_use_saved;
@@ -596,9 +597,21 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
 
     if (on_ready) on_ready(ap_name);
     xSemaphoreTake(s_submit, 0);
+    s_cancel = false;
 
     for (;;) {
         xSemaphoreTake(s_submit, portMAX_DELAY);
+        if (s_cancel) {
+            // 取消：關熱點，回到背景自動連已儲存的網路
+            s_cancel = false;
+            httpd_stop(server);
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            s_fail_count = 0;
+            s_auto = true;
+            s_in_setup = false;
+            xSemaphoreGive(s_wifi_lock);
+            return ESP_ERR_TIMEOUT;
+        }
         if (on_status) on_status("正在連線…");
         vTaskDelay(pdMS_TO_TICKS(500));  // 讓網頁回應先送出去
 
@@ -633,4 +646,11 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
                  s_new_ssid);
         if (on_status) on_status("連不上，請檢查密碼或確認是 2.4GHz 網路，再到網頁重試");
     }
+}
+
+void chat_net_cancel_setup(void)
+{
+    if (!s_in_setup || s_saved_count == 0) return;   // 沒有任何已儲存網路時不能取消
+    s_cancel = true;
+    xSemaphoreGive(s_submit);
 }

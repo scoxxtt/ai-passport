@@ -29,3 +29,6 @@ bool chat_net_connected(void);
 esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
                              void (*on_ready)(const char *ap_name),
                              chat_net_status_cb_t on_status);
+
+// 設定模式中取消（有已儲存的網路才有效），chat_net_run_setup 會回傳 ESP_ERR_TIMEOUT。
+void chat_net_cancel_setup(void);

@@ -32,29 +32,37 @@ static volatile bool s_busy;
 static char s_id[16];
 static int s_volume = 70;
 
+static volatile bool s_up_held;     // 上鍵目前是否按著（長按 3 秒進設定用）
+static volatile bool s_in_setup_ui;
+
+// 按鍵：
+// - OK 按住說話，放開送出；設定畫面中按 OK = 取消
+// - 上／下 一按下就調音量（不等放開，反應快、不會漏）
+// - 上鍵按住 3 秒 = 新增 Wi-Fi
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 {
     (void)user;
     app_event_t e;
     if (btn == BSP_BTN_OK) {
         if (ev == BSP_BTN_PRESS) {
+            if (s_in_setup_ui) { chat_net_cancel_setup(); return; }
             s_holding = true;
             if (s_busy) return;
             e = EV_TALK;
-        } else {
-            if (ev == BSP_BTN_RELEASE) s_holding = false;
-            return;
+            if (s_queue) xQueueSend(s_queue, &e, 0);
+        } else if (ev == BSP_BTN_RELEASE) {
+            s_holding = false;
         }
-    } else if (ev == BSP_BTN_CLICK) {
-        e = btn == BSP_BTN_UP ? EV_VOL_UP : EV_VOL_DOWN;
-        if (s_vol_queue) xQueueSend(s_vol_queue, &e, 0);
-        return;
-    } else if (ev == BSP_BTN_LONG && btn == BSP_BTN_UP) {
-        e = EV_SETUP;
-    } else {
         return;
     }
-    if (s_queue) xQueueSend(s_queue, &e, 0);
+    if (btn == BSP_BTN_UP) {
+        if (ev == BSP_BTN_PRESS) s_up_held = true;
+        else if (ev == BSP_BTN_RELEASE) s_up_held = false;
+    }
+    if (ev == BSP_BTN_PRESS && !s_in_setup_ui) {
+        e = btn == BSP_BTN_UP ? EV_VOL_UP : EV_VOL_DOWN;
+        if (s_vol_queue) xQueueSend(s_vol_queue, &e, 0);
+    }
 }
 
 // ---- 音量存 NVS ----
@@ -90,6 +98,16 @@ static void volume_task(void *arg)
         bsp_audio_set_volume((uint8_t)s_volume);
         chat_ui_set_volume(s_volume);
         volume_save();
+
+        // 上鍵一直按著 3 秒 → 進 Wi-Fi 設定（中途放開就只是調音量）
+        if (e == EV_VOL_UP) {
+            int ms = 0;
+            while (s_up_held && ms < 3000) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
+            if (ms >= 3000 && s_up_held && !s_busy) {
+                app_event_t st = EV_SETUP;
+                if (s_queue) xQueueSend(s_queue, &st, 0);
+            }
+        }
     }
 }
 
@@ -102,7 +120,7 @@ static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中")
 static void show_idle(void)
 {
     if (chat_net_connected()) chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
-    else chat_ui_set_state(CHAT_UI_OFFLINE, "附近沒有已儲存的 Wi-Fi，長按上鍵新增");
+    else chat_ui_set_state(CHAT_UI_OFFLINE, "附近沒有已儲存的 Wi-Fi，按住上鍵 3 秒新增");
 }
 
 // 背景自動連線的進度（「連線到 XXX…」），只在沒連線時顯示
@@ -147,10 +165,12 @@ static void ui_setup_status(const char *st) { chat_ui_set_state(CHAT_UI_OFFLINE,
 static void do_setup(void)
 {
     s_busy = true;
+    s_in_setup_ui = true;
     char ap[24];
     chat_net_run_setup(ap, sizeof(ap), ui_setup_ready, ui_setup_status);
+    s_in_setup_ui = false;
     chat_ui_show_main();
-    chat_ui_set_wifi(true);
+    chat_ui_set_wifi(chat_net_connected());
     chat_ui_set_volume(s_volume);
     show_idle();
     xQueueReset(s_queue);
