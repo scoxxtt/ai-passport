@@ -20,6 +20,7 @@
 //   GROQ_MODEL      預設 openai/gpt-oss-20b（最快；要更聰明可改 openai/gpt-oss-120b）
 //   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
 //                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
+//   WEB_SEARCH      預設開啟：讓 Groq 需要時上網搜尋即時資料；設成 0 關閉
 //   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
 //   GAS_SECRET      （Secret）與 Apps Script 程式第 1 行相同的密碼。
 //                   設定 GAS_URL 後，呼叫 Gemini 會改走 Google 自家主機，避開
@@ -45,11 +46,20 @@ const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
 const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用者在台灣。
 一律用台灣慣用的繁體中文口語回答，語氣自然。
-回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列或表情符號。
+回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列、表情符號或網址。
 如果聽不清楚，就簡短請對方再說一次。
-你只能聊天和回答問題：沒有導航、地圖、定位、打電話、設鬧鐘或上網查即時資料的功能，也不知道使用者在哪裡。
-需要地點時就問對方在哪一區；不確定的事（店名、營業時間、即時新聞）不要編造，直接說你查不到。
+你可以上網搜尋即時資訊（新聞、天氣、股價、店家、營業時間等），需要最新資料時就先搜尋再回答，不要說你的資料只到某年。
+你沒有導航、定位、打電話、設鬧鐘的功能，也不知道使用者在哪裡；需要地點時就問對方在哪一區。
+查不到或不確定的事不要編造，直接說查不到。
 你會記得這段對話前面說過的內容，請接著上下文回答。`;
+
+// 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
+function systemPrompt() {
+  const t = new Date(Date.now() + 8 * 3600 * 1000);
+  const week = "日一二三四五六"[t.getUTCDay()];
+  const d = t.toISOString().slice(0, 16).replace("T", " ");
+  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。`;
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -125,7 +135,7 @@ export default {
 async function askGemini(env, wavBytes) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    systemInstruction: { parts: [{ text: systemPrompt() }] },
     contents: [{
       role: "user",
       parts: [
@@ -404,14 +414,21 @@ async function groqStream(env, heard, hist, onSentence) {
     model,
     stream: true,
     messages: [
-      { role: "system", content: SYSTEM_PROMPT },
+      { role: "system", content: systemPrompt() },
       ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
       { role: "user", content: heard },
     ],
     max_completion_tokens: 600,
     temperature: 0.7,
   };
-  if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low";
+  if (model.startsWith("openai/gpt-oss")) {
+    body.reasoning_effort = "low";
+    // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
+    if (env.WEB_SEARCH !== "0") {
+      body.tools = [{ type: "browser_search" }];
+      body.tool_choice = "auto";
+    }
+  }
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
@@ -483,14 +500,21 @@ async function groqChat(env, heard, hist = []) {
   const body = {
     model,
     messages: [
-      { role: "system", content: SYSTEM_PROMPT },
+      { role: "system", content: systemPrompt() },
       ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
       { role: "user", content: heard },
     ],
     max_completion_tokens: 600,
     temperature: 0.7,
   };
-  if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low";
+  if (model.startsWith("openai/gpt-oss")) {
+    body.reasoning_effort = "low";
+    // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
+    if (env.WEB_SEARCH !== "0") {
+      body.tools = [{ type: "browser_search" }];
+      body.tool_choice = "auto";
+    }
+  }
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
@@ -507,7 +531,7 @@ async function groqChat(env, heard, hist = []) {
 async function geminiText(env, heard, hist = []) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    systemInstruction: { parts: [{ text: systemPrompt() }] },
     contents: [
       ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
       { role: "user", parts: [{ text: heard }] },
