@@ -1,9 +1,14 @@
-// main/chat_net.c —— Wi-Fi 連線 + SoftAP 網頁配網。
+// main/chat_net.c —— Wi-Fi：記住多組網路、自動連線，以及 SoftAP 網頁配網。
 //
-// 配網流程：工牌開一個沒有密碼的熱點 Passport-XXXX → 手機連上後開 http://192.168.4.1
-//          → 網頁選網路、輸入密碼 → 工牌試連，成功就把帳密存進 Flash（ESP-IDF 內建
-//          的 Wi-Fi NVS 儲存）並關閉熱點。HTTP 回呼只負責解析和通知，不在裡面連網。
-// 密碼只存在 Wi-Fi 驅動的 NVS 裡，不寫進 log。
+// 行為（類似手機）：
+//   * 最多記住 MAX_SAVED 組網路（NVS），最近成功連上的排最前面。
+//   * 開機或斷線時掃描附近網路，連上「已儲存且訊號最強」的那一組；
+//     失敗就換下一組。都不在附近時，背景每 RESCAN_MS 重掃一次。
+//   * 設定網頁（工牌熱點 Passport-XXXX → http://192.168.4.1）列出附近網路，
+//     已儲存的直接點就能連，新網路才要輸入密碼；也可以忘記已儲存的網路。
+// HTTP 與事件回呼只做解析和通知，真正連線都在呼叫者的 task 或背景 task。
+// 密碼只存在 NVS，不寫進 log。網頁上的中文用 UTF-8 跳脫字元寫，因為它們
+// 只顯示在手機上，不需要工牌字型。
 #include "chat_net.h"
 
 #include "esp_event.h"
@@ -15,6 +20,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -25,20 +32,115 @@ static const char *TAG = "chat_net";
 
 #define BIT_GOT_IP   BIT0
 #define BIT_FAILED   BIT1
-#define MAX_SCAN     12
+#define MAX_SCAN     15
+#define MAX_SAVED    5
+#define RESCAN_MS    15000
+
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} saved_net_t;
+
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+    bool secure;
+} scan_item_t;
 
 static EventGroupHandle_t s_events;
+static SemaphoreHandle_t s_wifi_lock;   // 掃描 / 換網路時互斥
 static bool s_initialized;
-static volatile bool s_auto_reconnect;
+static volatile bool s_auto;            // 斷線自動重試（設定模式時關閉）
+static volatile bool s_in_setup;
 static volatile int s_fail_count;
 
-// 設定網頁共用狀態
+static saved_net_t s_saved[MAX_SAVED];
+static int s_saved_count;
+
+static scan_item_t s_scan[MAX_SCAN];
+static int s_scan_count;
+
+// 設定網頁 → setup 迴圈
 static SemaphoreHandle_t s_submit;
 static char s_new_ssid[33];
 static char s_new_pass[65];
-static char s_scan[MAX_SCAN][33];
-static int s_scan_count;
-static char s_page_msg[96];
+static bool s_new_use_saved;
+static char s_page_msg[160];
+
+static chat_net_status_cb_t s_status_cb;
+
+// ---------- 已儲存網路（NVS） ----------
+
+static void saved_load(void)
+{
+    s_saved_count = 0;
+    nvs_handle_t h;
+    if (nvs_open("wifi_list", NVS_READONLY, &h) != ESP_OK) return;
+    size_t len = sizeof(s_saved);
+    if (nvs_get_blob(h, "nets", s_saved, &len) == ESP_OK) {
+        s_saved_count = (int)(len / sizeof(saved_net_t));
+        if (s_saved_count > MAX_SAVED) s_saved_count = MAX_SAVED;
+    }
+    nvs_close(h);
+}
+
+static void saved_store(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi_list", NVS_READWRITE, &h) != ESP_OK) return;
+    if (s_saved_count > 0) nvs_set_blob(h, "nets", s_saved, s_saved_count * sizeof(saved_net_t));
+    else nvs_erase_key(h, "nets");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static int saved_find(const char *ssid)
+{
+    for (int i = 0; i < s_saved_count; i++) {
+        if (strcmp(s_saved[i].ssid, ssid) == 0) return i;
+    }
+    return -1;
+}
+
+// 加到最前面（已存在就更新密碼並移到最前面；滿了就擠掉最舊的）
+static void saved_put_front(const char *ssid, const char *pass)
+{
+    saved_net_t n = { 0 };
+    memcpy(n.ssid, ssid, strnlen(ssid, sizeof(n.ssid) - 1));
+    memcpy(n.pass, pass, strnlen(pass, sizeof(n.pass) - 1));
+    int i = saved_find(ssid);
+    if (i < 0) i = s_saved_count < MAX_SAVED ? s_saved_count++ : MAX_SAVED - 1;
+    memmove(&s_saved[1], &s_saved[0], i * sizeof(saved_net_t));
+    s_saved[0] = n;
+    memset(&n, 0, sizeof(n));
+    saved_store();
+}
+
+static void saved_forget(const char *ssid)
+{
+    int i = saved_find(ssid);
+    if (i < 0) return;
+    memmove(&s_saved[i], &s_saved[i + 1], (s_saved_count - i - 1) * sizeof(saved_net_t));
+    s_saved_count--;
+    memset(&s_saved[s_saved_count], 0, sizeof(saved_net_t));
+    saved_store();
+}
+
+// 舊版韌體把唯一一組帳密存在 Wi-Fi 驅動裡，第一次啟動時搬過來
+static void saved_migrate_legacy(void)
+{
+    if (s_saved_count > 0) return;
+    wifi_config_t c = { 0 };
+    if (esp_wifi_get_config(WIFI_IF_STA, &c) != ESP_OK || !c.sta.ssid[0]) return;
+    char ssid[33] = { 0 }, pass[65] = { 0 };
+    memcpy(ssid, c.sta.ssid, strnlen((const char *)c.sta.ssid, 32));
+    memcpy(pass, c.sta.password, strnlen((const char *)c.sta.password, 64));
+    saved_put_front(ssid, pass);
+    memset(pass, 0, sizeof(pass));
+    memset(&c, 0, sizeof(c));
+}
+
+// ---------- 事件 ----------
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -47,7 +149,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         xEventGroupClearBits(s_events, BIT_GOT_IP);
         s_fail_count++;
         xEventGroupSetBits(s_events, BIT_FAILED);
-        if (s_auto_reconnect) esp_wifi_connect();
+        // 同一個網路先自己重試幾次（例如路由器重開）；之後交給背景 task 重新掃描挑網路
+        if (s_auto && s_fail_count <= 3) esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&e->ip_info.ip));
@@ -56,6 +159,111 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         xEventGroupSetBits(s_events, BIT_GOT_IP);
     }
 }
+
+// ---------- 掃描與連線 ----------
+
+static void scan_networks(void)
+{
+    s_scan_count = 0;
+    wifi_scan_config_t sc = { .show_hidden = false };
+    if (esp_wifi_scan_start(&sc, true) != ESP_OK) return;
+    uint16_t n = 24;
+    wifi_ap_record_t *recs = calloc(n, sizeof(wifi_ap_record_t));
+    if (!recs) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+        // 驅動已依訊號強弱排序；同名的只留最強的
+        for (int i = 0; i < n && s_scan_count < MAX_SCAN; i++) {
+            const char *ssid = (const char *)recs[i].ssid;
+            if (!ssid[0]) continue;
+            bool dup = false;
+            for (int j = 0; j < s_scan_count; j++) dup |= strcmp(s_scan[j].ssid, ssid) == 0;
+            if (dup) continue;
+            scan_item_t *it = &s_scan[s_scan_count++];
+            size_t len = strnlen(ssid, sizeof(it->ssid) - 1);
+            memcpy(it->ssid, ssid, len);
+            it->ssid[len] = '\0';
+            it->rssi = recs[i].rssi;
+            it->secure = recs[i].authmode != WIFI_AUTH_OPEN;
+        }
+    }
+    free(recs);
+}
+
+static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
+{
+    wifi_config_t sta = { 0 };
+    memcpy(sta.sta.ssid, ssid, strnlen(ssid, sizeof(sta.sta.ssid)));
+    memcpy(sta.sta.password, pass, strnlen(pass, sizeof(sta.sta.password)));
+    sta.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    bool prev_auto = s_auto;
+    s_auto = false;                       // 這段自己控制重試次數
+    esp_wifi_disconnect();
+    esp_wifi_set_config(WIFI_IF_STA, &sta);
+    memset(&sta, 0, sizeof(sta));
+
+    xEventGroupClearBits(s_events, BIT_GOT_IP | BIT_FAILED);
+    s_fail_count = 0;
+    esp_wifi_connect();
+    bool ok = false;
+    for (int waited = 0; waited < timeout_ms; waited += 500) {
+        EventBits_t b = xEventGroupWaitBits(s_events, BIT_GOT_IP | BIT_FAILED, pdFALSE, pdFALSE,
+                                            pdMS_TO_TICKS(500));
+        if (b & BIT_GOT_IP) { ok = true; break; }
+        if (b & BIT_FAILED) {
+            xEventGroupClearBits(s_events, BIT_FAILED);
+            if (s_fail_count >= 3) break;     // 密碼錯或連不上，換下一組
+            esp_wifi_connect();
+        }
+    }
+    if (!ok) esp_wifi_disconnect();
+    s_fail_count = 0;
+    s_auto = prev_auto;
+    return ok;
+}
+
+// 掃描並連上最強的已儲存網路；回傳是否成功
+static bool connect_best_known(int per_try_ms)
+{
+    if (s_saved_count == 0) return false;
+    scan_networks();
+    for (int i = 0; i < s_scan_count; i++) {   // 由強到弱
+        int k = saved_find(s_scan[i].ssid);
+        if (k < 0) continue;
+        if (s_status_cb) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "連線到 %.32s…", s_scan[i].ssid);
+            s_status_cb(msg);
+        }
+        if (try_connect(s_saved[k].ssid, s_saved[k].pass, per_try_ms)) {
+            if (k != 0) {                      // 最近用過的排前面
+                saved_net_t n = s_saved[k];
+                saved_put_front(n.ssid, n.pass);
+                memset(&n, 0, sizeof(n));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// 背景：沒連線時定期重新掃描、挑網路（例如從家裡走到外面開手機熱點）
+static void reconnect_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(RESCAN_MS));
+        if (!s_auto || s_in_setup || chat_net_connected()) continue;
+        if (xSemaphoreTake(s_wifi_lock, 0) != pdTRUE) continue;
+        ESP_LOGI(TAG, "offline, rescanning");
+        connect_best_known(12000);
+        xSemaphoreGive(s_wifi_lock);
+    }
+}
+
+// ---------- 公開 API ----------
 
 esp_err_t chat_net_init(void)
 {
@@ -75,16 +283,25 @@ esp_err_t chat_net_init(void)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg);
     if (err != ESP_OK) return err;
-    esp_wifi_set_storage(WIFI_STORAGE_FLASH);
 
     s_events = xEventGroupCreate();
     s_submit = xSemaphoreCreateBinary();
-    if (!s_events || !s_submit) return ESP_ERR_NO_MEM;
+    s_wifi_lock = xSemaphoreCreateMutex();
+    if (!s_events || !s_submit || !s_wifi_lock) return ESP_ERR_NO_MEM;
+
+    saved_load();
+    saved_migrate_legacy();
+    // 帳密改由我們自己管理；驅動只放在 RAM，避免舊的單組設定互相覆蓋
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+
     esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL, NULL);
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, NULL, NULL);
+    xTaskCreate(reconnect_task, "wifi_rescan", 4096, NULL, 3, NULL);
     s_initialized = true;
     return ESP_OK;
 }
+
+void chat_net_set_status_cb(chat_net_status_cb_t cb) { s_status_cb = cb; }
 
 void chat_net_device_id(char *out, size_t cap)
 {
@@ -93,12 +310,7 @@ void chat_net_device_id(char *out, size_t cap)
     snprintf(out, cap, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-bool chat_net_has_credentials(void)
-{
-    wifi_config_t c = {0};
-    if (esp_wifi_get_config(WIFI_IF_STA, &c) != ESP_OK) return false;
-    return c.sta.ssid[0] != '\0';
-}
+bool chat_net_has_credentials(void) { return s_saved_count > 0; }
 
 bool chat_net_connected(void)
 {
@@ -107,15 +319,18 @@ bool chat_net_connected(void)
 
 esp_err_t chat_net_connect(int timeout_ms)
 {
-    s_auto_reconnect = true;
-    xEventGroupClearBits(s_events, BIT_GOT_IP | BIT_FAILED);
+    xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_err_t err = esp_wifi_start();
-    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) return err;
+    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
+        xSemaphoreGive(s_wifi_lock);
+        return err;
+    }
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    esp_wifi_connect();
-    EventBits_t b = xEventGroupWaitBits(s_events, BIT_GOT_IP, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
-    return (b & BIT_GOT_IP) ? ESP_OK : ESP_ERR_TIMEOUT;
+    bool ok = connect_best_known(timeout_ms);
+    s_auto = true;
+    xSemaphoreGive(s_wifi_lock);
+    return ok ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 // ---------- 設定網頁 ----------
@@ -130,6 +345,7 @@ static void html_escape(const char *in, char *out, size_t cap)
         case '<': r = "&lt;"; break;
         case '>': r = "&gt;"; break;
         case '"': r = "&quot;"; break;
+        case '\'': r = "&#39;"; break;
         default: break;
         }
         if (r) { size_t n = strlen(r); memcpy(out + o, r, n); o += n; }
@@ -138,39 +354,87 @@ static void html_escape(const char *in, char *out, size_t cap)
     out[o] = '\0';
 }
 
+// 「選擇要連線的網路（僅支援 2.4GHz）」
+static const char PAGE_HEAD[] =
+    "<!doctype html><html lang=zh-Hant><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>AI Passport Wi-Fi</title><style>"
+    "body{font-family:-apple-system,sans-serif;background:#0b0f14;color:#e8eef2;padding:16px;max-width:440px;margin:auto}"
+    "h2{margin:6px 0 4px}.sub{color:#7d8a96;font-size:14px;margin-bottom:14px}"
+    ".net{display:flex;align-items:center;gap:10px;background:#161d26;border-radius:12px;padding:14px;margin:8px 0}"
+    ".net input{width:20px;height:20px}.name{flex:1;font-size:17px;word-break:break-all}"
+    ".tag{font-size:12px;background:#3fa97a;color:#0b0f14;border-radius:6px;padding:2px 6px;margin-left:6px}"
+    ".bar{color:#7d8a96;font-size:13px}"
+    "input[type=password],input[type=text]{width:100%;box-sizing:border-box;font-size:17px;padding:12px;margin:6px 0 12px;border-radius:10px;border:1px solid #334;background:#fff}"
+    "button{width:100%;font-size:17px;padding:13px;border-radius:10px;border:0;background:#3fa97a;color:#0b0f14;font-weight:700;margin-top:6px}"
+    ".ghost{background:#2a333d;color:#e8eef2;font-weight:400}.m{color:#f0a63a}"
+    "details{margin-top:18px;color:#7d8a96}</style></head><body>"
+    "<h2>AI Passport &middot; Wi-Fi</h2><div class=sub>"
+    "\xE9\x81\xB8\xE6\x93\x87\xE8\xA6\x81\xE9\x80\xA3\xE7\xB7\x9A\xE7\x9A\x84\xE7\xB6\xB2\xE8\xB7\xAF\xEF\xBC\x88\xE5\x83\x85\xE6\x94\xAF\xE6\x8F\xB4 2.4GHz\xEF\xBC\x89"
+    "</div>";
+
+static const char *bars(int8_t rssi)
+{
+    if (rssi >= -55) return "\xE2\x96\x82\xE2\x96\x84\xE2\x96\x86\xE2\x96\x88";
+    if (rssi >= -67) return "\xE2\x96\x82\xE2\x96\x84\xE2\x96\x86";
+    if (rssi >= -78) return "\xE2\x96\x82\xE2\x96\x84";
+    return "\xE2\x96\x82";
+}
+
 static esp_err_t page_get(httpd_req_t *req)
 {
-    // 網頁文字不顯示在工牌螢幕上。
-    static const char head[] =                                                    // glyph-check: ignore
-        "<!doctype html><html><head><meta charset=utf-8>"
-        "<meta name=viewport content='width=device-width,initial-scale=1'>"
-        "<title>AI Passport Wi-Fi</title><style>"
-        "body{font-family:-apple-system,sans-serif;background:#0b0f14;color:#e8eef2;padding:20px;max-width:420px;margin:auto}"
-        "input,select,button{width:100%;box-sizing:border-box;font-size:17px;padding:12px;margin:6px 0 14px;border-radius:10px;border:1px solid #334}"
-        "button{background:#3fa97a;color:#0b0f14;font-weight:700;border:0}"
-        ".m{color:#f0a63a}</style></head><body>"
-        "<h2>AI Passport &middot; Wi-Fi</h2>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_sendstr_chunk(req, head);
-
-    char buf[160];
+    httpd_resp_sendstr_chunk(req, PAGE_HEAD);
+    char buf[420], esc[110];
     if (s_page_msg[0]) {
         snprintf(buf, sizeof(buf), "<p class=m>%s</p>", s_page_msg);
         httpd_resp_sendstr_chunk(req, buf);
     }
-    httpd_resp_sendstr_chunk(req,
-        "<form method=post action=/save>"
-        "<label>Wi-Fi (2.4GHz)</label><input name=s list=n required autocomplete=off>"  // glyph-check: ignore
-        "<datalist id=n>");
-    char esc[100];
+    httpd_resp_sendstr_chunk(req, "<form method=post action=/save>");
+    bool first = true;
     for (int i = 0; i < s_scan_count; i++) {
-        html_escape(s_scan[i], esc, sizeof(esc));
-        snprintf(buf, sizeof(buf), "<option value=\"%s\">", esc);
+        html_escape(s_scan[i].ssid, esc, sizeof(esc));
+        bool saved = saved_find(s_scan[i].ssid) >= 0;
+        snprintf(buf, sizeof(buf),
+                 "<label class=net><input type=radio name=s value=\"%s\"%s data-saved=%d>"
+                 "<span class=name>%s%s</span><span class=bar>%s%s</span></label>",
+                 esc, first ? " checked" : "", saved ? 1 : 0, esc,
+                 saved ? "<span class=tag>\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98</span>" : "",
+                 s_scan[i].secure ? "\xF0\x9F\x94\x92 " : "", bars(s_scan[i].rssi));
         httpd_resp_sendstr_chunk(req, buf);
+        first = false;
     }
+    if (s_scan_count == 0) {
+        // 「沒掃到網路，請用下方手動輸入」
+        httpd_resp_sendstr_chunk(req, "<p class=m>\xE6\xB2\x92\xE6\x8E\x83\xE5\x88\xB0\xE7\xB6\xB2\xE8\xB7\xAF\xEF\xBC\x8C\xE8\xAB\x8B\xE7\x94\xA8\xE4\xB8\x8B\xE6\x96\xB9\xE6\x89\x8B\xE5\x8B\x95\xE8\xBC\xB8\xE5\x85\xA5</p>");
+    }
+    // 密碼 / 連線 / 手動輸入網路名稱
     httpd_resp_sendstr_chunk(req,
-        "</datalist><label>Password</label><input name=p type=password>"
-        "<button>Save &amp; Connect</button></form></body></html>");
+        "<div id=pw><input type=password name=p placeholder='\xE5\xAF\x86\xE7\xA2\xBC' autocomplete=off></div>"
+        "<button>\xE9\x80\xA3\xE7\xB7\x9A</button>"
+        "<details><summary>\xE6\x89\x8B\xE5\x8B\x95\xE8\xBC\xB8\xE5\x85\xA5\xE7\xB6\xB2\xE8\xB7\xAF\xE5\x90\x8D\xE7\xA8\xB1</summary>"
+        "<input type=text name=m placeholder='Wi-Fi' autocomplete=off autocapitalize=none></details>"
+        "</form>");
+    // 已儲存的網路（可以忘記）
+    if (s_saved_count > 0) {
+        httpd_resp_sendstr_chunk(req, "<details><summary>\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98\xE7\x9A\x84\xE7\xB6\xB2\xE8\xB7\xAF</summary>");
+        for (int i = 0; i < s_saved_count; i++) {
+            html_escape(s_saved[i].ssid, esc, sizeof(esc));
+            snprintf(buf, sizeof(buf),
+                     "<form method=post action=/forget><input type=hidden name=s value=\"%s\">"
+                     "<div class=net><span class=name>%s</span>"
+                     "<button class=ghost style='width:auto;margin:0'>\xE5\xBF\x98\xE8\xA8\x98</button></div></form>",
+                     esc, esc);
+            httpd_resp_sendstr_chunk(req, buf);
+        }
+        httpd_resp_sendstr_chunk(req, "</details>");
+    }
+    // 選到已儲存的網路時隱藏密碼欄
+    httpd_resp_sendstr_chunk(req,
+        "<script>function u(){var r=document.querySelector('input[name=s]:checked');"
+        "document.getElementById('pw').style.display=(r&&r.dataset.saved=='1')?'none':'block'}"
+        "document.querySelectorAll('input[name=s]').forEach(function(e){e.onchange=u});u();</script>"
+        "</body></html>");
     return httpd_resp_sendstr_chunk(req, NULL);
 }
 
@@ -197,10 +461,15 @@ static void form_field(const char *body, const char *key, char *out, size_t cap)
         if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
             p += klen + 1;
             size_t n = strcspn(p, "&");
-            if (n >= cap) n = cap - 1;
-            memcpy(out, p, n);
-            out[n] = '\0';
-            url_decode(out);
+            char tmp[200];
+            if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+            memcpy(tmp, p, n);
+            tmp[n] = '\0';
+            url_decode(tmp);
+            size_t m = strnlen(tmp, cap - 1);
+            memcpy(out, tmp, m);
+            out[m] = '\0';
+            memset(tmp, 0, sizeof(tmp));
             return;
         }
         p = strchr(p, '&');
@@ -208,35 +477,64 @@ static void form_field(const char *body, const char *key, char *out, size_t cap)
     }
 }
 
-static esp_err_t save_post(httpd_req_t *req)
+static int read_body(httpd_req_t *req, char *body, size_t cap)
 {
-    char body[256];
     int len = req->content_len;
-    if (len <= 0 || len >= (int)sizeof(body)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
-        return ESP_FAIL;
-    }
+    if (len <= 0 || len >= (int)cap) return -1;
     int got = 0;
     while (got < len) {
         int r = httpd_req_recv(req, body + got, len - got);
-        if (r <= 0) return ESP_FAIL;
+        if (r <= 0) return -1;
         got += r;
     }
     body[got] = '\0';
-    form_field(body, "s", s_new_ssid, sizeof(s_new_ssid));
-    form_field(body, "p", s_new_pass, sizeof(s_new_pass));
-    if (!s_new_ssid[0]) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing ssid");
+    return got;
+}
+
+static esp_err_t redirect_home(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t save_post(httpd_req_t *req)
+{
+    char body[400];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad form");
         return ESP_FAIL;
     }
+    char manual[33];
+    form_field(body, "m", manual, sizeof(manual));
+    if (manual[0]) memcpy(s_new_ssid, manual, sizeof(manual));
+    else form_field(body, "s", s_new_ssid, sizeof(s_new_ssid));
+    form_field(body, "p", s_new_pass, sizeof(s_new_pass));
+    memset(body, 0, sizeof(body));
+    if (!s_new_ssid[0]) return redirect_home(req);
+
+    s_new_use_saved = (saved_find(s_new_ssid) >= 0 && !s_new_pass[0]);
+
+    // 「連線中… 請看工牌螢幕。如果失敗，重新連上工牌熱點再開 192.168.4.1。」
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_sendstr(req,
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         "<body style='font-family:sans-serif;background:#0b0f14;color:#e8eef2;padding:20px'>"
-        "<h3>Connecting&hellip;</h3><p>Look at the badge screen. "
-        "If it fails, reconnect to the badge hotspot and open 192.168.4.1 again.</p></body>");
+        "<h3>\xE9\x80\xA3\xE7\xB7\x9A\xE4\xB8\xAD\xE2\x80\xA6</h3><p>\xE8\xAB\x8B\xE7\x9C\x8B\xE5\xB7\xA5\xE7\x89\x8C\xE8\x9E\xA2\xE5\xB9\x95\xE3\x80\x82"
+        "\xE5\xA6\x82\xE6\x9E\x9C\xE5\xA4\xB1\xE6\x95\x97\xEF\xBC\x8C\xE9\x87\x8D\xE6\x96\xB0\xE9\x80\xA3\xE4\xB8\x8A\xE5\xB7\xA5\xE7\x89\x8C\xE7\x86\xB1\xE9\xBB\x9E\xE5\x86\x8D\xE9\x96\x8B 192.168.4.1\xE3\x80\x82</p></body>");
     xSemaphoreGive(s_submit);
     return ESP_OK;
+}
+
+static esp_err_t forget_post(httpd_req_t *req)
+{
+    char body[160], ssid[33];
+    if (read_body(req, body, sizeof(body)) >= 0) {
+        form_field(body, "s", ssid, sizeof(ssid));
+        if (ssid[0]) saved_forget(ssid);
+    }
+    s_page_msg[0] = '\0';
+    return redirect_home(req);
 }
 
 static esp_err_t redirect_get(httpd_req_t *req)
@@ -244,30 +542,6 @@ static esp_err_t redirect_get(httpd_req_t *req)
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     return httpd_resp_send(req, NULL, 0);
-}
-
-static void scan_networks(void)
-{
-    s_scan_count = 0;
-    wifi_scan_config_t sc = { .show_hidden = false };
-    if (esp_wifi_scan_start(&sc, true) != ESP_OK) return;
-    uint16_t n = 20;
-    wifi_ap_record_t *recs = calloc(n, sizeof(wifi_ap_record_t));
-    if (!recs) return;
-    if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
-        for (int i = 0; i < n && s_scan_count < MAX_SCAN; i++) {
-            const char *ssid = (const char *)recs[i].ssid;
-            if (!ssid[0]) continue;
-            bool dup = false;
-            for (int j = 0; j < s_scan_count; j++) dup |= strcmp(s_scan[j], ssid) == 0;
-            if (!dup) {
-                size_t n = strnlen(ssid, sizeof(s_scan[0]) - 1);
-                memcpy(s_scan[s_scan_count], ssid, n);
-                s_scan[s_scan_count++][n] = '\0';
-            }
-        }
-    }
-    free(recs);
 }
 
 esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
@@ -278,20 +552,27 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
     snprintf(ap_name, ap_cap, "Passport-%02X%02X", mac[4], mac[5]);
 
-    s_auto_reconnect = false;
+    s_in_setup = true;
+    xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
+    s_auto = false;
     esp_wifi_disconnect();
     esp_wifi_stop();
 
     wifi_config_t ap = { 0 };
-    snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "%s", ap_name);
-    ap.ap.ssid_len = strlen(ap_name);
+    size_t ap_len = strnlen(ap_name, sizeof(ap.ap.ssid));
+    memcpy(ap.ap.ssid, ap_name, ap_len);
+    ap.ap.ssid_len = ap_len;
     ap.ap.channel = 6;
     ap.ap.max_connection = 2;
     ap.ap.authmode = WIFI_AUTH_OPEN;
     esp_wifi_set_mode(WIFI_MODE_APSTA);
     esp_wifi_set_config(WIFI_IF_AP, &ap);
     esp_err_t err = esp_wifi_start();
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        s_in_setup = false;
+        xSemaphoreGive(s_wifi_lock);
+        return err;
+    }
     scan_networks();
     s_page_msg[0] = '\0';
 
@@ -299,58 +580,57 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.uri_match_fn = httpd_uri_match_wildcard;
     hc.stack_size = 6144;
-    if ((err = httpd_start(&server, &hc)) != ESP_OK) return err;
+    if ((err = httpd_start(&server, &hc)) != ESP_OK) {
+        s_in_setup = false;
+        xSemaphoreGive(s_wifi_lock);
+        return err;
+    }
     const httpd_uri_t u_root = { .uri = "/", .method = HTTP_GET, .handler = page_get };
     const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
+    const httpd_uri_t u_forget = { .uri = "/forget", .method = HTTP_POST, .handler = forget_post };
     const httpd_uri_t u_any = { .uri = "/*", .method = HTTP_GET, .handler = redirect_get };
     httpd_register_uri_handler(server, &u_root);
     httpd_register_uri_handler(server, &u_save);
+    httpd_register_uri_handler(server, &u_forget);
     httpd_register_uri_handler(server, &u_any);
 
     if (on_ready) on_ready(ap_name);
-    xSemaphoreTake(s_submit, 0);  // 清掉舊的通知
+    xSemaphoreTake(s_submit, 0);
 
     for (;;) {
         xSemaphoreTake(s_submit, portMAX_DELAY);
-        ESP_LOGI(TAG, "trying ssid len=%u", (unsigned)strlen(s_new_ssid));
         if (on_status) on_status("正在連線…");
         vTaskDelay(pdMS_TO_TICKS(500));  // 讓網頁回應先送出去
 
-        wifi_config_t sta = { 0 };
-        // ssid 最多 32 bytes、密碼最多 64 bytes，不一定以 '\0' 結尾（ESP-IDF 規定）
-        memcpy(sta.sta.ssid, s_new_ssid, strnlen(s_new_ssid, sizeof(sta.sta.ssid)));
-        memcpy(sta.sta.password, s_new_pass, strnlen(s_new_pass, sizeof(sta.sta.password)));
-        sta.sta.threshold.authmode = s_new_pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
-        memset(s_new_pass, 0, sizeof(s_new_pass));
-        esp_wifi_disconnect();
-        esp_wifi_set_config(WIFI_IF_STA, &sta);
-        memset(&sta, 0, sizeof(sta));
-
-        xEventGroupClearBits(s_events, BIT_GOT_IP | BIT_FAILED);
-        s_fail_count = 0;
-        esp_wifi_connect();
-        // 最多等 20 秒；密碼錯誤時驅動會一直回報斷線，失敗三次就放棄
-        bool ok = false;
-        for (int t = 0; t < 40; t++) {
-            EventBits_t b = xEventGroupWaitBits(s_events, BIT_GOT_IP | BIT_FAILED, pdTRUE, pdFALSE,
-                                                pdMS_TO_TICKS(500));
-            if (b & BIT_GOT_IP) { ok = true; break; }
-            if (b & BIT_FAILED) {
-                if (s_fail_count >= 3) break;
-                esp_wifi_connect();
-            }
+        char pass[65] = { 0 };
+        if (s_new_use_saved) {
+            int k = saved_find(s_new_ssid);
+            if (k >= 0) memcpy(pass, s_saved[k].pass, sizeof(pass));
+        } else {
+            memcpy(pass, s_new_pass, sizeof(pass));
         }
+        memset(s_new_pass, 0, sizeof(s_new_pass));
+
+        bool ok = try_connect(s_new_ssid, pass, 20000);
         if (ok) {
+            saved_put_front(s_new_ssid, pass);
+            memset(pass, 0, sizeof(pass));
             if (on_status) on_status("連線成功！");
             vTaskDelay(pdMS_TO_TICKS(800));
             httpd_stop(server);
-            s_auto_reconnect = true;
+            s_auto = true;
+            s_in_setup = false;
             esp_wifi_set_mode(WIFI_MODE_STA);  // 關掉熱點，STA 連線保持
             xEventGroupSetBits(s_events, BIT_GOT_IP);
+            xSemaphoreGive(s_wifi_lock);
             return ESP_OK;
         }
-        esp_wifi_disconnect();
-        snprintf(s_page_msg, sizeof(s_page_msg), "Could not connect to that network. Check the password (2.4GHz only).");
+        memset(pass, 0, sizeof(pass));
+        scan_networks();
+        // 「連不上「XXX」，請檢查密碼或確認是 2.4GHz」
+        snprintf(s_page_msg, sizeof(s_page_msg),
+                 "\xE9\x80\xA3\xE4\xB8\x8D\xE4\xB8\x8A\xE3\x80\x8C%.32s\xE3\x80\x8D\xEF\xBC\x8C\xE8\xAB\x8B\xE6\xAA\xA2\xE6\x9F\xA5\xE5\xAF\x86\xE7\xA2\xBC\xE6\x88\x96\xE7\xA2\xBA\xE8\xAA\x8D\xE6\x98\xAF 2.4GHz",
+                 s_new_ssid);
         if (on_status) on_status("連不上，請檢查密碼或確認是 2.4GHz 網路，再到網頁重試");
     }
 }

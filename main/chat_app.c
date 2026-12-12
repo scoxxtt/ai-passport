@@ -3,7 +3,7 @@
 // 按鍵：
 //   OK   按住說話，放開送出（最長 12 秒）
 //   上 / 下  短按調整音量
-//   上   長按  重新設定 Wi-Fi
+//   上   長按  新增 / 管理 Wi-Fi（工牌開熱點，用手機設定）
 //
 // 按鍵回呼跑在 esp_timer task，只設旗標、丟事件；錄音、連網都在 app task。
 #include "bsp_audio.h"
@@ -84,17 +84,23 @@ static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中")
 static void show_idle(void)
 {
     if (chat_net_connected()) chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
-    else chat_ui_set_state(CHAT_UI_OFFLINE, "Wi-Fi 斷線，重新連線中…");
+    else chat_ui_set_state(CHAT_UI_OFFLINE, "附近沒有已儲存的 Wi-Fi，長按上鍵新增");
+}
+
+// 背景自動連線的進度（「連線到 XXX…」），只在沒連線時顯示
+static void on_net_status(const char *st)
+{
+    if (!s_busy && !chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, st);
 }
 
 static void do_talk(void)
 {
     if (!chat_net_connected()) {
-        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，長按上鍵設定");
+        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，長按上鍵新增網路");
         return;
     }
     s_busy = true;
-    chat_ui_set_state(CHAT_UI_RECORDING, "連線中…");
+    chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒，放開送出");
     char err[96] = "";
     chat_relay_io_t io = {
         .device_id = s_id,
@@ -136,14 +142,14 @@ static void do_setup(void)
 static void app_task(void *arg)
 {
     (void)arg;
+    chat_net_set_status_cb(on_net_status);
     if (!chat_net_has_credentials()) {
         do_setup();
     } else {
-        chat_ui_set_state(CHAT_UI_OFFLINE, "連線 Wi-Fi 中…");
-        bool ok = chat_net_connect(15000) == ESP_OK;
+        chat_ui_set_state(CHAT_UI_OFFLINE, "搜尋已儲存的 Wi-Fi…");
+        bool ok = chat_net_connect(12000) == ESP_OK;
         chat_ui_set_wifi(ok);
-        if (ok) show_idle();
-        else chat_ui_set_state(CHAT_UI_OFFLINE, "連不上 Wi-Fi，會繼續重試。長按上鍵可重新設定");
+        show_idle();
     }
 
     bool last_net = chat_net_connected();

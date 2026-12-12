@@ -13,14 +13,18 @@ esp_err_t chat_net_init(void);
 // 工牌 ID：Wi-Fi MAC 的 12 位小寫十六進位，例如 "a1b2c3d4e5f6"。
 void chat_net_device_id(char *out, size_t cap);
 
-// 是否已經存過家裡的 Wi-Fi。
+// 自動連線時回報「連線到 XXX…」之類的進度（可為 NULL）。
+void chat_net_set_status_cb(chat_net_status_cb_t cb);
+
+// 是否至少記住一組 Wi-Fi。
 bool chat_net_has_credentials(void);
 
-// 用已存的帳密連線，等到拿到 IP 或逾時。之後斷線會自動重連。
+// 掃描附近網路，連上已儲存且訊號最強的一組（每組最多等 timeout_ms）。
+// 之後斷線會自動重連；附近沒有已知網路時，背景每 15 秒重新掃描。
 esp_err_t chat_net_connect(int timeout_ms);
 bool chat_net_connected(void);
 
-// 開熱點 + 設定網頁，直到使用者存好並成功連上 Wi-Fi 才返回。
+// 開熱點 + 設定網頁，直到使用者選好網路並成功連上才返回（成功的網路會被記住）。
 // ap_name 輸出熱點名稱（給畫面顯示），status 回報進度。
 esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
                              void (*on_ready)(const char *ap_name),

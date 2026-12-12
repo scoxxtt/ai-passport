@@ -1,7 +1,8 @@
 // main/chat_relay.c —— 對講流程（在 app task 裡執行，可以阻塞）。
 //
-// 上傳：HTTPS POST，Transfer-Encoding: chunked，每 20ms 的 16kHz/16-bit/單聲道 PCM
-//       一塊一塊送出，錄音不必整段放進 RAM（工牌沒有 PSRAM）。
+// 上傳：按下 OK 就立刻開始錄音（錄音 task 把 PCM 放進環形緩衝），同時在這裡建立
+//       HTTPS 連線；連上後先送出緩衝裡已錄好的部分，再邊錄邊傳（chunked）。
+//       緩衝只需涵蓋 TLS 握手那 1～2 秒，不必整段錄音放進 RAM（工牌沒有 PSRAM）。
 // 回傳格式（見 passport-relay/src/index.js）：
 //   "PPT1" | text_len u32 | text | rate u32 | PCM 16-bit mono…（小端序）
 #include "chat_relay.h"
@@ -13,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include <stdio.h>
@@ -26,6 +28,39 @@ static const char *TAG = "chat_relay";
 #define MAX_RECORD_MS    12000
 #define TEXT_CAP         1024
 #define PLAY_BYTES       1024
+#define PREBUF_BYTES     (SAMPLE_RATE * 2 * 3 / 2)   // 1.5 秒，涵蓋 TLS 握手
+#define PREBUF_MIN       (SAMPLE_RATE * 2 * 3 / 4)   // 記憶體不夠時退而求其次
+
+// ---- 錄音 task ----
+typedef struct {
+    const chat_relay_io_t *io;
+    StreamBufferHandle_t sb;
+    volatile bool stop;        // 主流程要求停止（例如連線失敗）
+    volatile bool done;        // 錄音 task 已結束
+    volatile bool overflow;    // 緩衝滿過（連線太慢，掉了一些聲音）
+} recorder_t;
+
+static void recorder_task(void *arg)
+{
+    recorder_t *r = (recorder_t *)arg;
+    uint8_t chunk[CHUNK_BYTES];
+    for (int i = 0; i < 2; i++) bsp_audio_read(chunk, CHUNK_BYTES);   // 丟掉殘留的舊資料
+    int64_t t0 = esp_timer_get_time();
+    int last_sec = -1;
+    for (;;) {
+        int ms = (int)((esp_timer_get_time() - t0) / 1000);
+        if (r->stop || !*r->io->holding || ms >= MAX_RECORD_MS) break;
+        if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;
+        if (xStreamBufferSend(r->sb, chunk, CHUNK_BYTES, 0) != CHUNK_BYTES) r->overflow = true;
+        int sec = ms / 1000;
+        if (sec != last_sec) {
+            last_sec = sec;
+            if (r->io->on_seconds) r->io->on_seconds(sec + 1);
+        }
+    }
+    r->done = true;
+    vTaskDelete(NULL);
+}
 
 static void set_error(const chat_relay_io_t *io, const char *msg)
 {
@@ -79,6 +114,7 @@ static void log_heap(const char *where)
 esp_err_t chat_relay_talk(const chat_relay_io_t *io)
 {
     esp_err_t result = ESP_FAIL;
+    recorder_t rec = { 0 };
     uint8_t *buf = NULL;
     char *text = NULL;
     log_heap("start");
@@ -104,27 +140,36 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
 
     if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
 
-    // 1. 連線（同時開始錄音前先建好 TLS，避免開頭的話被吃掉）
+    // 1. 先開始錄音（放進緩衝），使用者按下就能講話
+    rec.io = io;
+    rec.sb = xStreamBufferCreate(PREBUF_BYTES, 1);
+    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
+    if (!rec.sb) { set_error(io, "記憶體不足"); goto done; }
+    if (xTaskCreate(recorder_task, "chat_rec", 3072, &rec, 6, NULL) != pdPASS) {
+        rec.done = true;
+        set_error(io, "記憶體不足");
+        goto done;
+    }
+    if (io->on_seconds) io->on_seconds(1);
+    log_heap("rec");
+
+    // 2. 同時建立 HTTPS 連線
     if (esp_http_client_open(c, -1) != ESP_OK) {
         set_error(io, "連不上伺服器，請確認網路");
         goto done;
     }
     log_heap("tls");
 
-    // 丟掉麥克風裡殘留的舊資料
-    for (int i = 0; i < 3; i++) bsp_audio_read(buf, CHUNK_BYTES);
-
-    // 2. 邊錄邊傳
-    int64_t t0 = esp_timer_get_time();
-    int last_sec = -1;
+    // 3. 把緩衝裡的聲音送出去，直到錄音結束而且緩衝清空
     for (;;) {
-        int ms = (int)((esp_timer_get_time() - t0) / 1000);
-        if (!*io->holding || ms >= MAX_RECORD_MS) break;
-        if (bsp_audio_read(buf, CHUNK_BYTES) != ESP_OK) { set_error(io, "錄音失敗"); goto done; }
-        if (write_chunk(c, buf, CHUNK_BYTES) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
-        int sec = ms / 1000;
-        if (sec != last_sec) { last_sec = sec; if (io->on_seconds) io->on_seconds(sec + 1); }
+        size_t n = xStreamBufferReceive(rec.sb, buf, CHUNK_BYTES, pdMS_TO_TICKS(40));
+        if (n > 0) {
+            if (write_chunk(c, buf, (int)n) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
+        } else if (rec.done && xStreamBufferIsEmpty(rec.sb)) {
+            break;
+        }
     }
+    if (rec.overflow) ESP_LOGW(TAG, "prebuffer overflowed; some audio dropped");
     if (write_chunk(c, NULL, 0) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
     if (io->on_thinking) io->on_thinking();
 
@@ -180,6 +225,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     result = ESP_OK;
 
 done:
+    // 確定錄音 task 已經結束，才能釋放緩衝
+    rec.stop = true;
+    while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
+    if (rec.sb) vStreamBufferDelete(rec.sb);
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
     free(buf);
