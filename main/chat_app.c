@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "v8"
+#define FW_VERSION        "0.0.8"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -376,7 +376,7 @@ static void menu_draw(void)
     names[MENU_EXIT] = "離開";
     values[MENU_EXIT] = "";
     char footer[48];
-    snprintf(footer, sizeof(footer), "ID %s  ·  %s", s_id, FW_VERSION);
+    snprintf(footer, sizeof(footer), "ID %s  ·  v%s", s_id, FW_VERSION);
     chat_ui_show_menu("設定", MENU_ROWS, names, values, s_menu_sel, footer);
 }
 
@@ -641,7 +641,7 @@ static void app_task(void *arg)
 void app_main(void)
 {
     chat_log_init();   // 最先做：之後的紀錄都會多存一份
-    ESP_LOGI(TAG, "AI Passport chat " FW_VERSION);
+    ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION);
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
         ESP_LOGE(TAG, "display init failed");
