@@ -4,6 +4,7 @@ idf_component_register(
          "chat_net.c"
          "chat_relay.c"
          "chat_settings.c"
+         "chat_log.c"
          "../assets/fonts/app_font_tc16.c"
          "../assets/avatar/avatar_img.c"
     INCLUDE_DIRS "."

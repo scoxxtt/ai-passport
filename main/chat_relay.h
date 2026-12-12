@@ -26,3 +26,6 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io);
 // 待機時定期呼叫（約每 20 秒）：送個小請求讓 HTTPS 連線保持熱著，下次對話不用重新握手。
 // 超過 idle_limit_s 秒沒對話就放掉連線省電。正在對話時會直接略過。
 void chat_relay_keep_warm(int idle_limit_s);
+
+// 上傳系統紀錄到伺服器（遠端除錯用）；正在對話時會直接放棄（回傳 ESP_ERR_TIMEOUT）。
+esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len);

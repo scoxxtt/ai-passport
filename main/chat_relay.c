@@ -123,6 +123,7 @@ static void recorder_task(void *arg)
 
 static void set_error(const chat_relay_io_t *io, const char *msg)
 {
+    ESP_LOGE(TAG, "talk error: %s", msg);
     if (io->error && io->error_cap) snprintf(io->error, io->error_cap, "%s", msg);
 }
 
@@ -426,6 +427,36 @@ void chat_relay_keep_warm(int idle_limit_s)
         if (!s_last_talk_us) s_last_talk_us = now;
     }
     xSemaphoreGive(s_lock);
+}
+
+// 把紀錄送到伺服器（POST …/log），伺服器存起來讓人遠端查看
+esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    esp_err_t r = ESP_FAIL;
+    esp_http_client_handle_t c = client_get();
+    if (c) {
+        char url[160];
+        snprintf(url, sizeof(url), "%s", CONFIG_CHAT_RELAY_URL);
+        char *slash = strrchr(url, '/');
+        if (slash) snprintf(slash, sizeof(url) - (size_t)(slash - url), "/log");
+        esp_http_client_set_url(c, url);
+        esp_http_client_set_method(c, HTTP_METHOD_POST);
+        esp_http_client_set_header(c, "x-device-id", device_id);
+        esp_http_client_set_header(c, "content-type", "text/plain; charset=utf-8");
+        if (esp_http_client_open(c, len) == ESP_OK && write_all(c, text, len) == ESP_OK &&
+            esp_http_client_fetch_headers(c) >= 0 && esp_http_client_get_status_code(c) == 200) {
+            drain(c);
+            s_last_ok_us = esp_timer_get_time();
+            r = ESP_OK;
+        } else {
+            client_drop();
+        }
+        if (s_client) esp_http_client_set_url(s_client, CONFIG_CHAT_RELAY_URL);
+    }
+    xSemaphoreGive(s_lock);
+    return r;
 }
 
 esp_err_t chat_relay_talk(const chat_relay_io_t *io)

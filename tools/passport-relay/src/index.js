@@ -80,6 +80,8 @@ export default {
         return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
       }
     }
+    // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
+    if (url.pathname === "/log") return handleLog(request, env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
     }
@@ -150,6 +152,24 @@ async function askGemini(env, wavBytes) {
   const text = parts.map((p) => p.text || "").join("").trim();
   if (!text) throw new Error("empty answer");
   return text;
+}
+
+async function handleLog(request, env, url) {
+  if (!env.MEM) return new Response("MEM binding missing\n", { status: 500 });
+  if (request.method === "POST") {
+    const id = (request.headers.get("x-device-id") || "").toLowerCase();
+    if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+    const text = (await request.text()).slice(-8000);
+    const prev = (await env.MEM.get("log:" + id)) || "";
+    const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
+    const next = (prev + `\n---- 上傳 ${stamp}（台灣時間）----\n` + text).slice(-24000);
+    await env.MEM.put("log:" + id, next, { expirationTtl: 7 * 86400 });
+    return new Response("ok\n");
+  }
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  const log = (await env.MEM.get("log:" + id)) || "（還沒有紀錄）";
+  return new Response(log, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 }
 
 function deviceAllowed(env, id) {

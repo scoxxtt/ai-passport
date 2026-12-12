@@ -10,6 +10,7 @@
 // 密碼只存在 NVS，不寫進 log。網頁上的中文用 UTF-8 跳脫字元寫，因為它們
 // 只顯示在手機上，不需要工牌字型。
 #include "chat_net.h"
+#include "chat_log.h"
 
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -552,6 +553,19 @@ static esp_err_t forget_post(httpd_req_t *req)
     return redirect_home(req);
 }
 
+// http://192.168.4.1/log —— 工牌最近的系統紀錄（除錯用）
+static esp_err_t log_get(httpd_req_t *req)
+{
+    char *buf = malloc(3200);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t n = chat_log_copy_all(buf, 3200);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, buf, (ssize_t)n);
+    free(buf);
+    return r;
+}
+
 static esp_err_t redirect_get(httpd_req_t *req)
 {
     httpd_resp_set_status(req, "302 Found");
@@ -603,10 +617,12 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
     const httpd_uri_t u_root = { .uri = "/", .method = HTTP_GET, .handler = page_get };
     const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
     const httpd_uri_t u_forget = { .uri = "/forget", .method = HTTP_POST, .handler = forget_post };
+    const httpd_uri_t u_log = { .uri = "/log", .method = HTTP_GET, .handler = log_get };
     const httpd_uri_t u_any = { .uri = "/*", .method = HTTP_GET, .handler = redirect_get };
     httpd_register_uri_handler(server, &u_root);
     httpd_register_uri_handler(server, &u_save);
     httpd_register_uri_handler(server, &u_forget);
+    httpd_register_uri_handler(server, &u_log);
     httpd_register_uri_handler(server, &u_any);
 
     if (on_ready) on_ready(ap_name);

@@ -1,0 +1,20 @@
+// main/chat_log.h —— 把系統紀錄（ESP_LOG）另外存一份在記憶體環形緩衝，方便遠端除錯。
+//
+// - 紀錄照樣從 USB 輸出，只是多存一份最近的約 3KB。
+// - 緩衝放在 RTC 記憶體：當機、看門狗重開機後還在（拔電才會清掉），
+//   開機時會補一行「上次為什麼重開機」。
+// - 連上網後由 chat_app 定期把「還沒上傳的部分」送到伺服器；
+//   設定 Wi-Fi 時也能用手機打開 http://192.168.4.1/log 直接看。
+#pragma once
+
+#include <stddef.h>
+
+void chat_log_init(void);
+
+// 複製整個緩衝（由舊到新）到 out，回傳長度（不含結尾 0）
+size_t chat_log_copy_all(char *out, size_t cap);
+
+// 複製「上次標記之後新增的部分」，回傳長度；*mark 設成這次的位置，上傳成功後呼叫 chat_log_mark_sent(*mark)
+size_t chat_log_copy_new(char *out, size_t cap, unsigned *mark);
+void chat_log_mark_sent(unsigned mark);
+unsigned chat_log_pending(void);   // 還沒上傳的 byte 數

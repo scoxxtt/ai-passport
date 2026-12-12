@@ -18,6 +18,7 @@
 #include "bsp_display.h"
 #include "bsp_i2c.h"
 #include "bsp_pins.h"
+#include "chat_log.h"
 #include "chat_net.h"
 #include "chat_relay.h"
 #include "chat_settings.h"
@@ -32,11 +33,12 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "v6"
+#define FW_VERSION        "v7"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -272,6 +274,7 @@ static esp_err_t talk_once(bool tap)
     esp_err_t r = chat_relay_talk(&io);
     if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) {
         chat_ui_set_state(CHAT_UI_ERROR, err[0] ? err : "發生錯誤，請再試一次");
+        s_log_urgent = true;   // 出錯了：紀錄盡快送上去
     }
     return r;
 }
@@ -509,6 +512,29 @@ static void warm_check(void)
         chat_relay_keep_warm(WARM_IDLE_S);
 }
 
+// ---- 遠端除錯：把系統紀錄送上伺服器（開機後第一次、出錯後馬上送，平常 10 分鐘最多一次）----
+#define LOG_UPLOAD_EVERY_US  (10LL * 60 * 1000 * 1000)
+static bool s_log_urgent = true;
+static int64_t s_last_log_us;
+
+static void log_check(void)
+{
+    if (!chat_net_connected() || s_busy || s_going_to_sleep) return;
+    if (chat_log_pending() == 0) return;
+    int64_t now = esp_timer_get_time();
+    if (!s_log_urgent && now - s_last_log_us < LOG_UPLOAD_EVERY_US) return;
+    char *buf = malloc(3100);
+    if (!buf) return;
+    unsigned mark;
+    size_t n = chat_log_copy_new(buf, 3100, &mark);
+    if (n && chat_relay_upload_log(s_id, buf, (int)n) == ESP_OK) {
+        chat_log_mark_sent(mark);
+        s_log_urgent = false;
+    }
+    s_last_log_us = now;
+    free(buf);
+}
+
 static void app_task(void *arg)
 {
     (void)arg;
@@ -547,6 +573,7 @@ static void app_task(void *arg)
         }
         power_check();
         if (uxQueueMessagesWaiting(s_queue) == 0) warm_check();
+        if (uxQueueMessagesWaiting(s_queue) == 0) log_check();
         bool net = chat_net_connected();
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
         offline_ms = net ? 0 : offline_ms + 1000;
@@ -565,6 +592,7 @@ static void app_task(void *arg)
 
 void app_main(void)
 {
+    chat_log_init();   // 最先做：之後的紀錄都會多存一份
     ESP_LOGI(TAG, "AI Passport chat " FW_VERSION);
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
