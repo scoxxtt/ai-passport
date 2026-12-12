@@ -90,7 +90,7 @@ export default {
 
     // 新版韌體（x-proto: 2）：邊想邊念，一句一句送
     if (request.headers.get("x-proto") === "2" && env.GROQ_API_KEY) {
-      return streamAnswer(env, ctx, wav(pcm, rate), id);
+      return streamAnswer(withVoice(request, env), ctx, wav(pcm, rate), id);
     }
 
     const t0 = Date.now();
@@ -351,6 +351,19 @@ function streamAnswer(env, ctx, wavBytes, id) {
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
   return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
+}
+
+// 工牌設定選單選的聲音／音調／語速（x-voice、x-pitch、x-rate），格式不對就用預設
+function withVoice(request, env) {
+  const pick = (name, re) => {
+    const v = request.headers.get(name);
+    return v && re.test(v) ? v : null;
+  };
+  const e = Object.create(env);   // 保留 env 裡的金鑰和 KV，只蓋掉語音設定
+  e.TTS_VOICE = pick("x-voice", /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
+  e.TTS_PITCH = pick("x-pitch", /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
+  e.TTS_RATE = pick("x-rate", /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  return e;
 }
 
 // 語音合成排隊：最多同時合成 2 句（先把下一句準備好），但一定照順序送出
