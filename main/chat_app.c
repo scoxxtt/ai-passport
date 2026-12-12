@@ -32,20 +32,19 @@ static volatile bool s_busy;
 static char s_id[16];
 static int s_volume = 70;
 
-static volatile bool s_up_held;     // 上鍵目前是否按著（長按 3 秒進設定用）
 static volatile bool s_in_setup_ui;
+#define OFFLINE_SETUP_MS 30000
 
 // 按鍵：
-// - OK 按住說話，放開送出；設定畫面中按 OK = 取消
+// - OK 按住說話，放開送出
 // - 上／下 一按下就調音量（不等放開，反應快、不會漏）
-// - 上鍵按住 3 秒 = 新增 Wi-Fi
+// Wi-Fi 設定不用按鍵：連不上任何已儲存的網路時自動打開設定熱點。
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 {
     (void)user;
     app_event_t e;
     if (btn == BSP_BTN_OK) {
         if (ev == BSP_BTN_PRESS) {
-            if (s_in_setup_ui) { chat_net_cancel_setup(); return; }
             s_holding = true;
             if (s_busy) return;
             e = EV_TALK;
@@ -54,10 +53,6 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
             s_holding = false;
         }
         return;
-    }
-    if (btn == BSP_BTN_UP) {
-        if (ev == BSP_BTN_PRESS) s_up_held = true;
-        else if (ev == BSP_BTN_RELEASE) s_up_held = false;
     }
     if (ev == BSP_BTN_PRESS && !s_in_setup_ui) {
         e = btn == BSP_BTN_UP ? EV_VOL_UP : EV_VOL_DOWN;
@@ -98,16 +93,6 @@ static void volume_task(void *arg)
         bsp_audio_set_volume((uint8_t)s_volume);
         chat_ui_set_volume(s_volume);
         volume_save();
-
-        // 上鍵一直按著 3 秒 → 進 Wi-Fi 設定（中途放開就只是調音量）
-        if (e == EV_VOL_UP) {
-            int ms = 0;
-            while (s_up_held && ms < 3000) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
-            if (ms >= 3000 && s_up_held && !s_busy) {
-                app_event_t st = EV_SETUP;
-                if (s_queue) xQueueSend(s_queue, &st, 0);
-            }
-        }
     }
 }
 
@@ -120,7 +105,7 @@ static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中")
 static void show_idle(void)
 {
     if (chat_net_connected()) chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
-    else chat_ui_set_state(CHAT_UI_OFFLINE, "附近沒有已儲存的 Wi-Fi，按住上鍵 3 秒新增");
+    else chat_ui_set_state(CHAT_UI_OFFLINE, "Wi-Fi 斷線，重新連線中…");
 }
 
 // 背景自動連線的進度（「連線到 XXX…」），只在沒連線時顯示
@@ -132,7 +117,7 @@ static void on_net_status(const char *st)
 static void do_talk(void)
 {
     if (!chat_net_connected()) {
-        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，長按上鍵新增網路");
+        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，重新連線中…");
         return;
     }
     s_busy = true;
@@ -188,9 +173,11 @@ static void app_task(void *arg)
         bool ok = chat_net_connect(12000) == ESP_OK;
         chat_ui_set_wifi(ok);
         show_idle();
+        if (!ok) do_setup();   // 附近沒有認識的網路：直接開設定熱點
     }
 
     bool last_net = chat_net_connected();
+    int offline_ms = 0;
     for (;;) {
         app_event_t e;
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -203,6 +190,13 @@ static void app_task(void *arg)
             }
         }
         bool net = chat_net_connected();
+        // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
+        offline_ms = net ? 0 : offline_ms + 1000;
+        if (offline_ms >= OFFLINE_SETUP_MS && !s_busy) {
+            offline_ms = 0;
+            do_setup();
+            net = chat_net_connected();
+        }
         if (net != last_net) {
             last_net = net;
             chat_ui_set_wifi(net);

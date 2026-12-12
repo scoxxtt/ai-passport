@@ -600,7 +600,24 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
     s_cancel = false;
 
     for (;;) {
-        xSemaphoreTake(s_submit, portMAX_DELAY);
+        if (xSemaphoreTake(s_submit, pdMS_TO_TICKS(RESCAN_MS)) != pdTRUE) {
+            // 沒人在操作網頁時，順便看看已儲存的網路是不是回來了（例如回到家）。
+            // 有手機連著熱點就不掃，免得掃描換頻道把手機踢掉。
+            wifi_sta_list_t sl;
+            bool phone = esp_wifi_ap_get_sta_list(&sl) == ESP_OK && sl.num > 0;
+            if (phone || s_saved_count == 0) continue;
+            if (connect_best_known(10000)) {
+                httpd_stop(server);
+                s_auto = true;
+                s_in_setup = false;
+                esp_wifi_set_mode(WIFI_MODE_STA);
+                xEventGroupSetBits(s_events, BIT_GOT_IP);
+                xSemaphoreGive(s_wifi_lock);
+                return ESP_OK;
+            }
+            scan_networks();   // 更新網頁上的清單
+            continue;
+        }
         if (s_cancel) {
             // 取消：關熱點，回到背景自動連已儲存的網路
             s_cancel = false;

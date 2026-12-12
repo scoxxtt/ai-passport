@@ -277,8 +277,7 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
     lv_label_set_text_fmt(steps,
         "1. 手機連上 Wi-Fi：\n   %s\n"
         "2. 瀏覽器開啟：\n   192.168.4.1\n"
-        "3. 點選要連的網路\n   （只支援 2.4GHz，已儲存的不用再打密碼）\n"
-        "按 OK 取消",
+        "3. 點選要連的網路\n   （只支援 2.4GHz，已儲存的不用再打密碼）",
         ap_name);
 
     s_status = label(s_scr, &s_font, COL_THINK);
