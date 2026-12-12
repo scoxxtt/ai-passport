@@ -205,6 +205,21 @@ static void battery_task(void *arg)
     }
 }
 
+// ---- 連線保溫：待機時每 20 秒送個小請求，讓下次按 OK 不用重新做 2～4 秒的加密握手。
+// 5 分鐘沒對話就停止，讓 Wi-Fi 省電。
+#define WARM_EVERY_MS   20000
+#define WARM_IDLE_S     300
+
+static void warm_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    for (;;) {
+        if (chat_net_connected() && !s_busy) chat_relay_keep_warm(WARM_IDLE_S);
+        vTaskDelay(pdMS_TO_TICKS(WARM_EVERY_MS));
+    }
+}
+
 static void app_task(void *arg)
 {
     (void)arg;
@@ -276,4 +291,5 @@ void app_main(void)
     // 錄音迴圈 + HTTPS 需要較大的堆疊
     xTaskCreate(app_task, "chat_app", 8192, NULL, 4, NULL);
     xTaskCreate(battery_task, "chat_batt", 3072, NULL, 2, NULL);
+    xTaskCreate(warm_task, "chat_warm", 8192, NULL, 3, NULL);
 }

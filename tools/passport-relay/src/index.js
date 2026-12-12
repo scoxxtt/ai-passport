@@ -31,6 +31,12 @@
 //   text      bytes        回答文字
 //   rate      uint32       語音格式：0 = 沒有語音；RATE_MP3 = 後面是 MP3；其他 = PCM 取樣率
 //   audio     bytes...     MP3，或 16-bit 單聲道 PCM，一直到結尾
+//
+// 新版韌體送 x-proto: 2 時改用串流格式（AI 邊想、語音邊合成邊送）：
+//   "PPT2"，接著一格一格：type u8 | len uint32 | data
+//     'T' 一句回答文字（接在前面的後面顯示）
+//     'A' 一段 MP3
+//     'E' 結束
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 
@@ -81,6 +87,11 @@ export default {
     if (request.headers.get("x-encoding") === "mulaw") pcm = ulawToPcm(pcm);
     if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住 OK 久一點再說。", null);
     if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
+
+    // 新版韌體（x-proto: 2）：邊想邊念，一句一句送
+    if (request.headers.get("x-proto") === "2" && env.GROQ_API_KEY) {
+      return streamAnswer(env, ctx, wav(pcm, rate), id);
+    }
 
     const t0 = Date.now();
     let text;
@@ -283,6 +294,157 @@ async function raceAnswer(env, heard, hist) {
     console.log("groq failed:", String(e.message || e).slice(0, 120));
     return await geminiText(env, heard, hist);
   }
+}
+
+// ---- 串流：AI 一邊產生文字，一邊切成句子送去合成語音，第一句好了就先播 ----
+function streamAnswer(env, ctx, wavBytes, id) {
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const enc = new TextEncoder();
+  const frame = (type, data) => {
+    const out = new Uint8Array(5 + data.length);
+    out[0] = type.charCodeAt(0);
+    new DataView(out.buffer).setUint32(1, data.length, true);
+    out.set(data, 5);
+    return w.write(out);
+  };
+  const pump = (async () => {
+    const t0 = Date.now();
+    const speaker = makeSpeaker(env, (d) => frame("A", d));
+    let said = 0;
+    const say = async (sentence) => {
+      if (said === 0) console.log("first sentence", Date.now() - t0, "ms");
+      said++;
+      await frame("T", enc.encode(sentence));
+      speaker.add(sentence);
+    };
+    try {
+      await w.write(enc.encode("PPT2"));
+      const [heard, hist] = await Promise.all([groqTranscribe(env, wavBytes), loadHistory(env, id)]);
+      console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+      if (!heard) {
+        await say("沒聽清楚，可以再說一次嗎？");
+      } else {
+        let answer = "";
+        try {
+          answer = await groqStream(env, heard, hist, say);
+        } catch (e) {
+          console.log("groq stream failed:", String(e.message || e).slice(0, 120));
+          if (said === 0) {
+            answer = await geminiText(env, heard, hist);
+            await say(answer);
+          }
+        }
+        console.log("answer ok", Date.now() - t0, "ms");
+        if (answer) await saveHistory(env, id, hist, heard, answer);
+      }
+    } catch (e) {
+      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      if (said === 0) await say("AI 沒有回應：" + shortErr(e));
+    }
+    await speaker.finish();
+    console.log("all done", Date.now() - t0, "ms");
+    try {
+      await frame("E", new Uint8Array(0));
+      await w.close();
+    } catch (e) {}
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
+  return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
+}
+
+// 語音合成排隊：最多同時合成 2 句（先把下一句準備好），但一定照順序送出
+function makeSpeaker(env, write) {
+  let chain = Promise.resolve();
+  let active = 0;
+  const waiters = [];
+  const acquire = () => (active < 2 ? (active++, Promise.resolve()) : new Promise((r) => waiters.push(r)));
+  const release = () => {
+    const next = waiters.shift();
+    if (next) next();
+    else active--;
+  };
+  return {
+    add(text) {
+      const job = { buf: [], live: false };
+      job.done = acquire()
+        .then(() => edgeTts(env, text, null, (c) => (job.live ? write(c) : void job.buf.push(c))))
+        .catch((e) => console.log("tts failed:", String(e.message || e).slice(0, 80)))
+        .finally(release);
+      chain = chain.then(async () => {
+        for (const c of job.buf) await write(c);   // 先送已經合成好的部分
+        job.buf = [];
+        job.live = true;                            // 之後收到的直接送
+        await job.done;
+      });
+    },
+    finish() {
+      return chain;
+    },
+  };
+}
+
+// Groq 串流回答：每湊滿一句（。！？或換行）就交給 onSentence；回傳完整回答
+async function groqStream(env, heard, hist, onSentence) {
+  const model = env.GROQ_MODEL || "openai/gpt-oss-20b";
+  const body = {
+    model,
+    stream: true,
+    messages: [
+      { role: "system", content: SYSTEM_PROMPT },
+      ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
+      { role: "user", content: heard },
+    ],
+    max_completion_tokens: 600,
+    temperature: 0.7,
+  };
+  if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low";
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`${res.status} chat ${(await res.text()).slice(0, 160)}`);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let pending = "", buf = "", full = "", sentences = 0;
+  const flush = async (force) => {
+    for (;;) {
+      let idx = -1;
+      const m = /[。！？!?；;\n]/.exec(buf);
+      if (m) idx = m.index;
+      else if (sentences === 0 && buf.length >= 14) {
+        // 第一句太長時，在逗號先切一刀，讓聲音早點出來
+        const c = buf.search(/[，,、：]/);
+        if (c >= 6) idx = c;
+      }
+      if (idx < 0) break;
+      const piece = buf.slice(0, idx + 1).trim();
+      buf = buf.slice(idx + 1);
+      if (piece) { sentences++; await onSentence(piece); }
+    }
+    if (force && buf.trim()) { sentences++; await onSentence(buf.trim()); buf = ""; }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    pending += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let c = "";
+      try { c = JSON.parse(data)?.choices?.[0]?.delta?.content || ""; } catch (e) {}
+      if (c) { buf += c; full += c; await flush(false); }
+    }
+  }
+  await flush(true);
+  if (!full.trim()) throw new Error("empty groq answer");
+  return full.trim();
 }
 
 async function groqTranscribe(env, wavBytes) {

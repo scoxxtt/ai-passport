@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "mp3dec.h"
@@ -189,8 +190,64 @@ static int pcm_level(const int16_t *s, int n)
     return lv > 100 ? 100 : lv;
 }
 
+// ---- 讀回應：PPT1 直接讀；PPT2 是一格一格的 frame（文字、語音穿插）----
+typedef struct {
+    esp_http_client_handle_t c;
+    const chat_relay_io_t *io;
+    bool framed;          // PPT2
+    uint32_t left;        // 目前這格語音還剩幾 byte
+    bool ended;
+    char *text;           // 累積的回答文字
+    size_t text_len, text_cap;
+} reader_t;
+
+// 讀出下一段 MP3 資料；回傳 0 表示結束
+static int read_audio(reader_t *rd, uint8_t *buf, int len)
+{
+    if (!rd->framed) return esp_http_client_read(rd->c, (char *)buf, len);
+    while (rd->left == 0) {
+        if (rd->ended) return 0;
+        uint8_t h[5];
+        if (read_full(rd->c, h, 5) != 5) { rd->ended = true; return 0; }
+        uint32_t n = le32(h + 1);
+        if (h[0] == 'A') {
+            rd->left = n;
+        } else if (h[0] == 'T') {
+            // 新的一句：接在原本的文字後面（放不下的部分丟掉）
+            while (n > 0) {
+                char tmp[64];
+                int k = read_full(rd->c, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
+                if (k <= 0) { rd->ended = true; return 0; }
+                size_t room = rd->text_cap - 1 - rd->text_len;
+                size_t cp = (size_t)k < room ? (size_t)k : room;
+                memcpy(rd->text + rd->text_len, tmp, cp);
+                rd->text_len += cp;
+                n -= k;
+            }
+            // 不要停在 UTF-8 字元中間
+            size_t L = rd->text_len;
+            while (L > 0 && ((uint8_t)rd->text[L - 1] & 0xC0) == 0x80) L--;
+            if (L > 0 && (uint8_t)rd->text[L - 1] >= 0xC0) {
+                uint8_t lead = (uint8_t)rd->text[L - 1];
+                size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+                if (rd->text_len - (L - 1) < need) rd->text_len = L - 1;
+            }
+            rd->text[rd->text_len] = '\0';
+            if (rd->io->on_text) rd->io->on_text(rd->text);
+        } else {   // 'E' 或看不懂的：結束
+            rd->ended = true;
+            return 0;
+        }
+    }
+    int want = len < (int)rd->left ? len : (int)rd->left;
+    int r = esp_http_client_read(rd->c, (char *)buf, want);
+    if (r <= 0) { rd->ended = true; return 0; }
+    rd->left -= r;
+    return r;
+}
+
 // 邊收 MP3 邊解碼邊播。回傳 ESP_OK 表示播完（或連線結束）。
-static esp_err_t play_mp3(esp_http_client_handle_t c, const chat_relay_io_t *io)
+static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
 {
     uint8_t *in = malloc(MP3_IN_CAP);
     int16_t *pcm = malloc(MP3_OUT_SAMPLES * sizeof(int16_t));
@@ -210,7 +267,7 @@ static esp_err_t play_mp3(esp_http_client_handle_t c, const chat_relay_io_t *io)
     for (;;) {
         // 補資料：緩衝少於一半、或解碼器說資料不夠時就讀
         while (!eof && (fill < MP3_IN_CAP / 2 || need) && fill < MP3_IN_CAP) {
-            int r = esp_http_client_read(c, (char *)in + fill, MP3_IN_CAP - fill);
+            int r = read_audio(rd, in + fill, MP3_IN_CAP - fill);
             if (r <= 0) { eof = true; break; }
             fill += r;
             need = false;
@@ -268,14 +325,18 @@ static esp_err_t play_mp3(esp_http_client_handle_t c, const chat_relay_io_t *io)
     return ESP_OK;
 }
 
-esp_err_t chat_relay_talk(const chat_relay_io_t *io)
-{
-    esp_err_t result = ESP_FAIL;
-    recorder_t rec = { 0 };
-    uint8_t *buf = NULL;
-    char *text = NULL;
-    log_heap("start");
+// ---- 連線：同一條 HTTPS 連線重複使用（keep-alive），省掉每次 2～4 秒的加密握手 ----
+// 待機時 chat_relay_keep_warm() 會定期送一個很小的請求，讓連線不被伺服器關掉。
+#define WARM_REUSE_US    (25LL * 1000 * 1000)   // 連線閒置超過這麼久就不信任，重新連
+static esp_http_client_handle_t s_client;
+static SemaphoreHandle_t s_lock;
+static int64_t s_last_ok_us;    // 上次成功收完回應的時間
+static int64_t s_last_talk_us;  // 上次對話時間
 
+static esp_http_client_handle_t client_get(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (s_client) return s_client;
     esp_http_client_config_t cfg = {
         .url = CONFIG_CHAT_RELAY_URL,
         .method = HTTP_METHOD_POST,
@@ -283,14 +344,78 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
-        .keep_alive_enable = false,
+        .keep_alive_enable = true,
     };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) { set_error(io, "記憶體不足"); return ESP_ERR_NO_MEM; }
+    s_client = esp_http_client_init(&cfg);
+    return s_client;
+}
+
+static void client_drop(void)
+{
+    if (!s_client) return;
+    esp_http_client_close(s_client);
+    esp_http_client_cleanup(s_client);
+    s_client = NULL;
+    s_last_ok_us = 0;
+}
+
+// 把這次回應剩下的部分讀完，連線才能給下一次用
+static void drain(esp_http_client_handle_t c)
+{
+    char tmp[64];
+    for (int i = 0; i < 64; i++) {
+        if (esp_http_client_read(c, tmp, sizeof(tmp)) <= 0) break;
+    }
+}
+
+void chat_relay_keep_warm(int idle_limit_s)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    int64_t now = esp_timer_get_time();
+    // 太久沒用就讓連線自然斷掉，省電
+    if (s_last_talk_us && now - s_last_talk_us > (int64_t)idle_limit_s * 1000000) {
+        if (xSemaphoreTake(s_lock, 0) == pdTRUE) { client_drop(); xSemaphoreGive(s_lock); }
+        return;
+    }
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;   // 正在對話
+    esp_http_client_handle_t c = client_get();
+    if (c) {
+        esp_http_client_set_method(c, HTTP_METHOD_GET);
+        bool ok = esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0 &&
+                  esp_http_client_get_status_code(c) > 0;
+        if (ok) {
+            drain(c);
+            s_last_ok_us = esp_timer_get_time();
+        } else {
+            client_drop();
+        }
+        if (!s_last_talk_us) s_last_talk_us = now;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t chat_relay_talk(const chat_relay_io_t *io)
+{
+    esp_err_t result = ESP_FAIL;
+    recorder_t rec = { 0 };
+    uint8_t *buf = NULL;
+    char *text = NULL;
+    bool keep_conn = false;
+    log_heap("start");
+
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_last_talk_us = esp_timer_get_time();
+    bool fresh = s_last_ok_us == 0 || esp_timer_get_time() - s_last_ok_us > WARM_REUSE_US;
+    if (fresh) client_drop();
+    esp_http_client_handle_t c = client_get();
+    if (!c) { xSemaphoreGive(s_lock); set_error(io, "記憶體不足"); return ESP_ERR_NO_MEM; }
+    esp_http_client_set_method(c, HTTP_METHOD_POST);
     esp_http_client_set_header(c, "content-type", "application/octet-stream");
     esp_http_client_set_header(c, "x-device-id", io->device_id);
     esp_http_client_set_header(c, "x-sample-rate", "16000");
     esp_http_client_set_header(c, "x-encoding", "mulaw");
+    esp_http_client_set_header(c, "x-proto", "2");
 
     buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
     text = malloc(TEXT_CAP);
@@ -312,13 +437,25 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (io->on_seconds) io->on_seconds(1);
     log_heap("rec");
 
-    // 2. 同時建立 HTTPS 連線
+    // 2. 開始請求（連線還熱著就直接用，不然重新握手）
     int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(c, -1) != ESP_OK) {
-        set_error(io, "連不上伺服器，請確認網路");
-        goto done;
+        // 舊連線可能已經被伺服器關掉：重新連一次
+        ESP_LOGW(TAG, "reuse failed, reconnecting");
+        client_drop();
+        c = client_get();
+        if (!c) { set_error(io, "記憶體不足"); goto done; }
+        esp_http_client_set_header(c, "content-type", "application/octet-stream");
+        esp_http_client_set_header(c, "x-device-id", io->device_id);
+        esp_http_client_set_header(c, "x-sample-rate", "16000");
+        esp_http_client_set_header(c, "x-encoding", "mulaw");
+        esp_http_client_set_header(c, "x-proto", "2");
+        if (esp_http_client_open(c, -1) != ESP_OK) {
+            set_error(io, "連不上伺服器，請確認網路");
+            goto done;
+        }
     }
-    ESP_LOGI(TAG, "tls open %d ms", (int)((esp_timer_get_time() - t_open) / 1000));
+    ESP_LOGI(TAG, "open %d ms (%s)", (int)((esp_timer_get_time() - t_open) / 1000), fresh ? "new" : "reused");
     log_heap("tls");
 
     // 3. 把緩衝裡的聲音送出去，直到錄音結束而且緩衝清空
@@ -334,7 +471,12 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (write_chunk(c, NULL, 0) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
     if (io->on_thinking) io->on_thinking();
 
-    // 3. 等回答
+    // 錄音已經結束：先把錄音緩衝還給系統，MP3 解碼需要記憶體
+    rec.stop = true;
+    while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
+    if (rec.sb) { vStreamBufferDelete(rec.sb); rec.sb = NULL; }
+
+    // 4. 等回答
     int64_t len = esp_http_client_fetch_headers(c);
     int status = esp_http_client_get_status_code(c);
     ESP_LOGI(TAG, "status=%d len=%lld", status, (long long)len);
@@ -343,59 +485,43 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         set_error(io, text);
         goto done;
     }
-    uint8_t hdr[8];
-    if (read_full(c, hdr, 8) != 8 || memcmp(hdr, "PPT1", 4) != 0) { set_error(io, "回應格式不對"); goto done; }
-    uint32_t tlen = le32(hdr + 4);
-    uint32_t keep = tlen < TEXT_CAP - 1 ? tlen : TEXT_CAP - 1;
-    if (read_full(c, text, keep) != (int)keep) { set_error(io, "回應中斷"); goto done; }
-    for (uint32_t skip = tlen - keep; skip > 0;) {   // 太長的部分丟掉
-        int r = read_full(c, buf, skip > PLAY_BYTES ? PLAY_BYTES : skip);
-        if (r <= 0) break;
-        skip -= r;
-    }
-    // 截斷時不要切在 UTF-8 字元中間
-    if (keep < tlen) {   // 被截斷：去掉最後一個（可能不完整的）字
-        while (keep > 0 && ((uint8_t)text[keep - 1] & 0xC0) == 0x80) keep--;
-        if (keep > 0 && (uint8_t)text[keep - 1] >= 0xC0) keep--;
-    }
-    text[keep] = '\0';
-    if (io->on_text) io->on_text(text);
+    uint8_t magic[4];
+    if (read_full(c, magic, 4) != 4) { set_error(io, "回應中斷"); goto done; }
+    reader_t rd = { .c = c, .io = io, .text = text, .text_cap = TEXT_CAP };
+    text[0] = '\0';
 
-    uint8_t rate_b[4];
-    if (read_full(c, rate_b, 4) != 4) { result = ESP_OK; goto done; }
-    uint32_t rate = le32(rate_b);
-    if (rate == 0) { result = ESP_OK; goto done; }   // 沒有語音（例如 TTS 額度用完）
-
-    // 錄音早就結束了：先把錄音緩衝還給系統，MP3 解碼需要記憶體
-    rec.stop = true;
-    while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
-    if (rec.sb) { vStreamBufferDelete(rec.sb); rec.sb = NULL; }
-
-    if (rate == RATE_MP3) {
-        play_mp3(c, io);
-        memset(buf, 0, PLAY_BYTES);   // 補一段靜音，讓最後一個字播完整
-        for (int i = 0; i < 4; i++) bsp_audio_write(buf, PLAY_BYTES);
-        result = ESP_OK;
+    if (memcmp(magic, "PPT2", 4) == 0) {
+        // 新格式：文字一句一句來，語音邊合成邊送
+        rd.framed = true;
+        play_mp3(&rd, io);
+        if (rd.text_len == 0 && io->on_text) io->on_text("");
+        keep_conn = rd.ended;
+    } else if (memcmp(magic, "PPT1", 4) == 0) {
+        uint8_t lb[4];
+        if (read_full(c, lb, 4) != 4) { set_error(io, "回應中斷"); goto done; }
+        uint32_t tlen = le32(lb);
+        uint32_t keep = tlen < TEXT_CAP - 1 ? tlen : TEXT_CAP - 1;
+        if (read_full(c, text, keep) != (int)keep) { set_error(io, "回應中斷"); goto done; }
+        for (uint32_t skip = tlen - keep; skip > 0;) {
+            int r = read_full(c, buf, skip > PLAY_BYTES ? PLAY_BYTES : skip);
+            if (r <= 0) break;
+            skip -= r;
+        }
+        if (keep < tlen) {
+            while (keep > 0 && ((uint8_t)text[keep - 1] & 0xC0) == 0x80) keep--;
+            if (keep > 0 && (uint8_t)text[keep - 1] >= 0xC0) keep--;
+        }
+        text[keep] = '\0';
+        if (io->on_text) io->on_text(text);
+        uint8_t rate_b[4];
+        if (read_full(c, rate_b, 4) == 4 && le32(rate_b) == RATE_MP3) play_mp3(&rd, io);
+        keep_conn = true;
+    } else {
+        set_error(io, "回應格式不對");
         goto done;
     }
-    if (rate != SAMPLE_RATE && bsp_audio_set_format(rate, 16, 1) != ESP_OK) { result = ESP_OK; goto done; }
-
-    // 4. 邊收邊播
-    if (io->on_speaking) io->on_speaking();
-    int carry = 0;   // 上一包剩下的奇數 byte
-    for (;;) {
-        int r = esp_http_client_read(c, (char *)buf + carry, PLAY_BYTES - carry);
-        if (r <= 0) break;
-        int total = carry + r;
-        int even = total & ~1;
-        if (even && bsp_audio_write(buf, even) != ESP_OK) break;
-        carry = total - even;
-        if (carry) buf[0] = buf[even];
-    }
-    // 補一段靜音，讓最後一個字播完整
-    memset(buf, 0, PLAY_BYTES);
+    memset(buf, 0, PLAY_BYTES);   // 補一段靜音，讓最後一個字播完整
     for (int i = 0; i < 4; i++) bsp_audio_write(buf, PLAY_BYTES);
-    if (rate != SAMPLE_RATE) bsp_audio_set_format(SAMPLE_RATE, 16, 1);
     result = ESP_OK;
 
 done:
@@ -403,8 +529,14 @@ done:
     rec.stop = true;
     while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
     if (rec.sb) vStreamBufferDelete(rec.sb);
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    if (keep_conn && c) {
+        drain(c);
+        s_last_ok_us = esp_timer_get_time();
+    } else {
+        client_drop();
+    }
+    s_last_talk_us = esp_timer_get_time();
+    xSemaphoreGive(s_lock);
     free(buf);
     free(text);
     log_heap("end");
