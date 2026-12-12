@@ -260,7 +260,11 @@ static void scan_networks(void)
             if (!ssid[0]) continue;
             bool dup = false;
             for (int j = 0; j < s_scan_count; j++) dup |= strcmp(s_scan[j], ssid) == 0;
-            if (!dup) snprintf(s_scan[s_scan_count++], sizeof(s_scan[0]), "%s", ssid);
+            if (!dup) {
+                size_t n = strnlen(ssid, sizeof(s_scan[0]) - 1);
+                memcpy(s_scan[s_scan_count], ssid, n);
+                s_scan[s_scan_count++][n] = '\0';
+            }
         }
     }
     free(recs);
@@ -313,8 +317,9 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
         vTaskDelay(pdMS_TO_TICKS(500));  // 讓網頁回應先送出去
 
         wifi_config_t sta = { 0 };
-        snprintf((char *)sta.sta.ssid, sizeof(sta.sta.ssid), "%s", s_new_ssid);
-        snprintf((char *)sta.sta.password, sizeof(sta.sta.password), "%s", s_new_pass);
+        // ssid 最多 32 bytes、密碼最多 64 bytes，不一定以 '\0' 結尾（ESP-IDF 規定）
+        memcpy(sta.sta.ssid, s_new_ssid, strnlen(s_new_ssid, sizeof(sta.sta.ssid)));
+        memcpy(sta.sta.password, s_new_pass, strnlen(s_new_pass, sizeof(sta.sta.password)));
         sta.sta.threshold.authmode = s_new_pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
         memset(s_new_pass, 0, sizeof(s_new_pass));
         esp_wifi_disconnect();
