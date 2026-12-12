@@ -1,0 +1,178 @@
+// passport-relay —— AI 工牌的 Gemini 中繼站（Cloudflare Worker）
+//
+// 流程：工牌 POST 錄音(PCM) → 這裡包成 WAV 交給 Gemini 聽並回答
+//       → 再請 Gemini TTS 念出來 → 把「文字 + 語音」一起回傳給工牌
+//
+// 需要在 Cloudflare 設定的密鑰（Settings → Variables and Secrets，類型選 Secret）：
+//   GEMINI_API_KEY  你在 Google AI Studio 申請的金鑰
+// 一般變數（Settings → Variables and Secrets，類型選 Text）：
+//   DEVICE_IDS      允許使用的工牌 ID（工牌螢幕上會顯示），多台用逗號分隔
+//                   沒列在這裡的裝置一律拒絕，防止別人盜用你的 Gemini 額度
+// 可選（不填就用預設值）：
+//   CHAT_MODEL      預設 gemini-flash-latest（Google 會自動指向最新的 Flash）
+//   TTS_MODEL       預設 gemini-3.1-flash-tts-preview
+//   TTS_VOICE       預設 Kore
+//
+// 回傳給工牌的二進位格式（小端序）：
+//   "PPT1"                 4 bytes 識別碼
+//   text_len  uint32       回答文字的 UTF-8 長度
+//   text      bytes        回答文字
+//   rate      uint32       語音取樣率（0 = 沒有語音，只顯示文字）
+//   pcm       bytes...     16-bit 單聲道 PCM，一直到結尾
+
+import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
+
+const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
+
+const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用者在台灣。
+一律用台灣慣用的繁體中文口語回答，語氣自然。
+回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列或表情符號。
+如果聽不清楚，就簡短請對方再說一次。`;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/") {
+      return new Response("passport-relay OK\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (request.method !== "POST" || url.pathname !== "/chat") {
+      return new Response("Not found\n", { status: 404 });
+    }
+    const id = (request.headers.get("x-device-id") || "").toLowerCase();
+    const allowed = (env.DEVICE_IDS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+    if (!id || !allowed.includes(id)) {
+      return reply(env, `這台工牌還沒授權。請把 ID ${id || "?"} 加到 Cloudflare 的 DEVICE_IDS。`, null);
+    }
+    if (!env.GEMINI_API_KEY) {
+      return new Response("GEMINI_API_KEY not set\n", { status: 500 });
+    }
+
+    const rate = parseInt(request.headers.get("x-sample-rate") || "16000", 10);
+    const pcm = new Uint8Array(await request.arrayBuffer());
+    if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住 OK 久一點再說。", null);
+    if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
+
+    let text;
+    try {
+      text = await askGemini(env, wav(pcm, rate));
+    } catch (e) {
+      return reply(env, "Gemini 沒有回應：" + shortErr(e), null);
+    }
+
+    let audio = null;
+    try {
+      audio = await speak(env, text);
+    } catch (e) {
+      // TTS 免費額度用完或失敗時，只回文字
+      console.log("TTS failed:", e.message);
+    }
+    return reply(env, text, audio);
+  },
+};
+
+async function askGemini(env, wavBytes) {
+  const model = env.CHAT_MODEL || "gemini-flash-latest";
+  const body = {
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: [{
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+        { text: "請回答錄音裡的問題或回應錄音裡說的話。" },
+      ],
+    }],
+    generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+  };
+  const data = await gemini(env, model, body);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const text = parts.map((p) => p.text || "").join("").trim();
+  if (!text) throw new Error("empty answer");
+  return text;
+}
+
+async function speak(env, text) {
+  const model = env.TTS_MODEL || "gemini-3.1-flash-tts-preview";
+  const body = {
+    contents: [{ parts: [{ text }] }],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.TTS_VOICE || "Kore" } } },
+    },
+  };
+  const data = await gemini(env, model, body);
+  const inline = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
+  if (!inline?.data) throw new Error("no audio");
+  const m = /rate=(\d+)/.exec(inline.mimeType || "");
+  const srcRate = m ? parseInt(m[1], 10) : 24000;
+  // 工牌固定用 16kHz 播放，避免音訊晶片切換取樣率
+  return { rate: 16000, pcm: resample(unb64(inline.data), srcRate, 16000) };
+}
+
+async function gemini(env, model, body) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
+function reply(env, text, audio) {
+  const t = new TextEncoder().encode(text);
+  const pcm = audio ? audio.pcm : new Uint8Array(0);
+  const out = new Uint8Array(12 + t.length + pcm.length);
+  const v = new DataView(out.buffer);
+  out.set([0x50, 0x50, 0x54, 0x31], 0); // "PPT1"
+  v.setUint32(4, t.length, true);
+  out.set(t, 8);
+  v.setUint32(8 + t.length, audio ? audio.rate : 0, true);
+  out.set(pcm, 12 + t.length);
+  return new Response(out, { headers: { "content-type": "application/octet-stream" } });
+}
+
+function resample(bytes, from, to) {
+  if (from === to) return bytes;
+  const src = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length >> 1);
+  const n = Math.floor((src.length * to) / from);
+  const dst = new Int16Array(n);
+  const step = from / to;
+  for (let i = 0; i < n; i++) {
+    const x = i * step, j = x | 0, f = x - j;
+    const a = src[j], b = j + 1 < src.length ? src[j + 1] : a;
+    dst[i] = a + (b - a) * f;
+  }
+  return new Uint8Array(dst.buffer);
+}
+
+function wav(pcm, rate) {
+  const h = new DataView(new ArrayBuffer(44));
+  const s = (o, str) => [...str].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  s(0, "RIFF"); h.setUint32(4, 36 + pcm.length, true); s(8, "WAVE");
+  s(12, "fmt "); h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true);
+  s(36, "data"); h.setUint32(40, pcm.length, true);
+  const out = new Uint8Array(44 + pcm.length);
+  out.set(new Uint8Array(h.buffer), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
+function b64(bytes) {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString("base64");
+}
+
+function unb64(str) {
+  return new Uint8Array(Buffer.from(str, "base64"));
+}
+
+function shortErr(e) {
+  const m = String(e.message || e);
+  if (m.startsWith("429")) return "免費額度暫時用完，等一下再試。";
+  if (m.startsWith("400") || m.startsWith("403")) return "金鑰或模型設定有問題。";
+  return m.slice(0, 40);
+}

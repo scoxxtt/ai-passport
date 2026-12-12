@@ -1,0 +1,53 @@
+name: Gemini chat firmware
+
+# 推到 gemini-chat 分支就自動編譯。成功或失敗都會把編譯紀錄（和韌體）
+# 強制推到 ci-out 分支，方便在沒有 Actions 權限的環境讀取結果。
+on:
+  push:
+    branches:
+      - gemini-chat
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gemini-chat-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build firmware (ESP-IDF 5.5.3 / esp32c3)
+        id: build
+        continue-on-error: true
+        uses: espressif/esp-idf-ci-action@9d38657f3d789ca759b2b37aaf5ceffbc42c4f0d # v1
+        with:
+          esp_idf_version: v5.5.3
+          target: esp32c3
+          command: bash -c 'set -o pipefail; ./tools/validate.sh --firmware 2>&1 | tee build.log'
+
+      - name: Publish build output to ci-out
+        if: always()
+        env:
+          OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          mkdir -p out
+          sudo chown -R "$(id -u)" . || true
+          if [ -f build.log ]; then tail -n 400 build.log > out/build-tail.log; grep -nE "error|Error|ERROR|warning: implicit" build.log | head -n 200 > out/build-errors.log || true; fi
+          if [ -f build/FoloToy-AI-Passport-full.bin ]; then cp build/FoloToy-AI-Passport-full.bin out/; fi
+          printf 'outcome=%s\nsha=%s\ndate=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" > out/STATUS
+          cd out
+          git init -q -b ci-out
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -A
+          git commit -q -m "build ${GITHUB_SHA} ${OUTCOME}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" ci-out
+
+      - name: Fail if build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1

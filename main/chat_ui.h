@@ -1,0 +1,26 @@
+// main/chat_ui.h —— Gemini 對講工牌的畫面。所有函式內部自己拿 LVGL 鎖，任何 task 都能呼叫。
+#pragma once
+
+#include <stdbool.h>
+
+typedef enum {
+    CHAT_UI_IDLE = 0,    // 等待按住 OK
+    CHAT_UI_RECORDING,   // 錄音中
+    CHAT_UI_THINKING,    // 等 Gemini 回答
+    CHAT_UI_SPEAKING,    // 播放回答
+    CHAT_UI_ERROR,       // 出錯（網路、額度……）
+    CHAT_UI_OFFLINE,     // 還沒連上 Wi-Fi
+} chat_ui_state_t;
+
+void chat_ui_init(const char *device_id);
+
+// 主畫面
+void chat_ui_show_main(void);
+void chat_ui_set_state(chat_ui_state_t state, const char *status);
+void chat_ui_set_answer(const char *text);
+void chat_ui_set_seconds(int seconds);
+void chat_ui_set_volume(int percent);
+void chat_ui_set_wifi(bool connected);
+
+// Wi-Fi 設定畫面
+void chat_ui_show_setup(const char *ap_name, const char *status);

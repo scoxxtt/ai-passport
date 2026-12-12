@@ -1,0 +1,10 @@
+menu "Gemini chat badge"
+
+config CHAT_RELAY_URL
+    string "passport-relay Worker URL"
+    default "https://passport-relay.scoxxtt.workers.dev/chat"
+    help
+        Cloudflare Worker endpoint that turns recorded speech into a Gemini
+        answer with synthesized speech. See tools/passport-relay/.
+
+endmenu
