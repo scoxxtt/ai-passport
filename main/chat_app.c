@@ -401,7 +401,6 @@ static void menu_event(app_event_t e)
         if (s_menu_sel < SET_COUNT) {
             settings_next((chat_setting_t)s_menu_sel);
             if (s_menu_sel == SET_BRIGHT) screen_set(SCR_ON);   // 亮度馬上看得到
-            if (s_menu_sel == SET_THEME) chat_ui_set_theme(settings_get(SET_THEME));   // 選單馬上換色
         } else if (s_menu_sel == MENU_WIFI) {
             s_menu_open = false;
             settings_save();
@@ -640,7 +639,6 @@ void app_main(void)
     chat_net_device_id(s_id, sizeof(s_id));
     volume_load();
 
-    chat_ui_set_theme(settings_get(SET_THEME));
     chat_ui_init(s_id);
     chat_ui_show_main();
     chat_ui_set_volume(s_volume);

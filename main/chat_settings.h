@@ -6,7 +6,6 @@
 
 typedef enum {
     SET_BRIGHT = 0,   // 螢幕亮度
-    SET_THEME,        // 畫面主題：賽博 / 經典
     SET_SCREEN,       // 多久沒動作關螢幕
     SET_SLEEP,        // 多久沒動作進入休眠
     SET_MODE,         // 對話模式：按住說話 / 按一下開始
