@@ -1,7 +1,7 @@
 // passport-relay —— AI 工牌的 Gemini 中繼站（Cloudflare Worker）
 //
 // 流程：工牌 POST 錄音(PCM) → Groq Whisper 轉文字（很快）
-//       → 同時問 Gemini 和 Groq：Gemini 在 GEMINI_WAIT_MS 內回就用 Gemini，否則用 Groq
+//       → Groq 回答（失敗才問 Gemini）
 //       → 微軟 Edge 線上語音（台灣女聲）念成 MP3（失敗就只回文字）→ 把「文字 + 語音」一起回傳給工牌
 //       沒設 GROQ_API_KEY 時退回舊流程：Gemini 直接聽錄音回答。
 //
@@ -18,7 +18,6 @@
 //   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
 //   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
 //   GROQ_MODEL      預設 openai/gpt-oss-120b
-//   GEMINI_WAIT_MS  預設 4500：等 Gemini 回答的時間，超過就改用 Groq
 //   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
 //                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
 //   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
@@ -47,7 +46,7 @@ const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用�
 你會記得這段對話前面說過的內容，請接著上下文回答。`;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
@@ -94,15 +93,21 @@ export default {
     const t1 = Date.now();
     console.log("answer ok", t1 - t0, "ms, audio bytes", pcm.length);
 
-    let audio = null;
-    try {
-      audio = await speak(env, text);
-      console.log("tts ok", Date.now() - t1, "ms");
-    } catch (e) {
-      // TTS 太慢、額度用完或失敗時，只回文字
-      console.log("tts failed", Date.now() - t1, "ms:", String(e.message || e));
-    }
-    return reply(env, text, audio);
+    // 邊合成邊傳：文字先送出，Edge 語音一收到就轉給工牌，不用等整段念完
+    const { readable, writable } = new TransformStream();
+    const w = writable.getWriter();
+    const pump = (async () => {
+      try {
+        await w.write(replyHeader(text, RATE_MP3));
+        const n = await edgeTts(env, text, null, (chunk) => w.write(chunk));
+        console.log("tts ok", Date.now() - t1, "ms,", n, "bytes");
+      } catch (e) {
+        console.log("tts failed", Date.now() - t1, "ms:", String(e.message || e));
+      }
+      try { await w.close(); } catch (e) {}
+    })();
+    if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
+    return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
   },
 };
 
@@ -126,10 +131,6 @@ async function askGemini(env, wavBytes) {
   return text;
 }
 
-async function speak(env, text) {
-  return { rate: RATE_MP3, pcm: await edgeTts(env, text) };
-}
-
 function deviceAllowed(env, id) {
   const allowed = (env.DEVICE_IDS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
   return !!id && allowed.includes(String(id).toLowerCase());
@@ -147,6 +148,18 @@ async function geminiDirect(env, model, body, timeoutMs) {
   );
   if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
   return res.json();
+}
+
+// 回應開頭：PPT1 | 文字長度 | 文字 | 語音格式（後面接語音資料）
+function replyHeader(text, rate) {
+  const t = new TextEncoder().encode(text);
+  const out = new Uint8Array(12 + t.length);
+  const v = new DataView(out.buffer);
+  out.set([0x50, 0x50, 0x54, 0x31], 0);
+  v.setUint32(4, t.length, true);
+  out.set(t, 8);
+  v.setUint32(8 + t.length, rate, true);
+  return out;
 }
 
 function reply(env, text, audio) {
@@ -262,21 +275,14 @@ async function answerFast(env, wavBytes, id) {
   return answer;
 }
 
+// Groq 很快（約 0.5 秒）當主力；Groq 失敗才改問 Gemini（晚上常塞車、又要繞 Apps Script，較慢）
 async function raceAnswer(env, heard, hist) {
-  const groq = groqChat(env, heard, hist).then((t) => ({ who: "groq", t }), (e) => ({ who: "groq", e }));
-  const gem = geminiText(env, heard, hist).then((t) => ({ who: "gemini", t }), (e) => ({ who: "gemini", e }));
-  const wait = parseInt(env.GEMINI_WAIT_MS || "4500", 10);
-  const first = await Promise.race([gem, sleep(wait).then(() => null)]);
-  if (first && first.t) return first.t;
-  if (first && first.e) console.log("gemini failed:", String(first.e.message || first.e).slice(0, 120));
-  else console.log("gemini slow, using groq");
-  const g = await groq;
-  if (g.t) return g.t;
-  // Groq 也失敗：再給 Gemini 一點時間
-  console.log("groq failed:", String(g.e.message || g.e).slice(0, 120));
-  const late = await gem;
-  if (late.t) return late.t;
-  throw late.e || g.e;
+  try {
+    return await groqChat(env, heard, hist);
+  } catch (e) {
+    console.log("groq failed:", String(e.message || e).slice(0, 120));
+    return await geminiText(env, heard, hist);
+  }
 }
 
 async function groqTranscribe(env, wavBytes) {
@@ -473,7 +479,8 @@ function edgeVoiceName(v) {
   return m ? `Microsoft Server Speech Text to Speech Voice (${m[1]}, ${m[2]})` : v;
 }
 
-async function edgeTts(env, text, voiceOverride) {
+// onChunk 有給：每收到一段 MP3 就交出去，回傳總長度；沒給：回傳整段 MP3
+async function edgeTts(env, text, voiceOverride, onChunk) {
   const voice = edgeVoiceName(voiceOverride || env.TTS_VOICE || "zh-TW-HsiaoChenNeural");
   const id = crypto.randomUUID().replace(/-/g, "");
   const url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
@@ -493,15 +500,28 @@ async function edgeTts(env, text, voiceOverride) {
   if (!ws) throw new Error(`edge ${res.status}`);
   ws.accept();
 
-  const parts = [];   // 每個音訊封包：前 2 bytes 是標頭長度，後面才是 MP3
+  // 每個音訊封包：前 2 bytes 是標頭長度，後面才是 MP3。封包可能是 ArrayBuffer 或 Blob，
+  // 用 chain 依序處理，順序不會亂。
+  const chunks = [];
+  let total = 0;
+  let chain = Promise.resolve();
   const done = new Promise((ok, bad) => {
     const timer = setTimeout(() => { try { ws.close(); } catch (e) {} bad(new Error("edge timeout")); }, 8000);
     ws.addEventListener("message", (m) => {
       if (typeof m.data === "string") {
         if (m.data.includes("Path:turn.end")) { clearTimeout(timer); try { ws.close(); } catch (e) {} ok(); }
-      } else {
-        parts.push(m.data);   // 可能是 ArrayBuffer 或 Blob
+        return;
       }
+      const data = m.data;
+      chain = chain.then(async () => {
+        const b = new Uint8Array(data instanceof ArrayBuffer ? data : await data.arrayBuffer());
+        const hl = (b[0] << 8) | b[1];
+        if (b.length <= 2 + hl) return;
+        const mp3 = b.subarray(2 + hl);
+        total += mp3.length;
+        if (onChunk) await onChunk(mp3);
+        else chunks.push(mp3);
+      });
     });
     ws.addEventListener("close", () => { clearTimeout(timer); ok(); });
   });
@@ -518,16 +538,10 @@ async function edgeTts(env, text, voiceOverride) {
     `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${safe}</prosody></voice></speak>`);
   await done;
 
-  const bufs = await Promise.all(parts.map((p) => (p instanceof ArrayBuffer ? p : p.arrayBuffer())));
-  const chunks = [];
-  let n = 0;
-  for (const ab of bufs) {
-    const b = new Uint8Array(ab);
-    const hl = (b[0] << 8) | b[1];
-    if (b.length > 2 + hl) { chunks.push(b.subarray(2 + hl)); n += b.length - 2 - hl; }
-  }
-  if (!n) throw new Error("edge no audio");
-  const out = new Uint8Array(n);
+  await chain;
+  if (!total) throw new Error("edge no audio");
+  if (onChunk) return total;
+  const out = new Uint8Array(total);
   let o = 0;
   for (const c of chunks) { out.set(c, o); o += c.length; }
   return out;
