@@ -1,0 +1,35 @@
+// main/chat_settings.h —— 工牌設定（存在 NVS，重開機還在）。
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum {
+    SET_BRIGHT = 0,   // 螢幕亮度
+    SET_SCREEN,       // 多久沒動作關螢幕
+    SET_SLEEP,        // 多久沒動作進入休眠
+    SET_MODE,         // 對話模式：按住說話 / 按一下開始
+    SET_VOICE,        // 聲音
+    SET_PITCH,        // 音調
+    SET_SPEED,        // 語速
+    SET_COUNT,
+} chat_setting_t;
+
+void settings_load(void);
+void settings_save(void);
+
+// 目前選項的索引；切到下一個選項（到底會繞回第一個）
+int settings_get(chat_setting_t s);
+void settings_next(chat_setting_t s);
+
+const char *settings_name(chat_setting_t s);    // 「亮度」
+const char *settings_value(chat_setting_t s);   // 「80%」
+
+// 換算成實際數值
+int settings_brightness_pct(void);
+int settings_screen_off_s(void);     // 0 = 永不
+int settings_sleep_s(void);          // 0 = 永不
+bool settings_tap_mode(void);
+const char *settings_voice_id(void); // zh-TW-HsiaoChenNeural
+const char *settings_pitch(void);    // +25Hz
+const char *settings_rate(void);     // +10%

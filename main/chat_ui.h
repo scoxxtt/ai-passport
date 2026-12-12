@@ -24,5 +24,11 @@ void chat_ui_set_wifi(bool connected);
 void chat_ui_set_level(int level);                 // 播放音量 0～100，給嘴巴動畫（不拿鎖，可在任何 task 呼叫）
 void chat_ui_set_battery(int soc, bool charging);  // soc < 0 表示讀不到
 
+// 設定選單：n 列「名稱 …… 值」，sel 是目前選到的那一列；footer 顯示在最下面（可為 NULL）
+void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
+                       int sel, const char *footer);
+// 整個畫面只顯示一句話
+void chat_ui_show_message(const char *text);
+
 // Wi-Fi 設定畫面
 void chat_ui_show_setup(const char *ap_name, const char *status);

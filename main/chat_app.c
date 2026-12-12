@@ -1,22 +1,32 @@
-// main/chat_app.c —— Gemini 對講工牌主程式。
+// main/chat_app.c —— AI 對講工牌主程式。
 //
 // 按鍵：
-//   OK   按住說話，放開送出（最長 12 秒）
-//   上 / 下  短按調整音量
-//   上   長按  新增 / 管理 Wi-Fi（工牌開熱點，用手機設定）
+//   OK      按住說話模式：按住說話，放開送出
+//           按一下開始模式：按一下開始聊天（會自己判斷說完、回答完再繼續聽），再按一下結束
+//   上 / 下 調整音量
+//   下（按住 2 秒）  打開設定選單（選單裡：上下移動、OK 切換）
 //
-// 按鍵回呼跑在 esp_timer task，只設旗標、丟事件；錄音、連網都在 app task。
+// 省電：沒動作一段時間先把螢幕調暗、再關掉；再久一點就進入深度睡眠（按任意鍵喚醒＝重新開機）。
+// 螢幕關掉時按的第一下只會把螢幕叫醒，不會觸發功能。
+//
+// 按鍵回呼跑在 esp_timer task，只設旗標、丟事件；錄音、連網、休眠都在 app task。
 #include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_i2c.h"
+#include "bsp_pins.h"
 #include "chat_net.h"
 #include "chat_relay.h"
+#include "chat_settings.h"
 #include "chat_ui.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include <stdio.h>
@@ -24,44 +34,112 @@
 
 static const char *TAG = "chat_app";
 
-typedef enum { EV_TALK, EV_VOL_UP, EV_VOL_DOWN, EV_SETUP } app_event_t;
+#define FW_VERSION        "v6"
+#define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
+#define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
+#define DIM_PCT           8       // 快關螢幕前先變暗
+#define DIM_BEFORE_OFF_S  10      // 關螢幕前幾秒先變暗
+#define AUDIO_IDLE_US     (15LL * 1000 * 1000)   // 這麼久沒用就讓音訊晶片休息
+#define OFFLINE_SETUP_MS  30000
+
+typedef enum {
+    EV_TALK,
+    EV_MENU_OPEN,
+    EV_MENU_UP,
+    EV_MENU_DOWN,
+    EV_MENU_OK,
+} app_event_t;
+
+typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
 
 static QueueHandle_t s_queue;
 static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能調
-static volatile bool s_holding;
-static volatile bool s_busy;
+static volatile bool s_holding;     // 按住模式：OK 按著；自動模式：對話進行中
+static volatile bool s_busy;        // 正在對話 / 設定 Wi-Fi
+static volatile bool s_down_held;
+static volatile bool s_menu_open;
+static volatile bool s_in_setup_ui;
+static volatile bool s_going_to_sleep;
+static volatile int64_t s_last_input_us;   // 最後一次按鍵或對話的時間
 static char s_id[16];
 static int s_volume = 70;
+static SemaphoreHandle_t s_audio_lock;     // 音訊晶片休眠／喚醒／音量要排隊
+static bool s_audio_asleep;
+static int64_t s_audio_used_us;
 
-static volatile bool s_in_setup_ui;
-#define OFFLINE_SETUP_MS 30000
+// ---- 螢幕亮度（esp_timer task 和 app task 都會呼叫，只動背光，不碰 LVGL）----
+typedef enum { SCR_ON, SCR_DIM, SCR_OFF } screen_t;
+static volatile screen_t s_screen = SCR_ON;
 
-// 按鍵：
-// - OK 按住說話，放開送出
-// - 上／下 一按下就調音量（不等放開，反應快、不會漏）
-// Wi-Fi 設定不用按鍵：連不上任何已儲存的網路時自動打開設定熱點。
+static void screen_set(screen_t st)
+{
+    s_screen = st;
+    bsp_display_backlight(st == SCR_ON ? settings_brightness_pct() : st == SCR_DIM ? DIM_PCT : 0);
+}
+
+static void touch_activity(void)
+{
+    s_last_input_us = esp_timer_get_time();
+    if (s_screen != SCR_ON) screen_set(SCR_ON);
+}
+
+// ---- 按鍵 ----
+static void send_ev(app_event_t e)
+{
+    if (s_queue) xQueueSend(s_queue, &e, 0);
+}
+
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 {
     (void)user;
-    app_event_t e;
+    if (s_going_to_sleep) return;
+    if (btn == BSP_BTN_DOWN) {
+        if (ev == BSP_BTN_PRESS) s_down_held = true;
+        else if (ev == BSP_BTN_RELEASE) s_down_held = false;
+    }
+    if (ev == BSP_BTN_PRESS) {
+        bool was_off = s_screen == SCR_OFF;
+        touch_activity();
+        if (was_off) return;   // 螢幕關著：這一下只負責叫醒
+    }
+
+    // 設定選單打開時，三個鍵都給選單用
+    if (s_menu_open) {
+        if (ev != BSP_BTN_PRESS) return;
+        send_ev(btn == BSP_BTN_UP ? EV_MENU_UP : btn == BSP_BTN_DOWN ? EV_MENU_DOWN : EV_MENU_OK);
+        return;
+    }
+
     if (btn == BSP_BTN_OK) {
-        if (ev == BSP_BTN_PRESS) {
-            s_holding = true;
-            if (s_busy) return;
-            e = EV_TALK;
-            if (s_queue) xQueueSend(s_queue, &e, 0);
-        } else if (ev == BSP_BTN_RELEASE) {
-            s_holding = false;
+        if (s_in_setup_ui) {   // Wi-Fi 設定頁：按 OK 返回（有已儲存的網路才有效）
+            if (ev == BSP_BTN_PRESS) chat_net_cancel_setup();
+            return;
+        }
+        if (settings_tap_mode()) {
+            if (ev != BSP_BTN_PRESS) return;
+            if (s_busy) {
+                s_holding = false;     // 對話中再按一下＝結束
+            } else {
+                s_holding = true;
+                send_ev(EV_TALK);
+            }
+        } else {
+            if (ev == BSP_BTN_PRESS) {
+                s_holding = true;
+                if (!s_busy) send_ev(EV_TALK);
+            } else if (ev == BSP_BTN_RELEASE) {
+                s_holding = false;
+            }
         }
         return;
     }
     if (ev == BSP_BTN_PRESS && !s_in_setup_ui) {
-        e = btn == BSP_BTN_UP ? EV_VOL_UP : EV_VOL_DOWN;
-        if (s_vol_queue) xQueueSend(s_vol_queue, &e, 0);
+        vol_event_t v = btn == BSP_BTN_UP ? VOL_UP : VOL_DOWN;
+        if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
     }
 }
 
-// ---- 音量存 NVS ----
+// ---- 音量 ----
 static void volume_load(void)
 {
     nvs_handle_t h;
@@ -82,23 +160,68 @@ static void volume_save(void)
     }
 }
 
+static void volume_apply(int delta)
+{
+    s_volume += delta;
+    if (s_volume > 100) s_volume = 100;
+    if (s_volume < 10) s_volume = 10;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    bsp_audio_set_volume((uint8_t)s_volume);
+    xSemaphoreGive(s_audio_lock);
+    chat_ui_set_volume(s_volume);
+}
+
 static void volume_task(void *arg)
 {
     (void)arg;
-    app_event_t e;
+    vol_event_t e;
     for (;;) {
         if (xQueueReceive(s_vol_queue, &e, portMAX_DELAY) != pdTRUE) continue;
-        s_volume += e == EV_VOL_UP ? 10 : -10;
-        if (s_volume > 100) s_volume = 100;
-        if (s_volume < 10) s_volume = 10;
-        bsp_audio_set_volume((uint8_t)s_volume);
-        chat_ui_set_volume(s_volume);
+        volume_apply(e == VOL_UP ? 10 : -10);
+
+        // 下鍵一直按著 2 秒 → 打開設定選單（剛剛調低的音量還原）
+        if (e == VOL_DOWN && !s_busy) {
+            int ms = 0;
+            while (s_down_held && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
+            if (ms >= MENU_HOLD_MS && s_down_held && !s_busy) {
+                volume_apply(+10);
+                send_ev(EV_MENU_OPEN);
+            }
+        }
         volume_save();
     }
 }
 
-// ---- 對講回呼 ----
-static void cb_seconds(int sec) { chat_ui_set_seconds(sec); }
+// ---- 音訊晶片休息／喚醒（只在 app task 呼叫）----
+static void audio_wake(void)
+{
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    if (s_audio_asleep) {
+        bsp_audio_wake();
+        bsp_audio_set_volume((uint8_t)s_volume);
+        s_audio_asleep = false;
+    }
+    s_audio_used_us = esp_timer_get_time();
+    xSemaphoreGive(s_audio_lock);
+}
+
+static void audio_idle_check(void)
+{
+    if (s_audio_asleep || s_busy) return;
+    if (esp_timer_get_time() - s_audio_used_us < AUDIO_IDLE_US) return;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    if (bsp_audio_sleep() == ESP_OK) s_audio_asleep = true;
+    xSemaphoreGive(s_audio_lock);
+}
+
+// ---- 對講 ----
+static void cb_seconds(int sec)
+{
+    char buf[64];
+    if (settings_tap_mode()) snprintf(buf, sizeof(buf), "聆聽中 %d 秒，說完停一下就送出", sec);
+    else snprintf(buf, sizeof(buf), "錄音中 %d 秒，放開送出", sec);
+    chat_ui_set_state(CHAT_UI_RECORDING, buf);
+}
 static void cb_thinking(void) { chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static void cb_text(const char *t) { chat_ui_set_answer(t); }
 static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
@@ -106,8 +229,9 @@ static void cb_level(int lv) { chat_ui_set_level(lv); }
 
 static void show_idle(void)
 {
-    if (chat_net_connected()) chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
-    else chat_ui_set_state(CHAT_UI_OFFLINE, "Wi-Fi 斷線，重新連線中…");
+    if (!chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, "Wi-Fi 斷線，重新連線中…");
+    else if (settings_tap_mode()) chat_ui_set_state(CHAT_UI_IDLE, "按一下 OK 開始聊天");
+    else chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
 }
 
 // 背景自動連線的進度（「連線到 XXX…」），只在沒連線時顯示
@@ -116,18 +240,16 @@ static void on_net_status(const char *st)
     if (!s_busy && !chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, st);
 }
 
-static void do_talk(void)
+static esp_err_t talk_once(bool tap)
 {
-    if (!chat_net_connected()) {
-        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，重新連線中…");
-        return;
-    }
-    s_busy = true;
-    chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒，放開送出");
     char err[96] = "";
     chat_relay_io_t io = {
         .device_id = s_id,
         .holding = &s_holding,
+        .vad = tap,
+        .voice = settings_voice_id(),
+        .pitch = settings_pitch(),
+        .rate = settings_rate(),
         .on_seconds = cb_seconds,
         .on_thinking = cb_thinking,
         .on_text = cb_text,
@@ -137,18 +259,54 @@ static void do_talk(void)
         .error_cap = sizeof(err),
     };
     esp_err_t r = chat_relay_talk(&io);
-    if (r != ESP_OK) {
+    if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) {
         chat_ui_set_state(CHAT_UI_ERROR, err[0] ? err : "發生錯誤，請再試一次");
-    } else {
-        show_idle();
     }
-    // 對講中又按了 OK 的事件丟掉
-    xQueueReset(s_queue);
+    return r;
+}
+
+static void do_talk(void)
+{
+    if (!chat_net_connected()) {
+        chat_ui_set_state(CHAT_UI_OFFLINE, "還沒連上 Wi-Fi，重新連線中…");
+        s_holding = false;
+        return;
+    }
+    s_busy = true;
+    audio_wake();
+    bool tap = settings_tap_mode();
+    bool failed = false;
+    if (!tap) {
+        chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒，放開送出");
+        failed = talk_once(false) != ESP_OK;
+    } else {
+        // 自動模式：一句說完、回答完，接著繼續聽；沒人講話或再按一下 OK 就結束
+        while (s_holding) {
+            chat_ui_set_state(CHAT_UI_RECORDING, "聆聽中，請說話");
+            s_last_input_us = esp_timer_get_time();
+            esp_err_t r = talk_once(true);
+            if (r != ESP_OK) { failed = r != ESP_ERR_NOT_FOUND; break; }
+        }
+        s_holding = false;
+    }
+    if (!failed) show_idle();
+    s_audio_used_us = esp_timer_get_time();
+    s_last_input_us = esp_timer_get_time();
+    xQueueReset(s_queue);   // 對講中多按的事件丟掉
     s_busy = false;
 }
 
+// ---- Wi-Fi 設定 ----
 static void ui_setup_ready(const char *ap) { chat_ui_show_setup(ap, "等待手機連線…"); }
 static void ui_setup_status(const char *st) { chat_ui_set_state(CHAT_UI_OFFLINE, st); }
+
+static void back_to_main(void)
+{
+    chat_ui_show_main();
+    chat_ui_set_wifi(chat_net_connected());
+    chat_ui_set_volume(s_volume);
+    show_idle();
+}
 
 static void do_setup(void)
 {
@@ -157,12 +315,129 @@ static void do_setup(void)
     char ap[24];
     chat_net_run_setup(ap, sizeof(ap), ui_setup_ready, ui_setup_status);
     s_in_setup_ui = false;
-    chat_ui_show_main();
-    chat_ui_set_wifi(chat_net_connected());
-    chat_ui_set_volume(s_volume);
-    show_idle();
+    back_to_main();
     xQueueReset(s_queue);
+    s_last_input_us = esp_timer_get_time();
     s_busy = false;
+}
+
+// ---- 設定選單 ----
+// 前 SET_COUNT 列是設定值，後面三列是動作
+enum { MENU_WIFI = SET_COUNT, MENU_INFO, MENU_EXIT, MENU_ROWS };
+static int s_menu_sel;
+static int64_t s_menu_used_us;
+static int s_battery_soc = -1;
+
+static void menu_draw(void)
+{
+    const char *names[MENU_ROWS];
+    const char *values[MENU_ROWS];
+    static char info[24];
+    for (int i = 0; i < SET_COUNT; i++) {
+        names[i] = settings_name((chat_setting_t)i);
+        values[i] = settings_value((chat_setting_t)i);
+    }
+    names[MENU_WIFI] = "新增 Wi-Fi";
+    values[MENU_WIFI] = "";
+    names[MENU_INFO] = "電量";
+    if (s_battery_soc >= 0) snprintf(info, sizeof(info), "%d%%", s_battery_soc);
+    else snprintf(info, sizeof(info), "--");
+    values[MENU_INFO] = info;
+    names[MENU_EXIT] = "離開";
+    values[MENU_EXIT] = "";
+    char footer[48];
+    snprintf(footer, sizeof(footer), "ID %s  ·  %s", s_id, FW_VERSION);
+    chat_ui_show_menu("設定", MENU_ROWS, names, values, s_menu_sel, footer);
+}
+
+static void menu_open(void)
+{
+    s_busy = true;
+    s_menu_open = true;
+    s_menu_sel = 0;
+    s_menu_used_us = esp_timer_get_time();
+    menu_draw();
+}
+
+static void menu_close(void)
+{
+    s_menu_open = false;
+    settings_save();
+    back_to_main();
+    s_busy = false;
+}
+
+static void menu_event(app_event_t e)
+{
+    s_menu_used_us = esp_timer_get_time();
+    if (e == EV_MENU_UP) {
+        s_menu_sel = (s_menu_sel + MENU_ROWS - 1) % MENU_ROWS;
+    } else if (e == EV_MENU_DOWN) {
+        s_menu_sel = (s_menu_sel + 1) % MENU_ROWS;
+    } else if (e == EV_MENU_OK) {
+        if (s_menu_sel < SET_COUNT) {
+            settings_next((chat_setting_t)s_menu_sel);
+            if (s_menu_sel == SET_BRIGHT) screen_set(SCR_ON);   // 亮度馬上看得到
+        } else if (s_menu_sel == MENU_WIFI) {
+            s_menu_open = false;
+            settings_save();
+            s_busy = false;
+            do_setup();
+            return;
+        } else if (s_menu_sel == MENU_EXIT) {
+            menu_close();
+            return;
+        }
+    }
+    menu_draw();
+}
+
+// ---- 深度睡眠 ----
+static void enter_deep_sleep(void)
+{
+    ESP_LOGI(TAG, "idle, going to deep sleep");
+    s_going_to_sleep = true;
+    chat_ui_show_message("休眠中\n按任意鍵喚醒");
+    screen_set(SCR_ON);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    // 等手離開按鍵，免得一睡下去就被叫醒
+    for (int i = 0; i < 40 && s_down_held; i++) vTaskDelay(pdMS_TO_TICKS(50));
+
+    esp_wifi_stop();
+    int level = 0;
+    if (bsp_button_prepare_deep_sleep(&level) != ESP_OK) esp_restart();
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << BSP_BTN_GPIO, ESP_GPIO_WAKEUP_GPIO_LOW);
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    bsp_battery_sleep();
+    bsp_audio_sleep();
+    bsp_audio_prepare_deep_sleep();
+    bsp_i2c_prepare_deep_sleep();
+    bsp_display_backlight(0);
+    if (!bsp_lvgl_lock(1000)) esp_restart();
+    bsp_display_prepare_deep_sleep();
+    esp_deep_sleep_start();
+    esp_restart();   // 不會到這裡
+}
+
+// 每秒檢查一次：螢幕變暗／關閉、音訊晶片休息、深度睡眠、選單逾時
+static void power_check(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_busy && !s_menu_open && !s_in_setup_ui) s_last_input_us = now;   // 對話中不算閒置
+    int64_t idle_s = (now - s_last_input_us) / 1000000;
+
+    if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) menu_close();
+
+    int off_s = settings_screen_off_s();
+    if (off_s > 0 && !s_in_setup_ui) {
+        if (idle_s >= off_s && s_screen != SCR_OFF) screen_set(SCR_OFF);
+        else if (idle_s >= off_s - DIM_BEFORE_OFF_S && idle_s < off_s && s_screen == SCR_ON) screen_set(SCR_DIM);
+    }
+
+    audio_idle_check();
+
+    int sleep_s = settings_sleep_s();
+    if (sleep_s > 0 && idle_s >= sleep_s && !s_busy && !s_menu_open && !s_in_setup_ui) enter_deep_sleep();
 }
 
 // ---- 電量 ----
@@ -177,8 +452,9 @@ static void battery_task(void *arg)
     (void)arg;
     bool ok = bsp_battery_init() == ESP_OK;
     bool charging = false;
-    int low_mv = 0, high_mv = 0, base_soc = -1, last_soc = -1;
+    int low_mv = 0, high_mv = 0, base_soc = -1;
     for (;;) {
+        if (s_going_to_sleep) { vTaskDelay(portMAX_DELAY); continue; }
         int soc = ok ? bsp_battery_soc() : -1;
         int mv = ok ? bsp_battery_mv() : -1;
         if (soc >= 0 && mv > 0 && !s_busy) {
@@ -199,14 +475,14 @@ static void battery_task(void *arg)
                 }
             }
         }
-        if (soc >= 0) last_soc = soc;
-        chat_ui_set_battery(last_soc, charging);
+        if (soc >= 0) s_battery_soc = soc;
+        chat_ui_set_battery(s_battery_soc, charging);
         vTaskDelay(pdMS_TO_TICKS(BATT_POLL_MS));
     }
 }
 
-// ---- 連線保溫：待機時每 20 秒送個小請求，讓下次按 OK 不用重新做 2～4 秒的加密握手。
-// 5 分鐘沒對話就停止，讓 Wi-Fi 省電。
+// ---- 連線保溫：螢幕亮著時每 20 秒送個小請求，下次按 OK 不用重新做 2～4 秒的加密握手。
+// 螢幕關掉或 5 分鐘沒對話就停止，省電。
 #define WARM_EVERY_MS   20000
 #define WARM_IDLE_S     300
 
@@ -215,7 +491,8 @@ static void warm_task(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(5000));
     for (;;) {
-        if (chat_net_connected() && !s_busy) chat_relay_keep_warm(WARM_IDLE_S);
+        if (chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF)
+            chat_relay_keep_warm(WARM_IDLE_S);
         vTaskDelay(pdMS_TO_TICKS(WARM_EVERY_MS));
     }
 }
@@ -240,13 +517,20 @@ static void app_task(void *arg)
         app_event_t e;
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
             switch (e) {
-            case EV_TALK: do_talk(); break;
-            case EV_VOL_UP:
-            case EV_VOL_DOWN:
-                break;   // 由 volume_task 處理
-            case EV_SETUP: do_setup(); break;
+            case EV_TALK:
+                if (!s_menu_open) do_talk();
+                break;
+            case EV_MENU_OPEN:
+                if (!s_menu_open && !s_busy) menu_open();
+                break;
+            case EV_MENU_UP:
+            case EV_MENU_DOWN:
+            case EV_MENU_OK:
+                if (s_menu_open) menu_event(e);
+                break;
             }
         }
+        power_check();
         bool net = chat_net_connected();
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
         offline_ms = net ? 0 : offline_ms + 1000;
@@ -258,22 +542,22 @@ static void app_task(void *arg)
         if (net != last_net) {
             last_net = net;
             chat_ui_set_wifi(net);
-            show_idle();
+            if (!s_menu_open && !s_busy) show_idle();
         }
     }
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "AI Passport Gemini chat");
+    ESP_LOGI(TAG, "AI Passport chat " FW_VERSION);
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
         ESP_LOGE(TAG, "display init failed");
         return;
     }
-    bsp_display_backlight(80);
-
-    if (chat_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");
+    if (chat_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");   // 也負責初始化 NVS
+    settings_load();
+    screen_set(SCR_ON);
     chat_net_device_id(s_id, sizeof(s_id));
     volume_load();
 
@@ -281,11 +565,13 @@ void app_main(void)
     chat_ui_show_main();
     chat_ui_set_volume(s_volume);
 
+    s_audio_lock = xSemaphoreCreateMutex();
     if (bsp_audio_init() == ESP_OK) bsp_audio_set_volume((uint8_t)s_volume);
     else chat_ui_set_state(CHAT_UI_ERROR, "音訊晶片初始化失敗");
+    s_audio_used_us = s_last_input_us = esp_timer_get_time();
 
-    s_queue = xQueueCreate(6, sizeof(app_event_t));
-    s_vol_queue = xQueueCreate(8, sizeof(app_event_t));
+    s_queue = xQueueCreate(8, sizeof(app_event_t));
+    s_vol_queue = xQueueCreate(8, sizeof(vol_event_t));
     xTaskCreate(volume_task, "chat_vol", 3072, NULL, 5, NULL);
     if (bsp_button_init(on_key, NULL) != ESP_OK) ESP_LOGE(TAG, "button init failed");
     // 錄音迴圈 + HTTPS 需要較大的堆疊

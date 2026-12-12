@@ -47,7 +47,22 @@ typedef struct {
     volatile bool stop;        // 主流程要求停止（例如連線失敗）
     volatile bool done;        // 錄音 task 已結束
     volatile bool overflow;    // 緩衝滿過（連線太慢，掉了一些聲音）
+    volatile bool no_speech;   // 自動模式：一直沒聽到人聲
 } recorder_t;
+
+// ---- 自動模式的「說完了沒」判斷（很簡單的音量門檻）----
+// 每 20ms 一格：音量超過門檻連續 3 格 = 開始說話；開始後安靜 0.8 秒 = 說完。
+// 門檻 = 開頭 0.3 秒的背景音量 × 3（最低 VAD_MIN_LEVEL），太吵的環境會比較難判斷。
+#define VAD_MIN_LEVEL     700
+#define VAD_END_QUIET     40     // 40 × 20ms = 0.8 秒
+#define VAD_NO_SPEECH_MS  6000
+
+static int mean_abs(const int16_t *s, int n)
+{
+    int64_t sum = 0;
+    for (int i = 0; i < n; i++) sum += s[i] < 0 ? -s[i] : s[i];
+    return (int)(sum / n);
+}
 
 // G.711 μ-law 編碼：16-bit → 8-bit，語音辨識幾乎聽不出差別，資料量減半
 static uint8_t ulaw_encode(int16_t pcm)
@@ -71,10 +86,28 @@ static void recorder_task(void *arg)
     for (int i = 0; i < 2; i++) bsp_audio_read(chunk, CHUNK_BYTES);   // 丟掉殘留的舊資料
     int64_t t0 = esp_timer_get_time();
     int last_sec = -1;
+    int64_t noise_sum = 0;
+    int noise_n = 0, loud = 0, quiet = 0;
+    bool started = false;
     for (;;) {
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
         if (r->stop || !*r->io->holding || ms >= MAX_RECORD_MS) break;
         if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;
+        if (r->io->vad) {
+            int lv = mean_abs(chunk, CHUNK_BYTES / 2);
+            if (ms < 300) { noise_sum += lv < 1200 ? lv : 1200; noise_n++; }
+            int floor = noise_n ? (int)(noise_sum / noise_n) : 300;
+            int thr = floor * 3 > VAD_MIN_LEVEL ? floor * 3 : VAD_MIN_LEVEL;
+            if (lv > thr) {
+                quiet = 0;
+                if (++loud >= 3) started = true;
+            } else {
+                loud = 0;
+                if (started) quiet++;
+            }
+            if (started && quiet >= VAD_END_QUIET) break;
+            if (!started && ms >= VAD_NO_SPEECH_MS) { r->no_speech = true; break; }
+        }
         for (int i = 0; i < CHUNK_BYTES / 2; i++) law[i] = ulaw_encode(chunk[i]);
         if (xStreamBufferSend(r->sb, law, sizeof(law), 0) != sizeof(law)) r->overflow = true;
         int sec = ms / 1000;
@@ -416,6 +449,9 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     esp_http_client_set_header(c, "x-sample-rate", "16000");
     esp_http_client_set_header(c, "x-encoding", "mulaw");
     esp_http_client_set_header(c, "x-proto", "2");
+    if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
+    if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
+    if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
 
     buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
     text = malloc(TEXT_CAP);
@@ -450,6 +486,9 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         esp_http_client_set_header(c, "x-sample-rate", "16000");
         esp_http_client_set_header(c, "x-encoding", "mulaw");
         esp_http_client_set_header(c, "x-proto", "2");
+        if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
+        if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
+        if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
         if (esp_http_client_open(c, -1) != ESP_OK) {
             set_error(io, "連不上伺服器，請確認網路");
             goto done;
@@ -468,6 +507,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         }
     }
     if (rec.overflow) ESP_LOGW(TAG, "prebuffer overflowed; some audio dropped");
+    if (rec.no_speech) {   // 自動模式一直沒人講話：不送出，直接結束這次對話
+        result = ESP_ERR_NOT_FOUND;
+        goto done;
+    }
     if (write_chunk(c, NULL, 0) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
     if (io->on_thinking) io->on_thinking();
 

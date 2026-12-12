@@ -266,7 +266,7 @@ void chat_ui_show_main(void)
     lv_obj_set_width(s_answer, 200);
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_answer, 2, 0);
-    lv_label_set_text_fmt(s_answer, "按住 OK 問我任何問題，放開就送出。上下鍵調整音量。\nID %s", s_device_id);
+    lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量，按住下鍵 2 秒打開設定。");
 
     refresh_topbar();
     lv_label_set_text(s_status, "");
@@ -343,7 +343,8 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
     lv_label_set_text_fmt(steps,
         "1. 手機連上 Wi-Fi：\n   %s\n"
         "2. 瀏覽器開啟：\n   192.168.4.1\n"
-        "3. 點選要連的網路\n   （只支援 2.4GHz，已儲存的不用再打密碼）",
+        "3. 點選要連的網路\n   （只支援 2.4GHz，已儲存的不用再打密碼）\n"
+        "按 OK 返回",
         ap_name);
 
     s_status = label(s_scr, &s_font, COL_THINK);
@@ -372,5 +373,68 @@ void chat_ui_set_battery(int soc, bool charging)
     s_battery_soc = soc;
     s_charging = charging;
     refresh_topbar();
+    bsp_lvgl_unlock();
+}
+
+// ---- 設定選單 ----
+// 每次變動整個重畫（只有十幾個 label，很快）。上下鍵移動、OK 切換。
+#define MENU_ROW_H  25
+#define MENU_TOP    34
+
+void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
+                       int sel, const char *footer)
+{
+    if (!bsp_lvgl_lock(1000)) return;
+    lv_obj_t *old = detach_screen();
+    s_scr = new_screen();
+
+    lv_obj_t *t = label(s_scr, &s_font, COL_SPEAK);
+    lv_label_set_text(t, title);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 8);
+
+    for (int i = 0; i < n; i++) {
+        lv_obj_t *row = lv_obj_create(s_scr);
+        lv_obj_set_size(row, 228, MENU_ROW_H - 2);
+        lv_obj_set_pos(row, 6, MENU_TOP + i * MENU_ROW_H);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(i == sel ? COL_SPEAK : COL_CARD), 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        uint32_t ink = i == sel ? 0x0B0F14 : COL_INK;
+        lv_obj_t *nm = label(row, &s_font, ink);
+        lv_label_set_text(nm, names[i]);
+        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 10, 0);
+        if (values && values[i] && values[i][0]) {
+            lv_obj_t *v = label(row, &s_font, i == sel ? 0x0B0F14 : COL_THINK);
+            lv_label_set_text(v, values[i]);
+            lv_obj_align(v, LV_ALIGN_RIGHT_MID, -10, 0);
+        }
+    }
+
+    if (footer) {
+        lv_obj_t *f = label(s_scr, &s_font, COL_DIM);
+        lv_obj_set_width(f, 230);
+        lv_obj_set_style_text_align(f, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(f, footer);
+        lv_obj_align(f, LV_ALIGN_BOTTOM_MID, 0, -4);
+    }
+    load_screen(old);
+    bsp_lvgl_unlock();
+}
+
+// 整個畫面只顯示一句話（例如「休眠中，按任意鍵喚醒」）
+void chat_ui_show_message(const char *text)
+{
+    if (!bsp_lvgl_lock(1000)) return;
+    lv_obj_t *old = detach_screen();
+    s_scr = new_screen();
+    lv_obj_t *l = label(s_scr, &s_font, COL_INK);
+    lv_obj_set_width(l, 220);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(l, text);
+    lv_obj_center(l);
+    load_screen(old);
     bsp_lvgl_unlock();
 }

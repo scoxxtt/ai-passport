@@ -7,7 +7,9 @@
 
 typedef struct {
     const char *device_id;
-    volatile bool *holding;          // OK 鍵還按著 = 繼續錄
+    volatile bool *holding;          // 還要繼續錄（按住模式 = OK 還按著；自動模式 = 對話還沒結束）
+    bool vad;                        // 自動模式：自己判斷說完了沒
+    const char *voice, *pitch, *rate;  // 語音設定（傳給伺服器），可為 NULL
     void (*on_seconds)(int sec);     // 錄音秒數更新
     void (*on_thinking)(void);       // 錄完、等回答
     void (*on_text)(const char *t);  // 收到回答文字
@@ -17,6 +19,7 @@ typedef struct {
     size_t error_cap;
 } chat_relay_io_t;
 
+// 回傳 ESP_ERR_NOT_FOUND：自動模式一直沒聽到人講話（沒有送出）。
 esp_err_t chat_relay_talk(const chat_relay_io_t *io);
 
 // 待機時定期呼叫（約每 20 秒）：送個小請求讓 HTTPS 連線保持熱著，下次對話不用重新握手。
