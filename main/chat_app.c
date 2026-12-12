@@ -492,20 +492,21 @@ static void battery_task(void *arg)
     }
 }
 
-// ---- 連線保溫：螢幕亮著時每 20 秒送個小請求，下次按 OK 不用重新做 2～4 秒的加密握手。
+// ---- 連線保溫：螢幕亮著時每 20 秒送個小請求，下次按確認鍵不用重新做 2～4 秒的加密握手。
 // 螢幕關掉或 5 分鐘沒對話就停止，省電。
 #define WARM_EVERY_MS   20000
 #define WARM_IDLE_S     300
 
-static void warm_task(void *arg)
+// 不另外開 task（省 8KB 記憶體，設定 Wi-Fi 時記憶體很吃緊），在 app task 的空檔做
+static int64_t s_last_warm_us;
+
+static void warm_check(void)
 {
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(5000));
-    for (;;) {
-        if (chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF)
-            chat_relay_keep_warm(WARM_IDLE_S);
-        vTaskDelay(pdMS_TO_TICKS(WARM_EVERY_MS));
-    }
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_warm_us < (int64_t)WARM_EVERY_MS * 1000) return;
+    s_last_warm_us = now;
+    if (chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF)
+        chat_relay_keep_warm(WARM_IDLE_S);
 }
 
 static void app_task(void *arg)
@@ -545,6 +546,7 @@ static void app_task(void *arg)
             }
         }
         power_check();
+        if (uxQueueMessagesWaiting(s_queue) == 0) warm_check();
         bool net = chat_net_connected();
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
         offline_ms = net ? 0 : offline_ms + 1000;
@@ -591,5 +593,4 @@ void app_main(void)
     // 錄音迴圈 + HTTPS 需要較大的堆疊
     xTaskCreate(app_task, "chat_app", 8192, NULL, 4, NULL);
     xTaskCreate(battery_task, "chat_batt", 3072, NULL, 2, NULL);
-    xTaskCreate(warm_task, "chat_warm", 8192, NULL, 3, NULL);
 }
