@@ -12,6 +12,10 @@
 //   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
 //   TTS_MODEL       預設 gemini-3.1-flash-tts-preview
 //   TTS_VOICE       預設 Kore
+//   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
+//   GAS_SECRET      （Secret）與 Apps Script 程式第 1 行相同的密碼。
+//                   設定 GAS_URL 後，呼叫 Gemini 會改走 Google 自家主機，避開
+//                   Cloudflare 從香港出口時 Gemini 回「User location is not supported」。
 //
 // 回傳給工牌的二進位格式（小端序）：
 //   "PPT1"                 4 bytes 識別碼
@@ -34,7 +38,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v2\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
@@ -89,7 +93,7 @@ async function askGemini(env, wavBytes) {
     }],
     generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
   };
-  const data = await gemini(env, model, body, 15000);
+  const data = await retry(() => gemini(env, model, body, 7000));
   const parts = data?.candidates?.[0]?.content?.parts || [];
   const text = parts.map((p) => p.text || "").join("").trim();
   if (!text) throw new Error("empty answer");
@@ -114,7 +118,7 @@ async function speak(env, text) {
   return { rate: 16000, pcm: resample(unb64(inline.data), srcRate, 16000) };
 }
 
-async function gemini(env, model, body, timeoutMs) {
+async function geminiDirect(env, model, body, timeoutMs) {
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
@@ -182,4 +186,32 @@ function shortErr(e) {
   if (m.startsWith("400") || m.startsWith("403") || m.startsWith("404")) return "金鑰或模型設定有問題。";
   if (/timeout|abort/i.test(m)) return "等太久了，請再試一次。";
   return m.slice(0, 40);
+}
+
+async function gemini(env, model, body, timeoutMs) {
+  if (!env.GAS_URL) return geminiDirect(env, model, body, timeoutMs);
+  const res = await fetch(env.GAS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ secret: env.GAS_SECRET, key: env.GEMINI_API_KEY, model, body }),
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs + 8000),
+  });
+  if (!res.ok) throw new Error(`${res.status} proxy`);
+  const j = await res.json();
+  if (j.status !== 200) throw new Error(`${j.status} ${String(j.body).slice(0, 200)}`);
+  return JSON.parse(j.body);
+}
+
+// Gemini 免費版偶爾會卡住不回應：逾時或 5xx 就重試，最多 3 次
+async function retry(fn) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const m = String(e.message || e);
+      if (i >= 2 || !/^5\d\d|timeout|abort/i.test(m)) throw e;
+      console.log("retry", i + 1, m.slice(0, 80));
+    }
+  }
 }
