@@ -122,6 +122,8 @@ static lv_obj_t *s_wifi;
 static lv_obj_t *s_volume;
 static lv_obj_t *s_battery;
 static lv_obj_t *s_face;
+#define GLITCH_BARS 3
+static lv_obj_t *s_glitch[GLITCH_BARS];
 static lv_obj_t *s_eyes;
 static lv_obj_t *s_mouth;
 static lv_obj_t *s_status;
@@ -164,6 +166,7 @@ static lv_obj_t *detach_screen(void)
     if (s_card) lv_anim_delete(s_card, NULL);
     lv_obj_t *old = s_scr;
     s_scr = NULL;
+    for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     return old;
 }
@@ -267,11 +270,43 @@ static bool sway_tick(void)
     return true;
 }
 
-// 每 60ms 一次：待機晃頭、眨眼、對嘴
+// ---- 螢幕雜訊（glitch）----
+// 每隔 8～20 秒閃一下約 0.3 秒：頭像左右抖動幾像素，加上幾條青色／粉紅色的掃描雜訊線。
+static int s_glitch_left;         // 還要閃幾格
+static int s_glitch_wait = 150;   // 距離下次雜訊幾格
+static int s_face_x;              // 頭像正常的 x
+
+static void glitch_tick(void)
+{
+    if (!s_glitch[0]) return;
+    if (s_glitch_left <= 0) {
+        if (--s_glitch_wait > 0) return;
+        s_glitch_left = 4 + (int)lv_rand(0, 3);
+        s_glitch_wait = 130 + (int)lv_rand(0, 200);
+    }
+    if (--s_glitch_left <= 0) {   // 結束：歸位、藏起雜訊線
+        lv_obj_set_x(s_face, s_face_x);
+        for (int i = 0; i < GLITCH_BARS; i++) lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_set_x(s_face, s_face_x + (int)lv_rand(0, 8) - 4);
+    for (int i = 0; i < GLITCH_BARS; i++) {
+        if (lv_rand(0, 2) == 0) { lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN); continue; }
+        int w = 30 + (int)lv_rand(0, 110);
+        lv_obj_set_size(s_glitch[i], w, 1 + (int)lv_rand(0, 2));
+        lv_obj_set_pos(s_glitch[i], s_face_x + (int)lv_rand(0, AVATAR_SIZE - 20) - 10,
+                       AVATAR_Y + (int)lv_rand(0, AVATAR_SIZE - 3));
+        lv_obj_set_style_bg_color(s_glitch[i], lv_color_hex(lv_rand(0, 1) ? COL_SPEAK : COL_REC), 0);
+        lv_obj_remove_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// 每 60ms 一次：雜訊、待機晃頭、眨眼、對嘴
 static void face_tick(lv_timer_t *t)
 {
     (void)t;
     if (!s_eyes || !s_mouth || !s_face) return;
+    glitch_tick();
     if (sway_tick()) return;
 
     // 眨眼：隨機 2.5～5 秒一次，閉 2 格（約 120ms）；思考中眨得比較慢
@@ -384,6 +419,16 @@ void chat_ui_show_main(void)
     s_mouth = lv_image_create(face);
     lv_image_set_src(s_mouth, &avatar_mouth_closed);
     lv_obj_set_pos(s_mouth, avatar_mouth_xy[0], avatar_mouth_xy[1]);
+    s_face_x = (240 - AVATAR_SIZE) / 2;
+    lv_obj_align(face, LV_ALIGN_TOP_LEFT, s_face_x, AVATAR_Y);   // 改成絕對位置，抖動時好算
+    for (int i = 0; i < GLITCH_BARS; i++) {
+        s_glitch[i] = lv_obj_create(s_scr);
+        lv_obj_remove_style_all(s_glitch[i]);
+        lv_obj_set_style_bg_opa(s_glitch[i], LV_OPA_80, 0);
+        lv_obj_remove_flag(s_glitch[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    s_glitch_left = 0;
     s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
     // 狀態字

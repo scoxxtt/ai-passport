@@ -27,10 +27,25 @@ def open1024(path):
     return im
 
 
+# 電子螢幕格柵：每隔一列變暗（掃描線），每 3 欄稍微變暗（像素格），整體略帶青色。
+# 所有圖用同一套格柵（依頭像內的座標），疊上去的眼睛／嘴巴小圖才不會對不齊。
+CRT_ROW = 0.62      # 暗列亮度
+CRT_COL = 0.88      # 暗欄亮度
+CRT_TINT = (0.96, 1.0, 1.04)
+
+
+def crt(arr):
+    a = arr.astype(np.float32)
+    yy, xx = np.mgrid[0:a.shape[0], 0:a.shape[1]]
+    k = np.where(yy % 2 == 1, CRT_ROW, 1.0) * np.where(xx % 3 == 2, CRT_COL, 1.0)
+    a = a * k[..., None] * np.array(CRT_TINT)[None, None, :]
+    return np.clip(a, 0, 255).astype(np.int32)
+
+
 def shrink(im):
     x, y, s = CROP
     im = im.crop((x, y, x + s, y + s)).resize((SIZE, SIZE), Image.LANCZOS)
-    return np.asarray(im).astype(np.int32)
+    return crt(np.asarray(im))
 
 
 def tilt(im, angle, bg):
@@ -43,10 +58,7 @@ def tilt(im, angle, bg):
 
 
 def load(path):
-    im = open1024(path)
-    x, y, s = CROP
-    im = im.crop((x, y, x + s, y + s)).resize((SIZE, SIZE), Image.LANCZOS)
-    return np.asarray(im).astype(np.int32)
+    return shrink(open1024(path))
 
 
 def bbox(diff, pad=2):
