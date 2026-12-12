@@ -1,18 +1,18 @@
 name: Gemini chat firmware
 
 # 推到 gemini-chat 分支就自動編譯。成功或失敗都會把編譯紀錄（和韌體）
-# 強制推到 ci-out 分支，方便在沒有 Actions 權限的環境讀取結果。
+# 強制推到 ci-out-stable 分支，方便在沒有 Actions 權限的環境讀取結果。
 on:
   push:
     branches:
-      - gemini-chat
+      - stable
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: gemini-chat-build
+  group: stable-build
   cancel-in-progress: true
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
           target: esp32c3
           command: ./tools/ci-build.sh
 
-      - name: Publish build output to ci-out
+      - name: Publish build output to ci-out-stable
         if: always()
         env:
           OUTCOME: ${{ steps.build.outcome }}
@@ -41,12 +41,12 @@ jobs:
           if [ -f build/FoloToy-AI-Passport-full.bin ]; then cp build/FoloToy-AI-Passport-full.bin out/; fi
           printf 'outcome=%s\nsha=%s\ndate=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" > out/STATUS
           cd out
-          git init -q -b ci-out
+          git init -q -b ci-out-stable
           git config user.name "ci"
           git config user.email "ci@users.noreply.github.com"
           git add -A
           git commit -q -m "build ${GITHUB_SHA} ${OUTCOME}"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" ci-out
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" ci-out-stable
 
       - name: Fail if build failed
         if: steps.build.outcome != 'success'
