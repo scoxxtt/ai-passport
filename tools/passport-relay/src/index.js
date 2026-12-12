@@ -52,7 +52,9 @@ export default {
     if (request.method === "GET" && url.pathname === "/tts") {
       if (!deviceAllowed(env, url.searchParams.get("id"))) return new Response("Forbidden\n", { status: 403 });
       try {
-        const mp3 = await edgeTts(env, url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？", url.searchParams.get("v"));
+        // 試聽時可以用 p=音高（例如 %2B20Hz）、r=語速（例如 %2B10%25）
+        const tryEnv = { ...env, TTS_PITCH: url.searchParams.get("p") || env.TTS_PITCH, TTS_RATE: url.searchParams.get("r") || env.TTS_RATE };
+        const mp3 = await edgeTts(tryEnv, url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？", url.searchParams.get("v"));
         return new Response(mp3, { headers: { "content-type": "audio/mpeg" } });
       } catch (e) {
         return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
@@ -70,7 +72,9 @@ export default {
     }
 
     const rate = parseInt(request.headers.get("x-sample-rate") || "16000", 10);
-    const pcm = new Uint8Array(await request.arrayBuffer());
+    let pcm = new Uint8Array(await request.arrayBuffer());
+    // 新版韌體上傳 μ-law（1 byte/樣本），先還原成 16-bit PCM
+    if (request.headers.get("x-encoding") === "mulaw") pcm = ulawToPcm(pcm);
     if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住 OK 久一點再說。", null);
     if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
 
@@ -164,6 +168,17 @@ function wav(pcm, rate) {
   out.set(new Uint8Array(h.buffer), 0);
   out.set(pcm, 44);
   return out;
+}
+
+function ulawToPcm(u8) {
+  const out = new Int16Array(u8.length);
+  for (let i = 0; i < u8.length; i++) {
+    const u = ~u8[i] & 0xff;
+    let t = ((u & 0x0f) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    out[i] = u & 0x80 ? 0x84 - t : t - 0x84;
+  }
+  return new Uint8Array(out.buffer);
 }
 
 function b64(bytes) {

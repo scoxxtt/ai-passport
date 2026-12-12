@@ -30,11 +30,14 @@ static const char *TAG = "chat_relay";
 #define MAX_RECORD_MS    12000
 #define TEXT_CAP         1024
 #define PLAY_BYTES       1024
-#define PREBUF_BYTES     (SAMPLE_RATE * 2 * 3 / 2)   // 1.5 秒，涵蓋 TLS 握手
+// 緩衝裡存的是 μ-law（每個樣本 1 byte），同樣記憶體能多存一倍時間。
+// HTTPS 握手在 C3 上要 2～4 秒，緩衝要能撐過去，不然中間的話會被丟掉。
+#define PREBUF_BYTES     (SAMPLE_RATE * 4)          // 4 秒
+#define PREBUF_MID       (SAMPLE_RATE * 3)          // 3 秒
 #define RATE_MP3         0x0033504Du   // "MP3\0"
 #define MP3_IN_CAP       4096
 #define MP3_OUT_SAMPLES  2304           // 一個 MP3 frame 最多 1152 樣本 × 2 聲道
-#define PREBUF_MIN       (SAMPLE_RATE * 2 * 3 / 4)   // 記憶體不夠時退而求其次
+#define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 記憶體不夠時退而求其次
 
 // ---- 錄音 task ----
 typedef struct {
@@ -45,10 +48,25 @@ typedef struct {
     volatile bool overflow;    // 緩衝滿過（連線太慢，掉了一些聲音）
 } recorder_t;
 
+// G.711 μ-law 編碼：16-bit → 8-bit，語音辨識幾乎聽不出差別，資料量減半
+static uint8_t ulaw_encode(int16_t pcm)
+{
+    const int BIAS = 0x84, CLIP = 32635;
+    int sign = (pcm >> 8) & 0x80;
+    int v = sign ? -(int)pcm : pcm;
+    if (v > CLIP) v = CLIP;
+    v += BIAS;
+    int exp = 7;
+    for (int mask = 0x4000; (v & mask) == 0 && exp > 0; mask >>= 1) exp--;
+    int man = (v >> (exp + 3)) & 0x0F;
+    return (uint8_t)~(sign | (exp << 4) | man);
+}
+
 static void recorder_task(void *arg)
 {
     recorder_t *r = (recorder_t *)arg;
-    uint8_t chunk[CHUNK_BYTES];
+    int16_t chunk[CHUNK_BYTES / 2];
+    uint8_t law[CHUNK_BYTES / 2];
     for (int i = 0; i < 2; i++) bsp_audio_read(chunk, CHUNK_BYTES);   // 丟掉殘留的舊資料
     int64_t t0 = esp_timer_get_time();
     int last_sec = -1;
@@ -56,7 +74,8 @@ static void recorder_task(void *arg)
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
         if (r->stop || !*r->io->holding || ms >= MAX_RECORD_MS) break;
         if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;
-        if (xStreamBufferSend(r->sb, chunk, CHUNK_BYTES, 0) != CHUNK_BYTES) r->overflow = true;
+        for (int i = 0; i < CHUNK_BYTES / 2; i++) law[i] = ulaw_encode(chunk[i]);
+        if (xStreamBufferSend(r->sb, law, sizeof(law), 0) != sizeof(law)) r->overflow = true;
         int sec = ms / 1000;
         if (sec != last_sec) {
             last_sec = sec;
@@ -271,6 +290,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     esp_http_client_set_header(c, "content-type", "application/octet-stream");
     esp_http_client_set_header(c, "x-device-id", io->device_id);
     esp_http_client_set_header(c, "x-sample-rate", "16000");
+    esp_http_client_set_header(c, "x-encoding", "mulaw");
 
     buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
     text = malloc(TEXT_CAP);
@@ -281,9 +301,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     // 1. 先開始錄音（放進緩衝），使用者按下就能講話
     rec.io = io;
     rec.sb = xStreamBufferCreate(PREBUF_BYTES, 1);
+    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MID, 1);
     if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
     if (!rec.sb) { set_error(io, "記憶體不足"); goto done; }
-    if (xTaskCreate(recorder_task, "chat_rec", 3072, &rec, 6, NULL) != pdPASS) {
+    if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
         rec.done = true;
         set_error(io, "記憶體不足");
         goto done;
@@ -292,10 +313,12 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     log_heap("rec");
 
     // 2. 同時建立 HTTPS 連線
+    int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(c, -1) != ESP_OK) {
         set_error(io, "連不上伺服器，請確認網路");
         goto done;
     }
+    ESP_LOGI(TAG, "tls open %d ms", (int)((esp_timer_get_time() - t_open) / 1000));
     log_heap("tls");
 
     // 3. 把緩衝裡的聲音送出去，直到錄音結束而且緩衝清空
