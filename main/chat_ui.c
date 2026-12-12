@@ -17,6 +17,8 @@
 #include <string.h>
 
 LV_FONT_DECLARE(app_font_tc16);
+LV_FONT_DECLARE(app_font_cubic12);    // 俐方體 11 號（像素字，中文主字型）
+LV_FONT_DECLARE(app_font_chakra13);   // Chakra Petch（英數：狀態列、ID）
 LV_IMAGE_DECLARE(avatar_base);
 LV_IMAGE_DECLARE(avatar_eyes_open);
 LV_IMAGE_DECLARE(avatar_eyes_closed);
@@ -25,6 +27,8 @@ LV_IMAGE_DECLARE(avatar_mouth_half);
 LV_IMAGE_DECLARE(avatar_mouth_open);
 extern const int avatar_eyes_xy[2];
 extern const int avatar_mouth_xy[2];
+extern const lv_image_dsc_t *const avatar_idle[];   // 待機晃頭：[0] 正面瞇眼笑，[1..4] = -6°, -3°, +3°, +6°
+extern const int avatar_idle_count;
 
 // ---- 主題 ----
 // 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
@@ -107,7 +111,9 @@ static void hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
 #define CARD_Y       194
 #define CARD_H       120
 
-static lv_font_t s_font;          // 繁中字型 + Montserrat 備援（符號、英數）
+static lv_font_t s_font;          // 像素中文字型；缺字時用思源黑體，再缺用 Montserrat（符號）
+static lv_font_t s_font_tc;       // 思源黑體（備援）
+static lv_font_t s_font_en;       // 英數字型 + Montserrat 備援（Wi-Fi、電池等符號）
 static bool s_font_ready;
 static char s_device_id[24];
 
@@ -115,6 +121,7 @@ static lv_obj_t *s_scr;
 static lv_obj_t *s_wifi;
 static lv_obj_t *s_volume;
 static lv_obj_t *s_battery;
+static lv_obj_t *s_face;
 static lv_obj_t *s_eyes;
 static lv_obj_t *s_mouth;
 static lv_obj_t *s_status;
@@ -133,8 +140,12 @@ static int s_volume_pct = 70;
 static void fonts_init(void)
 {
     if (s_font_ready) return;
-    s_font = app_font_tc16;
-    s_font.fallback = &lv_font_montserrat_14;
+    s_font_tc = app_font_tc16;
+    s_font_tc.fallback = &lv_font_montserrat_14;
+    s_font = app_font_cubic12;
+    s_font.fallback = &s_font_tc;
+    s_font_en = app_font_chakra13;
+    s_font_en.fallback = &lv_font_montserrat_14;
     s_font_ready = true;
 }
 
@@ -153,7 +164,7 @@ static lv_obj_t *detach_screen(void)
     if (s_card) lv_anim_delete(s_card, NULL);
     lv_obj_t *old = s_scr;
     s_scr = NULL;
-    s_wifi = s_volume = s_battery = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
+    s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     return old;
 }
 
@@ -203,11 +214,65 @@ static void apply_state(void)
     lv_obj_set_style_text_color(s_status, lv_color_hex(c), 0);
 }
 
-// 每 60ms 一次：眨眼、對嘴
+// ---- 待機晃頭 ----
+// 待機時每隔 6～10 秒：瞇眼笑 → 往左歪 → 回正 → 往右歪 → 回正，然後恢復一般臉。
+// 每一步是（第幾張圖, 停幾格），一格 60ms。開始錄音／說話會立刻中斷。
+typedef struct { uint8_t frame, ticks; } sway_step_t;
+static const sway_step_t SWAY[] = {
+    {0, 3}, {2, 2}, {1, 6}, {2, 2}, {0, 2}, {3, 2}, {4, 6}, {3, 2}, {0, 4},
+};
+#define SWAY_STEPS ((int)(sizeof(SWAY) / sizeof(SWAY[0])))
+static int s_sway_step = -1;      // -1 = 沒在晃
+static int s_sway_left;           // 這一步還要停幾格
+static int s_sway_wait = 120;     // 距離下次晃頭幾格
+
+static void sway_show(int frame)
+{
+    bool on = frame >= 0;
+    lv_image_set_src(s_face, on ? avatar_idle[frame] : &avatar_base);
+    if (on) {
+        lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// 回傳 true 表示這格由晃頭動畫接手（不做眨眼、對嘴）
+static bool sway_tick(void)
+{
+    if (avatar_idle_count < 5) return false;
+    if (s_state != CHAT_UI_IDLE) {
+        if (s_sway_step >= 0) { s_sway_step = -1; sway_show(-1); }
+        s_sway_wait = 100 + (int)lv_rand(0, 60);
+        return false;
+    }
+    if (s_sway_step < 0) {
+        if (--s_sway_wait > 0) return false;
+        s_sway_step = 0;
+        s_sway_left = SWAY[0].ticks;
+        sway_show(SWAY[0].frame);
+        return true;
+    }
+    if (--s_sway_left > 0) return true;
+    if (++s_sway_step >= SWAY_STEPS) {
+        s_sway_step = -1;
+        s_sway_wait = 100 + (int)lv_rand(0, 60);   // 6～10 秒後再晃
+        sway_show(-1);
+        return false;
+    }
+    s_sway_left = SWAY[s_sway_step].ticks;
+    sway_show(SWAY[s_sway_step].frame);
+    return true;
+}
+
+// 每 60ms 一次：待機晃頭、眨眼、對嘴
 static void face_tick(lv_timer_t *t)
 {
     (void)t;
-    if (!s_eyes || !s_mouth) return;
+    if (!s_eyes || !s_mouth || !s_face) return;
+    if (sway_tick()) return;
 
     // 眨眼：隨機 2.5～5 秒一次，閉 2 格（約 120ms）；思考中眨得比較慢
     if (s_blink_left > 0) {
@@ -252,27 +317,16 @@ static void start_card_scroll(void)
     lv_anim_start(&a);
 }
 
-static const char *battery_symbol(int soc)
-{
-    if (soc >= 85) return LV_SYMBOL_BATTERY_FULL;
-    if (soc >= 60) return LV_SYMBOL_BATTERY_3;
-    if (soc >= 35) return LV_SYMBOL_BATTERY_2;
-    if (soc >= 12) return LV_SYMBOL_BATTERY_1;
-    return LV_SYMBOL_BATTERY_EMPTY;
-}
-
 static void refresh_topbar(void)
 {
     if (!s_wifi) return;
-    lv_label_set_text(s_wifi, LV_SYMBOL_WIFI);
+    lv_label_set_text(s_wifi, s_wifi_ok ? "WIFI" : "OFFLINE");
     lv_obj_set_style_text_color(s_wifi, lv_color_hex(s_wifi_ok ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : COL_DIM), 0);
-    lv_label_set_text_fmt(s_volume, LV_SYMBOL_VOLUME_MID " %d%%", s_volume_pct);
+    lv_label_set_text_fmt(s_volume, "VOL %d%%", s_volume_pct);
     if (s_battery_soc < 0) {
-        lv_label_set_text(s_battery, s_charging ? LV_SYMBOL_CHARGE : "");
-    } else if (s_charging) {
-        lv_label_set_text_fmt(s_battery, LV_SYMBOL_CHARGE " %d%%", s_battery_soc);
+        lv_label_set_text(s_battery, s_charging ? "CHG" : "");
     } else {
-        lv_label_set_text_fmt(s_battery, "%s %d%%", battery_symbol(s_battery_soc), s_battery_soc);
+        lv_label_set_text_fmt(s_battery, "%s %d%%", s_charging ? "CHG" : "BAT", s_battery_soc);
     }
     uint32_t bc = s_charging ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : (s_battery_soc >= 0 && s_battery_soc < 15 ? COL_REC : COL_DIM);
     lv_obj_set_style_text_color(s_battery, lv_color_hex(bc), 0);
@@ -293,12 +347,12 @@ void chat_ui_show_main(void)
     s_scr = new_screen();
 
     // 頂列：Wi-Fi（左）、音量（中）、電量（右）
-    s_wifi = label(s_scr, &lv_font_montserrat_14, COL_DIM);
-    lv_obj_set_pos(s_wifi, 12, 7);
-    s_volume = label(s_scr, &lv_font_montserrat_14, COL_DIM);
-    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 7);
-    s_battery = label(s_scr, &lv_font_montserrat_14, COL_DIM);
-    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -12, 7);
+    s_wifi = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_set_pos(s_wifi, 10, 4);
+    s_volume = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 4);
+    s_battery = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -10, 4);
 
     if (s_th->cyber) {
         // 頭像外框：青色細框，四角黃色小角標
@@ -320,6 +374,8 @@ void chat_ui_show_main(void)
 
     // 頭像：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
     lv_obj_t *face = lv_image_create(s_scr);
+    s_face = face;
+    s_sway_step = -1;
     lv_image_set_src(face, &avatar_base);
     lv_obj_align(face, LV_ALIGN_TOP_MID, 0, AVATAR_Y);
     s_eyes = lv_image_create(face);
@@ -347,7 +403,7 @@ void chat_ui_show_main(void)
     s_answer = label(card, &s_font, COL_INK);
     lv_obj_set_width(s_answer, 200);
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_line_space(s_answer, 2, 0);
+    lv_obj_set_style_text_line_space(s_answer, 4, 0);
     lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。");
 
     refresh_topbar();
@@ -434,7 +490,7 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
     lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, 252);
     lv_label_set_text(s_status, status ? status : "");
 
-    lv_obj_t *id = label(s_scr, &lv_font_montserrat_14, COL_DIM);
+    lv_obj_t *id = label(s_scr, &s_font_en, COL_DIM);
     lv_label_set_text_fmt(id, "ID %s", s_device_id);
     lv_obj_align(id, LV_ALIGN_BOTTOM_MID, 0, -4);
 

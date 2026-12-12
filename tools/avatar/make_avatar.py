@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""把 4 張頭像（基本、閉眼、嘴微張、嘴張大）轉成工牌用的 LVGL RGB565 圖。
+"""把頭像（基本、閉眼、嘴微張、嘴張大、瞇眼笑）轉成工牌用的 LVGL RGB565 圖。
 
-用法：python3 tools/avatar/make_avatar.py base.png blink.png half.png open.png
+用法：python3 tools/avatar/make_avatar.py base.png blink.png half.png open.png [squint.png]
+有第 5 張（瞇眼笑）時，另外產生待機晃頭的整張圖：用程式把頭以脖子為支點
+左右轉 3°、6°（身體不動），所以每一格都對得很準。
 輸出：assets/avatar/avatar_img.c
 
 做法：基本圖整張存；閉眼、嘴巴只存「跟基本圖不同的那一塊」，播放時疊在上面，
@@ -9,17 +11,39 @@
 """
 import sys
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 SIZE = 140                 # 螢幕上頭像大小（px）
-CROP = (157, 40, 710)      # 在 1024×1024 原圖上取的正方形：左、上、邊長
+CROP = (92, 36, 840)      # 在 1024×1024 原圖上取的正方形：左、上、邊長
+PIVOT = (512, 790)         # 晃頭的支點（原圖座標，大約在下巴下方的脖子）
+TILTS = (-6, -3, 3, 6)     # 晃頭角度（度，正值＝往畫面左邊歪）
 OUT = "assets/avatar/avatar_img.c"
 
 
-def load(path):
+def open1024(path):
     im = Image.open(path).convert("RGB")
     if im.size != (1024, 1024):
         im = im.resize((1024, 1024), Image.LANCZOS)
+    return im
+
+
+def shrink(im):
+    x, y, s = CROP
+    im = im.crop((x, y, x + s, y + s)).resize((SIZE, SIZE), Image.LANCZOS)
+    return np.asarray(im).astype(np.int32)
+
+
+def tilt(im, angle, bg):
+    """只轉頭：頭和兩側髮尾跟著轉，脖子以下的身體不動，交界處柔和混合。"""
+    rot = im.rotate(angle, resample=Image.BICUBIC, center=PIVOT, fillcolor=tuple(bg))
+    yy, xx = np.mgrid[0:1024, 0:1024]
+    head = (yy < 780) | ((np.abs(xx - PIVOT[0]) > 190) & (yy < 845))
+    mask = Image.fromarray((head * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(8))
+    return Image.composite(rot, im, mask)
+
+
+def load(path):
+    im = open1024(path)
     x, y, s = CROP
     im = im.crop((x, y, x + s, y + s)).resize((SIZE, SIZE), Image.LANCZOS)
     return np.asarray(im).astype(np.int32)
@@ -54,6 +78,7 @@ def emit(f, name, arr):
 
 def main():
     base, blink, half, opn = (load(p) for p in sys.argv[1:5])
+    squint_src = open1024(sys.argv[5]) if len(sys.argv) > 5 else None
     eyes = bbox(np.abs(blink - base).sum(2) > 60)
     mouth_diff = (np.abs(half - base).sum(2) > 60) | (np.abs(opn - base).sum(2) > 60)
     # 只看下半張臉，避開頭髮的雜訊
@@ -74,6 +99,21 @@ def main():
         f.write(f"const int avatar_eyes_xy[2] = {{ {x0}, {y0} }};\n")
         f.write(f"const int avatar_mouth_xy[2] = {{ {mx0}, {my0} }};\n")
         f.write(f"const uint32_t avatar_bg_rgb = 0x{bg[0]:02X}{bg[1]:02X}{bg[2]:02X};\n")
+        # 待機晃頭：[0]=正面瞇眼笑，其餘依 TILTS 順序
+        frames = []
+        if squint_src is not None:
+            bg_full = np.asarray(squint_src)[4:20, 4:20].reshape(-1, 3).mean(0).astype(int)
+            f.write("\n")
+            emit(f, "avatar_idle_0", shrink(squint_src))
+            frames.append("avatar_idle_0")
+            for i, a in enumerate(TILTS):
+                nm = f"avatar_idle_{i + 1}"
+                emit(f, nm, shrink(tilt(squint_src, a, bg_full)))
+                frames.append(nm)
+        f.write("const lv_image_dsc_t *const avatar_idle[] = { " + ", ".join(f"&{n}" for n in frames) +
+                (" " if frames else "NULL ") + "};\n")
+        f.write(f"const int avatar_idle_count = {len(frames)};\n")
+        f.write(f"const int avatar_idle_angles[] = {{ 0, {', '.join(str(a) for a in TILTS)} }};\n")
     print("eyes", eyes, "mouth", mouth, "bg", bg)
 
 

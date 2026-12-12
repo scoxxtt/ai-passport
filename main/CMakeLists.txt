@@ -6,6 +6,8 @@ idf_component_register(
          "chat_settings.c"
          "chat_log.c"
          "../assets/fonts/app_font_tc16.c"
+         "../assets/fonts/app_font_cubic12.c"
+         "../assets/fonts/app_font_chakra13.c"
          "../assets/avatar/avatar_img.c"
     INCLUDE_DIRS "."
     REQUIRES bsp esp_event esp_netif esp_wifi nvs_flash esp_http_client esp_http_server
