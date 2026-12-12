@@ -14,11 +14,13 @@
 //   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
 //   TTS_VOICE       預設 zh-TW-HsiaoChenNeural（曉臻）；也可用 zh-TW-HsiaoYuNeural（曉雨）
 //   TTS_RATE        語速，預設 +10%（例如 -10%、+0%、+20%）
-//   TTS_PITCH       音高，預設 +0Hz（例如 +20Hz 聽起來比較年輕）
+//   TTS_PITCH       音高，預設 +25Hz（聽起來比較年輕；+0Hz 是原本的聲音）
 //   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
 //   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
 //   GROQ_MODEL      預設 openai/gpt-oss-120b
 //   GEMINI_WAIT_MS  預設 4500：等 Gemini 回答的時間，超過就改用 Groq
+//   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
+//                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
 //   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
 //   GAS_SECRET      （Secret）與 Apps Script 程式第 1 行相同的密碼。
 //                   設定 GAS_URL 後，呼叫 Gemini 會改走 Google 自家主機，避開
@@ -39,7 +41,10 @@ const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用者在台灣。
 一律用台灣慣用的繁體中文口語回答，語氣自然。
 回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列或表情符號。
-如果聽不清楚，就簡短請對方再說一次。`;
+如果聽不清楚，就簡短請對方再說一次。
+你只能聊天和回答問題：沒有導航、地圖、定位、打電話、設鬧鐘或上網查即時資料的功能，也不知道使用者在哪裡。
+需要地點時就問對方在哪一區；不確定的事（店名、營業時間、即時新聞）不要編造，直接說你查不到。
+你會記得這段對話前面說過的內容，請接著上下文回答。`;
 
 export default {
   async fetch(request, env) {
@@ -81,7 +86,7 @@ export default {
     const t0 = Date.now();
     let text;
     try {
-      text = env.GROQ_API_KEY ? await answerFast(env, wav(pcm, rate)) : await askGemini(env, wav(pcm, rate));
+      text = env.GROQ_API_KEY ? await answerFast(env, wav(pcm, rate), id) : await askGemini(env, wav(pcm, rate));
     } catch (e) {
       console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
       return reply(env, "AI 沒有回應：" + shortErr(e), null);
@@ -223,14 +228,43 @@ async function retry(fn) {
 
 // ---- 快速路線：Groq 轉文字 → Gemini / Groq 搶答 ----
 
-async function answerFast(env, wavBytes) {
-  const t0 = Date.now();
-  const heard = await groqTranscribe(env, wavBytes);
-  console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60));
-  if (!heard) return "沒聽清楚，可以再說一次嗎？";
+// ---- 對話記憶（存在 Cloudflare KV，每台工牌一份，只留最近幾輪）----
+const HISTORY_TURNS = 6;
 
-  const groq = groqChat(env, heard).then((t) => ({ who: "groq", t }), (e) => ({ who: "groq", e }));
-  const gem = geminiText(env, heard).then((t) => ({ who: "gemini", t }), (e) => ({ who: "gemini", e }));
+async function loadHistory(env, id) {
+  if (!env.MEM || !id) return [];
+  try {
+    const h = JSON.parse((await env.MEM.get("h:" + id)) || "[]");
+    return Array.isArray(h) ? h : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function saveHistory(env, id, hist, heard, answer) {
+  if (!env.MEM || !id) return;
+  const next = hist.concat([{ u: heard, a: answer }]).slice(-HISTORY_TURNS);
+  const ttl = Math.max(60, parseInt(env.HISTORY_TTL || "600", 10));
+  try {
+    await env.MEM.put("h:" + id, JSON.stringify(next), { expirationTtl: ttl });
+  } catch (e) {
+    console.log("history save failed:", String(e.message || e));
+  }
+}
+
+async function answerFast(env, wavBytes, id) {
+  const t0 = Date.now();
+  const [heard, hist] = await Promise.all([groqTranscribe(env, wavBytes), loadHistory(env, id)]);
+  console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+  if (!heard) return "沒聽清楚，可以再說一次嗎？";
+  const answer = await raceAnswer(env, heard, hist);
+  await saveHistory(env, id, hist, heard, answer);
+  return answer;
+}
+
+async function raceAnswer(env, heard, hist) {
+  const groq = groqChat(env, heard, hist).then((t) => ({ who: "groq", t }), (e) => ({ who: "groq", e }));
+  const gem = geminiText(env, heard, hist).then((t) => ({ who: "gemini", t }), (e) => ({ who: "gemini", e }));
   const wait = parseInt(env.GEMINI_WAIT_MS || "4500", 10);
   const first = await Promise.race([gem, sleep(wait).then(() => null)]);
   if (first && first.t) return first.t;
@@ -263,12 +297,13 @@ async function groqTranscribe(env, wavBytes) {
   return String(j.text || "").trim();
 }
 
-async function groqChat(env, heard) {
+async function groqChat(env, heard, hist = []) {
   const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
   const body = {
     model,
     messages: [
       { role: "system", content: SYSTEM_PROMPT },
+      ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
       { role: "user", content: heard },
     ],
     max_completion_tokens: 600,
@@ -288,11 +323,14 @@ async function groqChat(env, heard) {
   return t;
 }
 
-async function geminiText(env, heard) {
+async function geminiText(env, heard, hist = []) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
     systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-    contents: [{ role: "user", parts: [{ text: heard }] }],
+    contents: [
+      ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
+      { role: "user", parts: [{ text: heard }] },
+    ],
     generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
   };
   const data = await gemini(env, model, body, 7000);
@@ -474,7 +512,7 @@ async function edgeTts(env, text, voiceOverride) {
     '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n');
   const safe = text.replace(/[<>&]/g, " ");
   const rate = env.TTS_RATE || "+10%";
-  const pitch = env.TTS_PITCH || "+0Hz";
+  const pitch = env.TTS_PITCH || "+25Hz";
   ws.send(`X-RequestId:${id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
     "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
     `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${safe}</prosody></voice></speak>`);
