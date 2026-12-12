@@ -9,7 +9,7 @@
 //   DEVICE_IDS      允許使用的工牌 ID（工牌螢幕上會顯示），多台用逗號分隔
 //                   沒列在這裡的裝置一律拒絕，防止別人盜用你的 Gemini 額度
 // 可選（不填就用預設值）：
-//   CHAT_MODEL      預設 gemini-flash-latest（Google 會自動指向最新的 Flash）
+//   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
 //   TTS_MODEL       預設 gemini-3.1-flash-tts-preview
 //   TTS_VOICE       預設 Kore
 //
@@ -53,26 +53,31 @@ export default {
     if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住 OK 久一點再說。", null);
     if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
 
+    const t0 = Date.now();
     let text;
     try {
       text = await askGemini(env, wav(pcm, rate));
     } catch (e) {
+      console.log("chat failed", Date.now() - t0, "ms:", String(e.message || e));
       return reply(env, "Gemini 沒有回應：" + shortErr(e), null);
     }
+    const t1 = Date.now();
+    console.log("chat ok", t1 - t0, "ms, audio bytes", pcm.length);
 
     let audio = null;
     try {
       audio = await speak(env, text);
+      console.log("tts ok", Date.now() - t1, "ms");
     } catch (e) {
-      // TTS 免費額度用完或失敗時，只回文字
-      console.log("TTS failed:", e.message);
+      // TTS 太慢、額度用完或失敗時，只回文字
+      console.log("tts failed", Date.now() - t1, "ms:", String(e.message || e));
     }
     return reply(env, text, audio);
   },
 };
 
 async function askGemini(env, wavBytes) {
-  const model = env.CHAT_MODEL || "gemini-flash-latest";
+  const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
     systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
     contents: [{
@@ -84,7 +89,7 @@ async function askGemini(env, wavBytes) {
     }],
     generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
   };
-  const data = await gemini(env, model, body);
+  const data = await gemini(env, model, body, 15000);
   const parts = data?.candidates?.[0]?.content?.parts || [];
   const text = parts.map((p) => p.text || "").join("").trim();
   if (!text) throw new Error("empty answer");
@@ -100,7 +105,7 @@ async function speak(env, text) {
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.TTS_VOICE || "Kore" } } },
     },
   };
-  const data = await gemini(env, model, body);
+  const data = await gemini(env, model, body, 12000);
   const inline = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
   if (!inline?.data) throw new Error("no audio");
   const m = /rate=(\d+)/.exec(inline.mimeType || "");
@@ -109,13 +114,14 @@ async function speak(env, text) {
   return { rate: 16000, pcm: resample(unb64(inline.data), srcRate, 16000) };
 }
 
-async function gemini(env, model, body) {
+async function gemini(env, model, body, timeoutMs) {
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     },
   );
   if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
@@ -173,6 +179,7 @@ function unb64(str) {
 function shortErr(e) {
   const m = String(e.message || e);
   if (m.startsWith("429")) return "免費額度暫時用完，等一下再試。";
-  if (m.startsWith("400") || m.startsWith("403")) return "金鑰或模型設定有問題。";
+  if (m.startsWith("400") || m.startsWith("403") || m.startsWith("404")) return "金鑰或模型設定有問題。";
+  if (/timeout|abort/i.test(m)) return "等太久了，請再試一次。";
   return m.slice(0, 40);
 }
