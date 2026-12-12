@@ -26,6 +26,7 @@ static const char *TAG = "chat_app";
 typedef enum { EV_TALK, EV_VOL_UP, EV_VOL_DOWN, EV_SETUP } app_event_t;
 
 static QueueHandle_t s_queue;
+static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能調
 static volatile bool s_holding;
 static volatile bool s_busy;
 static char s_id[16];
@@ -46,6 +47,8 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         }
     } else if (ev == BSP_BTN_CLICK) {
         e = btn == BSP_BTN_UP ? EV_VOL_UP : EV_VOL_DOWN;
+        if (s_vol_queue) xQueueSend(s_vol_queue, &e, 0);
+        return;
     } else if (ev == BSP_BTN_LONG && btn == BSP_BTN_UP) {
         e = EV_SETUP;
     } else {
@@ -72,6 +75,21 @@ static void volume_save(void)
         nvs_set_u8(h, "vol", (uint8_t)s_volume);
         nvs_commit(h);
         nvs_close(h);
+    }
+}
+
+static void volume_task(void *arg)
+{
+    (void)arg;
+    app_event_t e;
+    for (;;) {
+        if (xQueueReceive(s_vol_queue, &e, portMAX_DELAY) != pdTRUE) continue;
+        s_volume += e == EV_VOL_UP ? 10 : -10;
+        if (s_volume > 100) s_volume = 100;
+        if (s_volume < 10) s_volume = 10;
+        bsp_audio_set_volume((uint8_t)s_volume);
+        chat_ui_set_volume(s_volume);
+        volume_save();
     }
 }
 
@@ -160,13 +178,7 @@ static void app_task(void *arg)
             case EV_TALK: do_talk(); break;
             case EV_VOL_UP:
             case EV_VOL_DOWN:
-                s_volume += e == EV_VOL_UP ? 10 : -10;
-                if (s_volume > 100) s_volume = 100;
-                if (s_volume < 10) s_volume = 10;
-                bsp_audio_set_volume((uint8_t)s_volume);
-                chat_ui_set_volume(s_volume);
-                volume_save();
-                break;
+                break;   // 由 volume_task 處理
             case EV_SETUP: do_setup(); break;
             }
         }
@@ -201,6 +213,8 @@ void app_main(void)
     else chat_ui_set_state(CHAT_UI_ERROR, "音訊晶片初始化失敗");
 
     s_queue = xQueueCreate(6, sizeof(app_event_t));
+    s_vol_queue = xQueueCreate(8, sizeof(app_event_t));
+    xTaskCreate(volume_task, "chat_vol", 3072, NULL, 5, NULL);
     if (bsp_button_init(on_key, NULL) != ESP_OK) ESP_LOGE(TAG, "button init failed");
     // 錄音迴圈 + HTTPS 需要較大的堆疊
     xTaskCreate(app_task, "chat_app", 8192, NULL, 4, NULL);

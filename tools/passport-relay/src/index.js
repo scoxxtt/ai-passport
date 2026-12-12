@@ -1,7 +1,9 @@
 // passport-relay —— AI 工牌的 Gemini 中繼站（Cloudflare Worker）
 //
-// 流程：工牌 POST 錄音(PCM) → 這裡包成 WAV 交給 Gemini 聽並回答
-//       → 再請 Gemini TTS 念出來 → 把「文字 + 語音」一起回傳給工牌
+// 流程：工牌 POST 錄音(PCM) → Groq Whisper 轉文字（很快）
+//       → 同時問 Gemini 和 Groq：Gemini 在 GEMINI_WAIT_MS 內回就用 Gemini，否則用 Groq
+//       → Gemini TTS 念出來（太慢就只回文字）→ 把「文字 + 語音」一起回傳給工牌
+//       沒設 GROQ_API_KEY 時退回舊流程：Gemini 直接聽錄音回答。
 //
 // 需要在 Cloudflare 設定的密鑰（Settings → Variables and Secrets，類型選 Secret）：
 //   GEMINI_API_KEY  你在 Google AI Studio 申請的金鑰
@@ -12,6 +14,10 @@
 //   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
 //   TTS_MODEL       預設 gemini-3.1-flash-tts-preview
 //   TTS_VOICE       預設 Kore
+//   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
+//   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
+//   GROQ_MODEL      預設 openai/gpt-oss-120b
+//   GEMINI_WAIT_MS  預設 4500：等 Gemini 回答的時間，超過就改用 Groq
 //   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
 //   GAS_SECRET      （Secret）與 Apps Script 程式第 1 行相同的密碼。
 //                   設定 GAS_URL 後，呼叫 Gemini 會改走 Google 自家主機，避開
@@ -38,7 +44,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v2\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v3\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
@@ -60,13 +66,13 @@ export default {
     const t0 = Date.now();
     let text;
     try {
-      text = await askGemini(env, wav(pcm, rate));
+      text = env.GROQ_API_KEY ? await answerFast(env, wav(pcm, rate)) : await askGemini(env, wav(pcm, rate));
     } catch (e) {
-      console.log("chat failed", Date.now() - t0, "ms:", String(e.message || e));
-      return reply(env, "Gemini 沒有回應：" + shortErr(e), null);
+      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      return reply(env, "AI 沒有回應：" + shortErr(e), null);
     }
     const t1 = Date.now();
-    console.log("chat ok", t1 - t0, "ms, audio bytes", pcm.length);
+    console.log("answer ok", t1 - t0, "ms, audio bytes", pcm.length);
 
     let audio = null;
     try {
@@ -109,7 +115,7 @@ async function speak(env, text) {
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.TTS_VOICE || "Kore" } } },
     },
   };
-  const data = await gemini(env, model, body, 12000);
+  const data = await gemini(env, model, body, 7000);
   const inline = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
   if (!inline?.data) throw new Error("no audio");
   const m = /rate=(\d+)/.exec(inline.mimeType || "");
@@ -214,4 +220,89 @@ async function retry(fn) {
       console.log("retry", i + 1, m.slice(0, 80));
     }
   }
+}
+
+// ---- 快速路線：Groq 轉文字 → Gemini / Groq 搶答 ----
+
+async function answerFast(env, wavBytes) {
+  const t0 = Date.now();
+  const heard = await groqTranscribe(env, wavBytes);
+  console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60));
+  if (!heard) return "沒聽清楚，可以再說一次嗎？";
+
+  const groq = groqChat(env, heard).then((t) => ({ who: "groq", t }), (e) => ({ who: "groq", e }));
+  const gem = geminiText(env, heard).then((t) => ({ who: "gemini", t }), (e) => ({ who: "gemini", e }));
+  const wait = parseInt(env.GEMINI_WAIT_MS || "4500", 10);
+  const first = await Promise.race([gem, sleep(wait).then(() => null)]);
+  if (first && first.t) return first.t;
+  if (first && first.e) console.log("gemini failed:", String(first.e.message || first.e).slice(0, 120));
+  else console.log("gemini slow, using groq");
+  const g = await groq;
+  if (g.t) return g.t;
+  // Groq 也失敗：再給 Gemini 一點時間
+  console.log("groq failed:", String(g.e.message || g.e).slice(0, 120));
+  const late = await gem;
+  if (late.t) return late.t;
+  throw late.e || g.e;
+}
+
+async function groqTranscribe(env, wavBytes) {
+  const fd = new FormData();
+  fd.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
+  fd.append("model", env.GROQ_STT_MODEL || "whisper-large-v3-turbo");
+  fd.append("language", "zh");
+  fd.append("prompt", "以下是台灣人用繁體中文說的話。");
+  fd.append("response_format", "json");
+  const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: fd,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`${res.status} stt ${(await res.text()).slice(0, 160)}`);
+  const j = await res.json();
+  return String(j.text || "").trim();
+}
+
+async function groqChat(env, heard) {
+  const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
+  const body = {
+    model,
+    messages: [
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: heard },
+    ],
+    max_completion_tokens: 600,
+    temperature: 0.7,
+  };
+  if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low";
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) throw new Error(`${res.status} chat ${(await res.text()).slice(0, 160)}`);
+  const j = await res.json();
+  const t = String(j?.choices?.[0]?.message?.content || "").trim();
+  if (!t) throw new Error("empty groq answer");
+  return t;
+}
+
+async function geminiText(env, heard) {
+  const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
+  const body = {
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: [{ role: "user", parts: [{ text: heard }] }],
+    generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+  };
+  const data = await gemini(env, model, body, 7000);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const t = parts.map((p) => p.text || "").join("").trim();
+  if (!t) throw new Error("empty gemini answer");
+  return t;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
