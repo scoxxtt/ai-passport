@@ -17,6 +17,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
@@ -143,10 +144,14 @@ static void saved_migrate_legacy(void)
 
 // ---------- 事件 ----------
 
+static volatile int s_last_reason;   // 最後一次斷線原因（設定畫面顯示用）
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_last_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+        ESP_LOGW(TAG, "disconnected, reason %d", s_last_reason);
         xEventGroupClearBits(s_events, BIT_GOT_IP);
         s_fail_count++;
         xEventGroupSetBits(s_events, BIT_FAILED);
@@ -193,6 +198,8 @@ static void scan_networks(void)
     free(recs);
 }
 
+static chat_net_status_cb_t s_progress_cb;   // 設定模式時：連線中每 2 秒回報一次
+
 static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
 {
     wifi_config_t sta = { 0 };
@@ -209,7 +216,14 @@ static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
     s_fail_count = 0;
     esp_wifi_connect();
     bool ok = false;
+    s_last_reason = 0;
     for (int waited = 0; waited < timeout_ms; waited += 500) {
+        if (s_progress_cb && waited % 2000 == 0 && waited > 0) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "正在連線… %d 秒（記憶體 %u KB，代碼 %d）", waited / 1000,
+                     (unsigned)(esp_get_free_heap_size() / 1024), s_last_reason);
+            s_progress_cb(msg);
+        }
         EventBits_t b = xEventGroupWaitBits(s_events, BIT_GOT_IP | BIT_FAILED, pdFALSE, pdFALSE,
                                             pdMS_TO_TICKS(500));
         if (b & BIT_GOT_IP) { ok = true; break; }
@@ -641,7 +655,9 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
         }
         memset(s_new_pass, 0, sizeof(s_new_pass));
 
+        s_progress_cb = on_status;
         bool ok = try_connect(s_new_ssid, pass, 20000);
+        s_progress_cb = NULL;
         if (ok) {
             saved_put_front(s_new_ssid, pass);
             memset(pass, 0, sizeof(pass));
@@ -661,7 +677,15 @@ esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,
         snprintf(s_page_msg, sizeof(s_page_msg),
                  "\xE9\x80\xA3\xE4\xB8\x8D\xE4\xB8\x8A\xE3\x80\x8C%.32s\xE3\x80\x8D\xEF\xBC\x8C\xE8\xAB\x8B\xE6\xAA\xA2\xE6\x9F\xA5\xE5\xAF\x86\xE7\xA2\xBC\xE6\x88\x96\xE7\xA2\xBA\xE8\xAA\x8D\xE6\x98\xAF 2.4GHz",
                  s_new_ssid);
-        if (on_status) on_status("連不上，請檢查密碼或確認是 2.4GHz 網路，再到網頁重試");
+        if (on_status) {
+            int rs = s_last_reason;
+            const char *why = (rs == 15 || rs == 204 || rs == 2 || rs == 202) ? "密碼可能打錯"
+                            : (rs == 201) ? "找不到這個網路（可能是 5GHz）"
+                            : "請檢查密碼或確認是 2.4GHz 網路";
+            char msg[128];
+            snprintf(msg, sizeof(msg), "連不上：%s（代碼 %d），請到網頁重試", why, rs);
+            on_status(msg);
+        }
     }
 }
 
