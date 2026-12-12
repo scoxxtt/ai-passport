@@ -95,7 +95,7 @@ export default {
     let pcm = new Uint8Array(await request.arrayBuffer());
     // 新版韌體上傳 μ-law（1 byte/樣本），先還原成 16-bit PCM
     if (request.headers.get("x-encoding") === "mulaw") pcm = ulawToPcm(pcm);
-    if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住 OK 久一點再說。", null);
+    if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住確認鍵久一點再說。", null);
     if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
 
     // 新版韌體（x-proto: 2）：邊想邊念，一句一句送

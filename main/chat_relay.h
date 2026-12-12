@@ -11,6 +11,7 @@ typedef struct {
     bool vad;                        // 自動模式：自己判斷說完了沒
     const char *voice, *pitch, *rate;  // 語音設定（傳給伺服器），可為 NULL
     void (*on_seconds)(int sec);     // 錄音秒數更新
+    void (*on_recorded)(void);       // 錄音結束（放開按鍵／說完），還在上傳，可為 NULL
     void (*on_thinking)(void);       // 錄完、等回答
     void (*on_text)(const char *t);  // 收到回答文字
     void (*on_speaking)(void);       // 開始播放語音

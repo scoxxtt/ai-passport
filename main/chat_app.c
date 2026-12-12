@@ -1,10 +1,12 @@
 // main/chat_app.c —— AI 對講工牌主程式。
 //
 // 按鍵：
-//   OK      按住說話模式：按住說話，放開送出
+//   確認鍵  按住說話模式：按住說話，放開送出
 //           按一下開始模式：按一下開始聊天（會自己判斷說完、回答完再繼續聽），再按一下結束
 //   上 / 下 調整音量
-//   下（按住 2 秒）  打開設定選單（選單裡：上下移動、OK 切換）
+//   上（按住 2 秒）  關螢幕待命（按任意鍵叫醒）
+//   下（按住 2 秒）  打開設定選單（選單裡：上下移動、確認鍵切換）
+// 電源鍵是硬體開關（按住約 2 秒關機），程式讀不到。
 //
 // 省電：沒動作一段時間先把螢幕調暗、再關掉；再久一點就進入深度睡眠（按任意鍵喚醒＝重新開機）。
 // 螢幕關掉時按的第一下只會把螢幕叫醒，不會觸發功能。
@@ -48,6 +50,7 @@ typedef enum {
     EV_MENU_UP,
     EV_MENU_DOWN,
     EV_MENU_OK,
+    EV_SCREEN_OFF,
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -57,6 +60,7 @@ static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能�
 static volatile bool s_holding;     // 按住模式：OK 按著；自動模式：對話進行中
 static volatile bool s_busy;        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
+static volatile bool s_up_held;
 static volatile bool s_menu_open;
 static volatile bool s_in_setup_ui;
 static volatile bool s_going_to_sleep;
@@ -97,6 +101,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         if (ev == BSP_BTN_PRESS) s_down_held = true;
         else if (ev == BSP_BTN_RELEASE) s_down_held = false;
     }
+    if (btn == BSP_BTN_UP) {
+        if (ev == BSP_BTN_PRESS) s_up_held = true;
+        else if (ev == BSP_BTN_RELEASE) s_up_held = false;
+    }
     if (ev == BSP_BTN_PRESS) {
         bool was_off = s_screen == SCR_OFF;
         touch_activity();
@@ -111,7 +119,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     }
 
     if (btn == BSP_BTN_OK) {
-        if (s_in_setup_ui) {   // Wi-Fi 設定頁：按 OK 返回（有已儲存的網路才有效）
+        if (s_in_setup_ui) {   // Wi-Fi 設定頁：按確認鍵返回（有已儲存的網路才有效）
             if (ev == BSP_BTN_PRESS) chat_net_cancel_setup();
             return;
         }
@@ -179,13 +187,14 @@ static void volume_task(void *arg)
         if (xQueueReceive(s_vol_queue, &e, portMAX_DELAY) != pdTRUE) continue;
         volume_apply(e == VOL_UP ? 10 : -10);
 
-        // 下鍵一直按著 2 秒 → 打開設定選單（剛剛調低的音量還原）
-        if (e == VOL_DOWN && !s_busy) {
+        // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 關螢幕待命（剛剛調的音量還原）
+        if (!s_busy) {
+            volatile bool *held = e == VOL_DOWN ? &s_down_held : &s_up_held;
             int ms = 0;
-            while (s_down_held && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
-            if (ms >= MENU_HOLD_MS && s_down_held && !s_busy) {
-                volume_apply(+10);
-                send_ev(EV_MENU_OPEN);
+            while (*held && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
+            if (ms >= MENU_HOLD_MS && *held && !s_busy) {
+                volume_apply(e == VOL_DOWN ? +10 : -10);
+                send_ev(e == VOL_DOWN ? EV_MENU_OPEN : EV_SCREEN_OFF);
             }
         }
         volume_save();
@@ -222,6 +231,7 @@ static void cb_seconds(int sec)
     else snprintf(buf, sizeof(buf), "錄音中 %d 秒，放開送出", sec);
     chat_ui_set_state(CHAT_UI_RECORDING, buf);
 }
+static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
 static void cb_thinking(void) { chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static void cb_text(const char *t) { chat_ui_set_answer(t); }
 static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
@@ -230,8 +240,8 @@ static void cb_level(int lv) { chat_ui_set_level(lv); }
 static void show_idle(void)
 {
     if (!chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, "Wi-Fi 斷線，重新連線中…");
-    else if (settings_tap_mode()) chat_ui_set_state(CHAT_UI_IDLE, "按一下 OK 開始聊天");
-    else chat_ui_set_state(CHAT_UI_IDLE, "按住 OK 說話");
+    else if (settings_tap_mode()) chat_ui_set_state(CHAT_UI_IDLE, "按一下確認鍵開始聊天");
+    else chat_ui_set_state(CHAT_UI_IDLE, "按住確認鍵說話");
 }
 
 // 背景自動連線的進度（「連線到 XXX…」），只在沒連線時顯示
@@ -251,6 +261,7 @@ static esp_err_t talk_once(bool tap)
         .pitch = settings_pitch(),
         .rate = settings_rate(),
         .on_seconds = cb_seconds,
+        .on_recorded = cb_recorded,
         .on_thinking = cb_thinking,
         .on_text = cb_text,
         .on_speaking = cb_speaking,
@@ -519,6 +530,9 @@ static void app_task(void *arg)
             switch (e) {
             case EV_TALK:
                 if (!s_menu_open) do_talk();
+                break;
+            case EV_SCREEN_OFF:
+                if (!s_busy) screen_set(SCR_OFF);   // 按任意鍵會叫醒
                 break;
             case EV_MENU_OPEN:
                 if (!s_menu_open && !s_busy) menu_open();

@@ -116,6 +116,7 @@ static void recorder_task(void *arg)
             if (r->io->on_seconds) r->io->on_seconds(sec + 1);
         }
     }
+    if (!r->stop && !r->no_speech && r->io->on_recorded) r->io->on_recorded();
     r->done = true;
     vTaskDelete(NULL);
 }

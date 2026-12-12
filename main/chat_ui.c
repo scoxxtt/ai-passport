@@ -266,7 +266,7 @@ void chat_ui_show_main(void)
     lv_obj_set_width(s_answer, 200);
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_answer, 2, 0);
-    lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量，按住下鍵 2 秒打開設定。");
+    lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。");
 
     refresh_topbar();
     lv_label_set_text(s_status, "");
@@ -344,7 +344,7 @@ void chat_ui_show_setup(const char *ap_name, const char *status)
         "1. 手機連上 Wi-Fi：\n   %s\n"
         "2. 瀏覽器開啟：\n   192.168.4.1\n"
         "3. 點選要連的網路\n   （只支援 2.4GHz，已儲存的不用再打密碼）\n"
-        "按 OK 返回",
+        "按確認鍵返回",
         ap_name);
 
     s_status = label(s_scr, &s_font, COL_THINK);
