@@ -7,4 +7,5 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES bsp esp_event esp_netif esp_wifi nvs_flash esp_http_client esp_http_server
              esp-tls mbedtls esp_timer esp_hw_support
+             chmorgan__esp-libhelix-mp3
 )

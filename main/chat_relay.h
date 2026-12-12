@@ -12,6 +12,7 @@ typedef struct {
     void (*on_thinking)(void);       // 錄完、等回答
     void (*on_text)(const char *t);  // 收到回答文字
     void (*on_speaking)(void);       // 開始播放語音
+    void (*on_level)(int level);     // 播放中的音量 0～100（給嘴巴動畫），可為 NULL
     char *error;                     // 失敗原因（給畫面顯示）
     size_t error_cap;
 } chat_relay_io_t;

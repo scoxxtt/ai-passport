@@ -2,7 +2,7 @@
 //
 // 流程：工牌 POST 錄音(PCM) → Groq Whisper 轉文字（很快）
 //       → 同時問 Gemini 和 Groq：Gemini 在 GEMINI_WAIT_MS 內回就用 Gemini，否則用 Groq
-//       → Gemini TTS 念出來（太慢就只回文字）→ 把「文字 + 語音」一起回傳給工牌
+//       → 微軟 Edge 線上語音（台灣女聲）念成 MP3（失敗就只回文字）→ 把「文字 + 語音」一起回傳給工牌
 //       沒設 GROQ_API_KEY 時退回舊流程：Gemini 直接聽錄音回答。
 //
 // 需要在 Cloudflare 設定的密鑰（Settings → Variables and Secrets，類型選 Secret）：
@@ -12,8 +12,9 @@
 //                   沒列在這裡的裝置一律拒絕，防止別人盜用你的 Gemini 額度
 // 可選（不填就用預設值）：
 //   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
-//   TTS_MODEL       預設 gemini-3.1-flash-tts-preview
-//   TTS_VOICE       預設 Kore
+//   TTS_VOICE       預設 zh-TW-HsiaoChenNeural（曉臻）；也可用 zh-TW-HsiaoYuNeural（曉雨）
+//   TTS_RATE        語速，預設 +10%（例如 -10%、+0%、+20%）
+//   TTS_PITCH       音高，預設 +0Hz（例如 +20Hz 聽起來比較年輕）
 //   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
 //   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
 //   GROQ_MODEL      預設 openai/gpt-oss-120b
@@ -27,12 +28,13 @@
 //   "PPT1"                 4 bytes 識別碼
 //   text_len  uint32       回答文字的 UTF-8 長度
 //   text      bytes        回答文字
-//   rate      uint32       語音取樣率（0 = 沒有語音，只顯示文字）
-//   pcm       bytes...     16-bit 單聲道 PCM，一直到結尾
+//   rate      uint32       語音格式：0 = 沒有語音；RATE_MP3 = 後面是 MP3；其他 = PCM 取樣率
+//   audio     bytes...     MP3，或 16-bit 單聲道 PCM，一直到結尾
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 
-const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
+const MAX_UPLOAD = 16000 * 2 * 15;
+const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序） // 最多 15 秒 16kHz 16-bit 錄音
 
 const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用者在台灣。
 一律用台灣慣用的繁體中文口語回答，語氣自然。
@@ -44,14 +46,23 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v3\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v4\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
+    if (request.method === "GET" && url.pathname === "/tts") {
+      if (!deviceAllowed(env, url.searchParams.get("id"))) return new Response("Forbidden\n", { status: 403 });
+      try {
+        const mp3 = await edgeTts(env, url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？", url.searchParams.get("v"));
+        return new Response(mp3, { headers: { "content-type": "audio/mpeg" } });
+      } catch (e) {
+        return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
+      }
     }
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
     }
     const id = (request.headers.get("x-device-id") || "").toLowerCase();
-    const allowed = (env.DEVICE_IDS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
-    if (!id || !allowed.includes(id)) {
+    if (!deviceAllowed(env, id)) {
       return reply(env, `這台工牌還沒授權。請把 ID ${id || "?"} 加到 Cloudflare 的 DEVICE_IDS。`, null);
     }
     if (!env.GEMINI_API_KEY) {
@@ -107,21 +118,12 @@ async function askGemini(env, wavBytes) {
 }
 
 async function speak(env, text) {
-  const model = env.TTS_MODEL || "gemini-3.1-flash-tts-preview";
-  const body = {
-    contents: [{ parts: [{ text }] }],
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.TTS_VOICE || "Kore" } } },
-    },
-  };
-  const data = await gemini(env, model, body, 7000);
-  const inline = data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
-  if (!inline?.data) throw new Error("no audio");
-  const m = /rate=(\d+)/.exec(inline.mimeType || "");
-  const srcRate = m ? parseInt(m[1], 10) : 24000;
-  // 工牌固定用 16kHz 播放，避免音訊晶片切換取樣率
-  return { rate: 16000, pcm: resample(unb64(inline.data), srcRate, 16000) };
+  return { rate: RATE_MP3, pcm: await edgeTts(env, text) };
+}
+
+function deviceAllowed(env, id) {
+  const allowed = (env.DEVICE_IDS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+  return !!id && allowed.includes(String(id).toLowerCase());
 }
 
 async function geminiDirect(env, model, body, timeoutMs) {
@@ -151,20 +153,6 @@ function reply(env, text, audio) {
   return new Response(out, { headers: { "content-type": "application/octet-stream" } });
 }
 
-function resample(bytes, from, to) {
-  if (from === to) return bytes;
-  const src = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length >> 1);
-  const n = Math.floor((src.length * to) / from);
-  const dst = new Int16Array(n);
-  const step = from / to;
-  for (let i = 0; i < n; i++) {
-    const x = i * step, j = x | 0, f = x - j;
-    const a = src[j], b = j + 1 < src.length ? src[j + 1] : a;
-    dst[i] = a + (b - a) * f;
-  }
-  return new Uint8Array(dst.buffer);
-}
-
 function wav(pcm, rate) {
   const h = new DataView(new ArrayBuffer(44));
   const s = (o, str) => [...str].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
@@ -180,10 +168,6 @@ function wav(pcm, rate) {
 
 function b64(bytes) {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString("base64");
-}
-
-function unb64(str) {
-  return new Uint8Array(Buffer.from(str, "base64"));
 }
 
 function shortErr(e) {
@@ -305,4 +289,193 @@ async function geminiText(env, heard) {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---- 微軟 Edge 線上語音（免費、非官方介面，微軟改規則時可能失效）----
+// 協定與 Sec-MS-GEC 金鑰演算法參考 github.com/rany2/edge-tts（drm.py / communicate.py）。
+
+const EDGE_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const EDGE_VERSION = "143.0.3650.75";
+
+const INIT = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+const STATE = [0xfd9fbea2, 0x91243ce7, 0xbe499094, 0xcd2e1e0a, 0x6c006f49, 0x04bd35ab, 0xfeb0a7e4, 0x03effbd2];
+const SCHED = [0xeb24bf9e, 0x1558691f, 0xa0c09ee2, 0x0cfa32ba, 0xa622ee8c, 0xd1dd9491, 0xc0dd25a0, 0xf9e70ab6, 0xf0c31573, 0x7058ce4e, 0x7188e606, 0x00e5ab33, 0xd258b060, 0x72766564];
+const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+const ADJ = 0xc9dc06a7;
+const KB = K.slice(); KB[14] = ADJ;
+const CS = [[0xe82e91b1, 0xb32700d0], [0x44de24c6, 0x88dff51d], [0x3beb65bc, 0x29514038], [0xc89c5933, 0xb328cbdf], [0x8d1ec211, 0xd405b4d5], [0x314ef5d5, 0x26e55f3c], [0xe92491b1, 0x607801c6], [0xf0a5b9d5, 0x82b2c1fb], [0x06064cf3, 0xfa51a3da], [0xda79fa60, 0x207cc464], [0xbed20560, 0x3c3c74f3], [0x89f9c9f8, 0xd2d14b61], [0x35fa38c6, 0xbb04a2c1], [0xcb49e3c6, 0xc5626167]];
+
+const u = (x) => x >>> 0;
+const rotr = (x, n) => u((x >>> n) | (x << (32 - n)));
+const rol16 = (x) => u((x << 16) | (x >>> 16));
+const mul = (a, b) => u(Math.imul(a, b));
+const s0 = (x) => u(rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3));
+const s1 = (x) => u(rotr(x, 17) ^ rotr(x, 19) ^ (x >>> 10));
+
+function rounds(st, w, first = 0) {
+  let [a, b, c, d, e, f, g, h] = st;
+  const k = first === 14 ? KB : K;
+  for (let i = first; i < 64; i++) {
+    const t1 = u(h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + u(g ^ (e & (f ^ g))) + k[i] + w[i]);
+    const t2 = u((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + u((a & b) | (c & (a | b))));
+    h = g; g = f; f = e; e = u(d + t1); d = c; c = b; b = a; a = u(t1 + t2);
+  }
+  return [a, b, c, d, e, f, g, h];
+}
+function expand(w, from = 16) {
+  for (let i = from; i < 64; i++) w.push(u(s1(w[i - 2]) + w[i - 7] + s0(w[i - 15]) + w[i - 16]));
+}
+const be = (b, o, n) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + b[o + i]; return v; };
+
+function shaInit(d) {
+  const w = new Array(14).fill(0);
+  w.push(be(d, 0, 3)); w.push(be(d, 3, 4));
+  for (let i = 16; i < 30; i++) {
+    let v = SCHED[i - 16];
+    if (i - 2 >= 14) v += i === 16 ? u(s1(w[i - 2]) ^ 0x000b92c0) : s1(w[i - 2]);
+    if (i - 7 >= 14) v += w[i - 7];
+    if (i - 15 >= 14) v += i === 29 ? u(s0(w[i - 15]) ^ 0x059c0b80) : s0(w[i - 15]);
+    w.push(u(v));
+  }
+  w.push(u(s1(w[28]) + w[23] + s0(w[15]) + w[14] + ADJ - K[14]));
+  expand(w, 31);
+  const wk = rounds(STATE, w, 14);
+  return INIT.map((x, i) => u(x + wk[i]));
+}
+function sha(data) {
+  const len = 57 + data.length;
+  const padLen = (((55 - len) % 64) + 64) % 64;
+  const rest = data.slice(7);
+  const p = new Uint8Array(rest.length + 1 + padLen + 8);
+  p.set(rest); p[rest.length] = 0x80;
+  const bits = len * 8;
+  const dv = new DataView(p.buffer);
+  dv.setUint32(p.length - 8, Math.floor(bits / 2 ** 32)); dv.setUint32(p.length - 4, bits >>> 0);
+  let st = shaInit(data.slice(0, 7));
+  for (let o = 0; o < p.length; o += 64) {
+    const w = []; for (let i = 0; i < 16; i++) w.push(dv.getUint32(o + i * 4));
+    expand(w);
+    const wk = rounds(st, w);
+    st = st.map((x, i) => u(x + wk[i]));
+  }
+  const out = new Uint8Array(32); const od = new DataView(out.buffer);
+  st.forEach((x, i) => od.setUint32(i * 4, x));
+  return out;
+}
+function cs64(data, dg) {
+  const dd = new DataView(dg.buffer);
+  const ka = u(dd.getUint32(0, true) | 1), kb = u(dd.getUint32(4, true) | 1);
+  const fac = [mul(ka, 0x82893933), mul(kb, 0x82893933)];
+  const terms = CS.map(([c], i) => mul(c, fac[i % 2]));
+  const offs = CS.map(([, o]) => o);
+  const raw = new Uint8Array(1 + data.length); raw.set(data, 1);
+  const pl = raw.length + ((4 - (raw.length % 4)) % 4);
+  const pd = new Uint8Array(pl); pd.set(raw);
+  const pv = new DataView(pd.buffer);
+  const words = []; for (let i = 0; i < pl; i += 4) words.push(pv.getUint32(i, true));
+  if (words.length % 2) words.push(0);
+  words.forEach((wd, i) => {
+    let t = mul(wd, i % 2 === 0 ? ka : kb);
+    let of = mul(rol16(wd), i % 2 === 0 ? 0xef0569fb : 0xc31713db);
+    if (i === 0) { t = u(t + mul(0xf2f90b1a, fac[0])); of = u(of + 0x0b1a0000); }
+    terms.push(t); offs.push(of);
+  });
+  let sa = 0, sl = 0, s = 0, acc = 0;
+  for (let i = 0; i < terms.length; i += 2) {
+    const x = terms[i], y = terms[i + 1];
+    let t = rol16(u(offs[i] + x)); let q = mul(t, 0x76f50f34);
+    sa = u(sa + u(mul(rol16(q), 0xc3efea97) + q));
+    t = rol16(u(offs[i + 1] + y)); q = mul(t, 0x1881ce3c);
+    sl = u(mul(rol16(q), 0x35bd1ec9) + q);
+    sa = u(sa + sl);
+    s = u(mul(s, ka) + x);
+    s = mul(rol16(s), 0xcf98b111); s = mul(rol16(s), 0x87085b9f); s = mul(rol16(s), 0x12ceb96d); s = mul(rol16(s), 0x257e1d83);
+    acc = u(acc + s);
+    t = u(mul(s, kb) + y);
+    t = mul(rol16(t), 0xa27416f5); t = mul(rol16(t), 0xd38396ff);
+    s = mul(rol16(mul(rol16(t), 0x7c932b89)), 0xbfa49f69);
+    acc = u(acc + s);
+  }
+  return [u(sl ^ s), u(sa ^ acc)];
+}
+const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+
+function secMsGec(unixSec = Date.now() / 1000) {
+  let t = Math.floor(unixSec) + 11644473600;
+  t -= t % 300;
+  const ticks = BigInt(t) * 10000000n;
+  const data = new TextEncoder().encode(ticks.toString() + EDGE_TOKEN);
+  const dg = sha(data);
+  const [c0, c1] = cs64(data, dg);
+  const cb = new Uint8Array(8); const cv = new DataView(cb.buffer);
+  cv.setUint32(0, c0, true); cv.setUint32(4, c1, true);
+  return hex(cb) + "-" + hex(dg);
+}
+
+
+
+function edgeVoiceName(v) {
+  // "zh-TW-HsiaoChenNeural" → "Microsoft Server Speech Text to Speech Voice (zh-TW, HsiaoChenNeural)"
+  const m = /^([a-z]{2,3}-[A-Z]{2,4})-(.+)$/.exec(v);
+  return m ? `Microsoft Server Speech Text to Speech Voice (${m[1]}, ${m[2]})` : v;
+}
+
+async function edgeTts(env, text, voiceOverride) {
+  const voice = edgeVoiceName(voiceOverride || env.TTS_VOICE || "zh-TW-HsiaoChenNeural");
+  const id = crypto.randomUUID().replace(/-/g, "");
+  const url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
+    `?TrustedClientToken=${EDGE_TOKEN}&ConnectionId=${id}&Sec-MS-GEC=${secMsGec()}&Sec-MS-GEC-Version=2-${EDGE_VERSION}`;
+  const major = EDGE_VERSION.split(".")[0];
+  const res = await fetch(url, {
+    headers: {
+      Upgrade: "websocket",
+      Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+      "User-Agent": `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36 Edg/${major}.0.0.0`,
+      Pragma: "no-cache",
+      "Cache-Control": "no-cache",
+      Cookie: `muid=${id.toUpperCase()};`,
+    },
+  });
+  const ws = res.webSocket;
+  if (!ws) throw new Error(`edge ${res.status}`);
+  ws.accept();
+
+  const parts = [];   // 每個音訊封包：前 2 bytes 是標頭長度，後面才是 MP3
+  const done = new Promise((ok, bad) => {
+    const timer = setTimeout(() => { try { ws.close(); } catch (e) {} bad(new Error("edge timeout")); }, 8000);
+    ws.addEventListener("message", (m) => {
+      if (typeof m.data === "string") {
+        if (m.data.includes("Path:turn.end")) { clearTimeout(timer); try { ws.close(); } catch (e) {} ok(); }
+      } else {
+        parts.push(m.data);   // 可能是 ArrayBuffer 或 Blob
+      }
+    });
+    ws.addEventListener("close", () => { clearTimeout(timer); ok(); });
+  });
+
+  const ts = new Date().toString();
+  ws.send(`X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+    '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},' +
+    '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n');
+  const safe = text.replace(/[<>&]/g, " ");
+  const rate = env.TTS_RATE || "+10%";
+  const pitch = env.TTS_PITCH || "+0Hz";
+  ws.send(`X-RequestId:${id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
+    "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
+    `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${safe}</prosody></voice></speak>`);
+  await done;
+
+  const bufs = await Promise.all(parts.map((p) => (p instanceof ArrayBuffer ? p : p.arrayBuffer())));
+  const chunks = [];
+  let n = 0;
+  for (const ab of bufs) {
+    const b = new Uint8Array(ab);
+    const hl = (b[0] << 8) | b[1];
+    if (b.length > 2 + hl) { chunks.push(b.subarray(2 + hl)); n += b.length - 2 - hl; }
+  }
+  if (!n) throw new Error("edge no audio");
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
 }
