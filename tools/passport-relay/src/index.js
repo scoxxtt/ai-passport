@@ -33,8 +33,8 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 
-const MAX_UPLOAD = 16000 * 2 * 15;
-const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序） // 最多 15 秒 16kHz 16-bit 錄音
+const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
+const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
 const SYSTEM_PROMPT = `你是掛在使用者胸前的 AI 工牌助理，使用者在台灣。
 一律用台灣慣用的繁體中文口語回答，語氣自然。
