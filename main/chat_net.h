@@ -23,6 +23,7 @@ bool chat_net_has_credentials(void);
 // 之後斷線會自動重連；附近沒有已知網路時，背景每 15 秒重新掃描。
 esp_err_t chat_net_connect(int timeout_ms);
 bool chat_net_connected(void);
+int chat_net_rssi(void);   // 目前連線的訊號強度（dBm）；沒連上回傳 -127
 
 // 開熱點 + 設定網頁，直到使用者選好網路並成功連上才返回（成功的網路會被記住）。
 // ap_name 輸出熱點名稱（給畫面顯示），status 回報進度。

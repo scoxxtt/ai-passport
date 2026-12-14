@@ -372,6 +372,13 @@ bool chat_net_connected(void)
     return s_events && (xEventGroupGetBits(s_events) & BIT_GOT_IP);
 }
 
+int chat_net_rssi(void)
+{
+    wifi_ap_record_t ap;
+    if (!chat_net_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return -127;
+    return ap.rssi;
+}
+
 esp_err_t chat_net_connect(int timeout_ms)
 {
     xSemaphoreTake(s_wifi_lock, portMAX_DELAY);

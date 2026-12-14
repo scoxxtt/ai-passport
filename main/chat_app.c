@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.13"
+#define FW_VERSION        "0.0.14"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -628,6 +628,7 @@ static void app_task(void *arg)
 
     bool last_net = chat_net_connected();
     int offline_ms = 0;
+    int rssi_tick = 0;
     for (;;) {
         app_event_t e;
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -660,8 +661,13 @@ static void app_task(void *arg)
             do_setup();
             net = chat_net_connected();
         }
+        if (net && ++rssi_tick >= 5) {   // 每 5 秒更新一次訊號格數
+            rssi_tick = 0;
+            chat_ui_set_rssi(chat_net_rssi());
+        }
         if (net != last_net) {
             last_net = net;
+            if (net) chat_ui_set_rssi(chat_net_rssi());
             chat_ui_set_wifi(net);
             if (!s_menu_open && !s_busy) show_idle();
         }

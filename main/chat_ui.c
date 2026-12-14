@@ -98,7 +98,7 @@ static void style_card(lv_obj_t *o)
 }
 
 // 細線（分隔線、裝飾）
-static void hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
+static lv_obj_t *hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
 {
     lv_obj_t *l = lv_obj_create(parent);
     lv_obj_remove_style_all(l);
@@ -107,6 +107,7 @@ static void hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
     lv_obj_set_style_bg_color(l, lv_color_hex(color), 0);
     lv_obj_set_style_bg_opa(l, LV_OPA_COVER, 0);
     lv_obj_remove_flag(l, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    return l;
 }
 
 #define SCR_W        240
@@ -125,9 +126,13 @@ static bool s_font_ready;
 static char s_device_id[24];
 
 static lv_obj_t *s_scr;
-static lv_obj_t *s_wifi;
-static lv_obj_t *s_volume;
-static lv_obj_t *s_battery;
+static lv_obj_t *s_wifi;           // Wi-Fi 圖示（4 格訊號）的容器
+static lv_obj_t *s_wifi_bar[4];
+static lv_obj_t *s_volume;         // 音量數字（反白）
+static lv_obj_t *s_spk_wave[2];    // 喇叭圖示的聲波（靜音時藏起來）
+static lv_obj_t *s_battery;        // 電量數字（反白）
+static lv_obj_t *s_batt_icon, *s_batt_fill;
+static int s_wifi_bars = 3;        // 訊號格數 1～4
 static lv_obj_t *s_face;
 #define GLITCH_BARS 3
 static lv_obj_t *s_glitch[GLITCH_BARS];
@@ -179,6 +184,9 @@ static lv_obj_t *detach_screen(void)
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     s_arrow = NULL;
+    s_batt_icon = s_batt_fill = NULL;
+    for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
+    s_spk_wave[0] = s_spk_wave[1] = NULL;
     return old;
 }
 
@@ -385,19 +393,45 @@ static void start_card_scroll(void)
     lv_anim_start(&a);
 }
 
+// 反白數字：色塊底、深色字
+static void set_badge(lv_obj_t *l, uint32_t bg)
+{
+    lv_obj_set_style_bg_color(l, lv_color_hex(bg), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(s_th->sel_ink), 0);
+}
+
 static void refresh_topbar(void)
 {
     if (!s_wifi) return;
-    lv_label_set_text(s_wifi, s_wifi_ok ? "WIFI" : "OFFLINE");
-    lv_obj_set_style_text_color(s_wifi, lv_color_hex(s_wifi_ok ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : COL_DIM), 0);
-    lv_label_set_text_fmt(s_volume, "VOL %d%%", s_volume_pct);
-    if (s_battery_soc < 0) {
-        lv_label_set_text(s_battery, s_charging ? "CHG" : "");
-    } else {
-        lv_label_set_text_fmt(s_battery, "%s %d%%", s_charging ? "CHG" : "BAT", s_battery_soc);
+    uint32_t icon = s_th->cyber ? COL_SPEAK : COL_INK;
+    uint32_t badge = s_th->cyber ? s_th->accent : s_th->title;
+    // Wi-Fi：亮幾格看訊號強弱；斷線時全暗、第一格紅色
+    for (int i = 0; i < 4; i++) {
+        uint32_t c = !s_wifi_ok ? (i == 0 ? COL_REC : COL_DIM) : (i < s_wifi_bars ? icon : COL_DIM);
+        lv_obj_set_style_bg_color(s_wifi_bar[i], lv_color_hex(c), 0);
     }
-    uint32_t bc = s_charging ? (s_th->cyber ? COL_SPEAK : COL_IDLE) : (s_battery_soc >= 0 && s_battery_soc < 15 ? COL_REC : COL_DIM);
-    lv_obj_set_style_text_color(s_battery, lv_color_hex(bc), 0);
+    // 音量
+    lv_label_set_text_fmt(s_volume, "%d", s_volume_pct);
+    set_badge(s_volume, badge);
+    for (int i = 0; i < 2; i++) {
+        bool show = s_volume_pct > (i == 0 ? 0 : 50);
+        if (show) lv_obj_remove_flag(s_spk_wave[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_spk_wave[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    // 電量：電池外框裡的填充跟著電量變；充電青色、低電量紅色
+    bool low = s_battery_soc >= 0 && s_battery_soc < 15 && !s_charging;
+    uint32_t bc = s_charging ? COL_SPEAK : low ? COL_REC : badge;
+    if (s_battery_soc < 0) lv_label_set_text(s_battery, "--");
+    else lv_label_set_text_fmt(s_battery, "%d", s_battery_soc);
+    set_badge(s_battery, bc);
+    int soc = s_battery_soc < 0 ? 0 : s_battery_soc > 100 ? 100 : s_battery_soc;
+    int fw = (13 * soc + 50) / 100;
+    if (s_battery_soc > 0 && fw < 1) fw = 1;
+    lv_obj_set_width(s_batt_fill, fw);
+    lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(s_charging ? COL_SPEAK : low ? COL_REC : icon), 0);
+    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -8, 3);
+    lv_obj_update_layout(s_battery);
+    lv_obj_align_to(s_batt_icon, s_battery, LV_ALIGN_OUT_LEFT_MID, -5, 0);
 }
 
 void chat_ui_init(const char *device_id)
@@ -443,12 +477,55 @@ void chat_ui_show_main(void)
     lv_obj_set_style_bg_color(bar, lv_color_hex(COL_BG), 0);
     lv_obj_set_style_bg_opa(bar, LV_OPA_60, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    s_wifi = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_set_pos(s_wifi, 10, 4);
-    s_volume = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 4);
-    s_battery = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -10, 4);
+    // Wi-Fi：4 格由矮到高的訊號柱
+    s_wifi = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(s_wifi);
+    lv_obj_set_size(s_wifi, 16, 13);
+    lv_obj_set_pos(s_wifi, 9, 4);
+    lv_obj_remove_flag(s_wifi, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    for (int i = 0; i < 4; i++) {
+        int h = 4 + i * 3;
+        s_wifi_bar[i] = hline(s_wifi, i * 4, 13 - h, 3, h, COL_DIM);
+    }
+    // 音量：像素喇叭 + 反白數字
+    lv_obj_t *spk = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(spk);
+    lv_obj_set_size(spk, 10, 11);
+    lv_obj_set_pos(spk, 92, 5);
+    lv_obj_remove_flag(spk, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    {
+        uint32_t c = s_th->cyber ? COL_SPEAK : COL_INK;
+        hline(spk, 0, 4, 2, 3, c);
+        hline(spk, 2, 3, 1, 5, c);
+        hline(spk, 3, 2, 1, 7, c);
+        hline(spk, 4, 1, 1, 9, c);
+        s_spk_wave[0] = hline(spk, 6, 4, 1, 3, c);
+        s_spk_wave[1] = hline(spk, 8, 2, 1, 7, c);
+    }
+    s_volume = label(s_scr, &s_font_en, s_th->sel_ink);
+    lv_obj_set_style_bg_opa(s_volume, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(s_volume, 3, 0);
+    lv_obj_set_pos(s_volume, 106, 3);
+    // 電量：像素電池（外框＋凸點＋填充）+ 反白數字
+    s_battery = label(s_scr, &s_font_en, s_th->sel_ink);
+    lv_obj_set_style_bg_opa(s_battery, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(s_battery, 3, 0);
+    s_batt_icon = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(s_batt_icon);
+    lv_obj_set_size(s_batt_icon, 19, 9);
+    lv_obj_remove_flag(s_batt_icon, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    {
+        uint32_t c = s_th->cyber ? COL_SPEAK : COL_INK;
+        lv_obj_t *box = lv_obj_create(s_batt_icon);
+        lv_obj_remove_style_all(box);
+        lv_obj_set_size(box, 17, 9);
+        lv_obj_set_style_border_color(box, lv_color_hex(c), 0);
+        lv_obj_set_style_border_width(box, 1, 0);
+        lv_obj_set_style_border_opa(box, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        hline(s_batt_icon, 17, 3, 2, 3, c);
+        s_batt_fill = hline(s_batt_icon, 2, 2, 13, 5, c);
+    }
 
     // 狀態字：對話框上方，半透明暗底
     s_status = label(s_scr, &s_font, COL_INK);
@@ -555,6 +632,16 @@ void chat_ui_set_wifi(bool connected)
 {
     if (!bsp_lvgl_lock(500)) return;
     s_wifi_ok = connected;
+    refresh_topbar();
+    bsp_lvgl_unlock();
+}
+
+void chat_ui_set_rssi(int rssi)
+{
+    int b = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -78 ? 2 : 1;
+    if (b == s_wifi_bars) return;
+    if (!bsp_lvgl_lock(200)) return;
+    s_wifi_bars = b;
     refresh_topbar();
     bsp_lvgl_unlock();
 }
