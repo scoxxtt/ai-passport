@@ -8,6 +8,7 @@
 typedef struct {
     const char *device_id;
     volatile bool *holding;          // 還要繼續錄（按住模式 = OK 還按著；自動模式 = 對話還沒結束）
+    volatile bool *stop;             // 回答中被打斷（又按了確認鍵）：馬上停播、不等回答講完，可為 NULL
     bool vad;                        // 自動模式：自己判斷說完了沒
     const char *voice, *pitch, *rate;  // 語音設定（傳給伺服器），可為 NULL
     void (*on_seconds)(int sec);     // 錄音秒數更新

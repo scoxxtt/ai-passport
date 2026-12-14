@@ -227,6 +227,8 @@ static int pcm_level(const int16_t *s, int n)
     return lv > 100 ? 100 : lv;
 }
 
+static bool stopped(const chat_relay_io_t *io) { return io->stop && *io->stop; }
+
 // ---- 讀回應：PPT1 直接讀；PPT2 是一格一格的 frame（文字、語音穿插）----
 typedef struct {
     esp_http_client_handle_t c;
@@ -302,11 +304,12 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
     bool eof = false, need = false;
     int frames = 0;
     for (;;) {
+        if (stopped(io)) break;   // 使用者按確認鍵打斷：馬上停
         // 補資料：緩衝少於一半、或解碼器說資料不夠時就讀。
         // 還沒開始出聲時只要湊到一小段就先解碼播放（不等滿 2KB，第一個字早一點出來），
         // 開始播了之後才多存一點，避免網路一頓就斷音。
         int want_fill = frames == 0 ? MP3_FIRST_FILL : MP3_IN_CAP / 2;
-        while (!eof && (fill < want_fill || need) && fill < MP3_IN_CAP) {
+        while (!eof && (fill < want_fill || need) && fill < MP3_IN_CAP && !stopped(io)) {
             int r = read_audio(rd, in + fill, MP3_IN_CAP - fill);
             if (r <= 0) { eof = true; break; }
             fill += r;
@@ -355,7 +358,7 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
         memmove(in, p, fill - used);
         fill -= used;
     }
-    rs_flush(rs);
+    if (!stopped(io)) rs_flush(rs);
     if (io->on_level) io->on_level(0);
     ESP_LOGI(TAG, "mp3 frames=%d", frames);
     MP3FreeDecoder(dec);
@@ -632,6 +635,11 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     int64_t len = esp_http_client_fetch_headers(c);
     int status = esp_http_client_get_status_code(c);
     ESP_LOGI(TAG, "status=%d len=%lld", status, (long long)len);
+    if (stopped(io)) {   // 等回答的時候就被打斷了：不聽了，連線丟掉（還有沒讀完的資料）
+        ESP_LOGI(TAG, "interrupted before answer");
+        result = ESP_OK;
+        goto done;
+    }
     if (status != 200) {
         snprintf(text, TEXT_CAP, "伺服器回應錯誤（%d）", status);
         set_error(io, text);
@@ -670,6 +678,12 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         keep_conn = true;
     } else {
         set_error(io, "回應格式不對");
+        goto done;
+    }
+    if (stopped(io)) {   // 播到一半被打斷：連線上還有沒讀完的回答，不能再用，丟掉
+        ESP_LOGI(TAG, "interrupted while speaking");
+        keep_conn = false;
+        result = ESP_OK;
         goto done;
     }
     memset(buf, 0, PLAY_BYTES);   // 補一段靜音，讓最後一個字播完整

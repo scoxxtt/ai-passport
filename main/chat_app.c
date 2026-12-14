@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.11"
+#define FW_VERSION        "0.0.12"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -64,6 +64,8 @@ static volatile bool s_holding;     // 按住模式：OK 按著；自動模式�
 static volatile bool s_log_urgent = true;   // 有新錯誤：紀錄盡快上傳
 static int64_t s_last_log_us;
 static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
+static volatile bool s_answering;           // 錄完了、正在等回答或播回答
+static volatile bool s_interrupt;           // 回答中按了確認鍵：停掉這次回答
 static volatile bool s_warm_force;          // 剛開機／螢幕剛被叫醒：不等 20 秒，馬上預熱連線
 static volatile bool s_busy;
 static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
@@ -141,8 +143,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         }
         if (settings_tap_mode()) {
             if (ev != BSP_BTN_PRESS) return;
-            if (s_busy) {
-                s_holding = false;     // 對話中再按一下＝結束
+            if (s_busy && s_answering) {
+                s_interrupt = true;    // 回答中按一下＝打斷，馬上接著聽下一句
+            } else if (s_busy) {
+                s_holding = false;     // 聆聽中再按一下＝結束
             } else {
                 s_holding = true;
                 send_ev(EV_TALK);
@@ -151,7 +155,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
             if (ev == BSP_BTN_PRESS) {
                 s_holding = true;
                 if (!s_busy) send_ev(EV_TALK);
-                else s_talk_pending = true;   // 上一輪還在收尾：收完馬上接著錄
+                else {
+                    s_talk_pending = true;    // 上一輪還沒結束：結束後馬上接著錄
+                    if (s_answering) s_interrupt = true;   // 正在等或播回答：打斷它
+                }
             } else if (ev == BSP_BTN_RELEASE) {
                 s_holding = false;
                 s_talk_pending = false;
@@ -250,9 +257,9 @@ static void cb_seconds(int sec)
     chat_ui_set_state(CHAT_UI_RECORDING, buf);
 }
 static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
-static void cb_thinking(void) { chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
+static void cb_thinking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static void cb_text(const char *t) { chat_ui_set_answer(t); }
-static void cb_speaking(void) { chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
+static void cb_speaking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
 static void cb_level(int lv) { chat_ui_set_level(lv); }
 
 static void show_idle(void)
@@ -274,6 +281,7 @@ static esp_err_t talk_once(bool tap)
     chat_relay_io_t io = {
         .device_id = s_id,
         .holding = &s_holding,
+        .stop = &s_interrupt,
         .vad = tap,
         .voice = settings_voice_id(),
         .pitch = settings_pitch(),
@@ -287,7 +295,11 @@ static esp_err_t talk_once(bool tap)
         .error = err,
         .error_cap = sizeof(err),
     };
+    s_answering = false;
+    s_interrupt = false;
     esp_err_t r = chat_relay_talk(&io);
+    s_answering = false;
+    if (s_interrupt) ESP_LOGI(TAG, "answer interrupted by OK key");
     if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) {
         chat_ui_set_state(CHAT_UI_ERROR, err[0] ? err : "發生錯誤，請再試一次");
         s_log_urgent = true;   // 出錯了：紀錄盡快送上去
