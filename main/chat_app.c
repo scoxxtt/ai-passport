@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.21"
+#define FW_VERSION        "0.0.22"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -113,6 +113,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         if (ev == BSP_BTN_RELEASE || esp_timer_get_time() > 3000000) s_wake_guard = false;
         return;
     }
+    if (ev == BSP_BTN_PRESS) chat_ui_any_key();   // 任何鍵都會停掉一直循環的隱藏表情
     if (btn == BSP_BTN_DOWN) {
         if (ev == BSP_BTN_PRESS) s_down_held = true;
         else if (ev == BSP_BTN_RELEASE) s_down_held = false;

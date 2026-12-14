@@ -35,7 +35,13 @@ extern const int avatar_idle_count;
 extern const lv_image_dsc_t *const avatar_head[];   // 待機動作（只換頭部那塊）：轉頭A、轉頭B、噘嘴、小泡泡、大泡泡、泡泡破
 extern const int avatar_head_xy[][2];
 extern const int avatar_head_count;
-extern const int avatar_egg_head;                   // 隱藏表情用哪一張頭部圖（-1 = 沒有）
+extern const int avatar_egg_head;                   // 隱藏表情的替身：用哪一張頭部圖（-1 = 沒有）
+extern const lv_image_dsc_t *const avatar_egg[];    // 隱藏表情：使用者放進 assets/easter_egg/ 的圖（整張）
+extern const int avatar_egg_count;
+extern const int8_t avatar_egg_seq[];               // 播放順序（order.txt；第幾張，從 0 算）
+extern const int avatar_egg_seq_len;
+extern const int avatar_egg_loop_from;              // 從第幾步開始一直重複到按鍵（-1 = 播一次）
+extern const int avatar_egg_ms;                     // 每張停幾毫秒
 
 // ---- 主題 ----
 // 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
@@ -340,7 +346,10 @@ static const sway_step_t SWAY_LOOK[] = {
 static const sway_step_t SWAY_BUBBLE[] = {
     {12, 12}, {13, 12}, {14, 22}, {15, 18}, {-1, 0},
 };
-static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情：停約 3 秒（第一格開機時填入）
+static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情替身：停約 3 秒（第一格按下去時填入）
+static int s_egg_i = -1;          // 使用者彩蛋圖播到第幾步（-1 = 沒在播）
+static int s_egg_left;            // 這一步還要停幾格
+static volatile bool s_any_key;   // 有按任何鍵：停掉一直循環的彩蛋
 static volatile bool s_egg;       // 按了上下鍵組合（按鍵 task 寫，畫面 timer 讀）
 static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
@@ -348,9 +357,10 @@ static int s_sway_wait = 40;      // 距離下次動作幾格
 
 static void sway_show(int frame)
 {
-    bool full = frame >= 0 && frame < 10;
-    bool head = frame >= 10 && s_head;
-    lv_image_set_src(s_face, full ? avatar_idle[frame] : &avatar_base);
+    bool egg = frame >= 20 && frame - 20 < avatar_egg_count;   // 20 以上：使用者的彩蛋圖（整張）
+    bool full = (frame >= 0 && frame < 10) || egg;
+    bool head = frame >= 10 && frame < 20 && s_head;
+    lv_image_set_src(s_face, egg ? avatar_egg[frame - 20] : full ? avatar_idle[frame] : &avatar_base);
     if (head) {
         int i = frame - 10;
         lv_image_set_src(s_head, avatar_head[i]);
@@ -375,16 +385,51 @@ static void type_tick(void);
 static bool sway_tick(void)
 {
     bool calm = s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE;
-    if (s_egg) {   // 隱藏表情：對話中不做；對話框開著就先收起來
+    if (s_any_key) {   // 按了任何鍵：彩蛋停下來回到正面
+        s_any_key = false;
+        if (s_egg_i >= 0) { s_egg_i = -1; sway_show(-1); }
+    }
+    if (s_egg) {   // 隱藏表情：只在待機時做；對話框開著就先收起來
         s_egg = false;
-        if (calm && avatar_egg_head >= 0) {
+        if (calm && (avatar_egg_seq_len > 0 || avatar_egg_head >= 0)) {
             s_idle_ticks = DLG_IDLE_TICKS;
             if (s_dlg) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
-            s_egg_steps[0].frame = (int8_t)(10 + avatar_egg_head);
-            s_sway = s_egg_steps;
-            s_sway_step = 0;
-            sway_show(s_egg_steps[0].frame);
-            s_sway_left = s_egg_steps[0].ticks;
+            s_sway = NULL;
+            if (avatar_egg_seq_len > 0) {   // 使用者自己的彩蛋圖：照 order.txt 的順序播
+                s_egg_i = 0;
+                s_egg_left = 0;
+            } else {                          // 還沒放圖：先用替身（泡泡破那張）
+                s_egg_i = -1;
+                s_egg_steps[0].frame = (int8_t)(10 + avatar_egg_head);
+                s_sway = s_egg_steps;
+                s_sway_step = 0;
+                sway_show(s_egg_steps[0].frame);
+                s_sway_left = s_egg_steps[0].ticks;
+                return true;
+            }
+        }
+    }
+    if (s_egg_i >= 0) {
+        if (!calm || !dlg_hidden()) {   // 開始錄音、叫出對話框：停掉
+            s_egg_i = -1;
+            sway_show(-1);
+        } else {
+            if (s_egg_left <= 0) {
+                if (s_egg_i >= avatar_egg_seq_len) {
+                    if (avatar_egg_loop_from < 0) {   // 播完一次：回到待機
+                        s_egg_i = -1;
+                        sway_show(-1);
+                        s_sway_wait = 35 + (int)lv_rand(0, 30);
+                        return false;
+                    }
+                    s_egg_i = avatar_egg_loop_from;   // 循環那段：一直重複到按鍵
+                }
+                sway_show(20 + avatar_egg_seq[s_egg_i]);
+                s_egg_i++;
+                s_egg_left = (avatar_egg_ms + 30) / 60;
+                if (s_egg_left < 1) s_egg_left = 1;
+            }
+            s_egg_left--;
             return true;
         }
     }
@@ -474,6 +519,11 @@ static bool dlg_hidden(void)
 void chat_ui_easter_egg(void)
 {
     s_egg = true;
+}
+
+void chat_ui_any_key(void)
+{
+    s_any_key = true;
 }
 
 void chat_ui_poke(void)

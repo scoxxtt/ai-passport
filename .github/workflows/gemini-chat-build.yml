@@ -21,6 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      # 使用者放進 assets/easter_egg/ 的彩蛋表情圖：編譯前轉成工牌用的圖（沒有圖就沿用替身）
+      - name: Convert easter-egg images
+        id: egg
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 -m venv /tmp/eggvenv
+          /tmp/eggvenv/bin/pip install --quiet "pillow>=10,<12" "numpy>=1.26,<3"
+          /tmp/eggvenv/bin/python tools/avatar/make_egg.py 2>&1 | tee egg.log
+
       - name: Build firmware (ESP-IDF 5.5.3 / esp32c3)
         id: build
         continue-on-error: true
@@ -34,12 +44,14 @@ jobs:
         if: always()
         env:
           OUTCOME: ${{ steps.build.outcome }}
+          EGG_OUTCOME: ${{ steps.egg.outcome }}
         run: |
           mkdir -p out
           sudo chown -R "$(id -u)" . || true
           if [ -f build.log ]; then tail -n 400 build.log > out/build-tail.log; grep -nE "error|Error|ERROR|warning: implicit" build.log | head -n 200 > out/build-errors.log || true; fi
           if [ -f build/FoloToy-AI-Passport-full.bin ]; then cp build/FoloToy-AI-Passport-full.bin out/; fi
-          printf 'outcome=%s\nsha=%s\ndate=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" > out/STATUS
+          if [ -f egg.log ]; then cp egg.log out/egg.log; fi
+          printf 'outcome=%s\nsha=%s\ndate=%s\negg=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" "${EGG_OUTCOME}" > out/STATUS
           cd out
           git init -q -b ci-out
           git config user.name "ci"
