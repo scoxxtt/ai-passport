@@ -41,7 +41,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.26"
+#define FW_VERSION        "0.0.27"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -732,6 +732,12 @@ static void heap_log_tick(void *arg)
 
 static void heap_failed(size_t size, uint32_t caps, const char *function_name)
 {
+    // 也存進紀錄緩衝：ESP_EARLY_LOG 只走 USB，不會被遠端紀錄收到
+    char line[128];
+    snprintf(line, sizeof(line), "E alloc failed: %u bytes in %s (free=%u largest=%u)\n", (unsigned)size,
+             function_name ? function_name : "?", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    chat_log_raw(line);
     ESP_EARLY_LOGE(TAG, "alloc failed: %u bytes caps 0x%x in %s (free=%u largest=%u)", (unsigned)size,
                    (unsigned)caps, function_name ? function_name : "?",
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),

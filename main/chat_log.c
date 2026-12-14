@@ -110,6 +110,11 @@ static size_t copy_tail(char *out, size_t cap, size_t want)
     return want;
 }
 
+void chat_log_raw(const char *line)
+{
+    if (line) ring_put(line, strlen(line));
+}
+
 size_t chat_log_copy_all(char *out, size_t cap) { return copy_tail(out, cap, LOG_CAP); }
 
 size_t chat_log_copy_new(char *out, size_t cap, unsigned *mark)

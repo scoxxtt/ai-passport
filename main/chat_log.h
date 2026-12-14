@@ -18,3 +18,6 @@ size_t chat_log_copy_all(char *out, size_t cap);
 size_t chat_log_copy_new(char *out, size_t cap, unsigned *mark);
 void chat_log_mark_sent(unsigned mark);
 unsigned chat_log_pending(void);   // 還沒上傳的 byte 數
+
+// 直接把一行字存進緩衝（不經過 ESP_LOG；給記憶體配置失敗的回呼用，那裡不能用一般的 log）
+void chat_log_raw(const char *line);
