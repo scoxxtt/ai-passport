@@ -116,12 +116,12 @@ static lv_obj_t *hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t co
 
 #define SCR_W        240
 #define TOP_H        22      // 上方狀態列（不蓋人物）
-#define BOX_X        6       // 對話框：上緣在下巴下面，不擋臉
-#define BOX_Y        222
+#define BOX_X        6       // 對話框：名字標籤上緣（BOX_Y-9=241）在下巴（所有表情最低約 y235）下面留 6px
+#define BOX_Y        250
 #define BOX_W        228
-#define BOX_H        94
+#define BOX_H        66      // 一頁 3 行
 #define BOX_PAD      8
-#define LINE_PX      18      // 一行字高（字型 14 + 行距 4）
+#define LINE_PX      16      // 一行字高（字型 14 + 行距 2）
 #define PAGE_LINES   ((BOX_H - 2 * BOX_PAD - 2) / LINE_PX)
 #define PAGE_PX      (PAGE_LINES * LINE_PX)
 #define MS_PER_CHAR  190     // 翻頁速度：大約每秒念 5 個字
