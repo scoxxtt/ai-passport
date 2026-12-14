@@ -538,7 +538,7 @@ void chat_relay_keep_warm(int idle_limit_s, bool force)
             drain(c);
             s_last_ok_us = esp_timer_get_time();
         } else {
-            client_drop();
+            client_destroy();   // 連 ticket 一起丟（壞掉的 ticket 會讓之後每次都連不上）
         }
         radio_fast(false);
         if (fresh || !ok) {
@@ -573,13 +573,35 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
             s_last_ok_us = esp_timer_get_time();
             r = ESP_OK;
         } else {
-            client_drop();
+            client_destroy();
         }
         radio_fast(false);
         if (s_client) esp_http_client_set_url(s_client, CONFIG_CHAT_RELAY_URL);
     }
     xSemaphoreGive(s_lock);
     return r;
+}
+
+// 對話請求的標頭（重建 client 之後要再設一次）
+static void talk_headers(esp_http_client_handle_t c, const chat_relay_io_t *io)
+{
+    esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
+    prep_request(c, HTTP_METHOD_POST);
+    esp_http_client_set_header(c, "content-type", "application/octet-stream");
+    esp_http_client_set_header(c, "x-device-id", io->device_id);
+    esp_http_client_set_header(c, "x-sample-rate", "16000");
+    esp_http_client_set_header(c, "x-encoding", "mulaw");
+    esp_http_client_set_header(c, "x-proto", "2");
+    if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
+    else esp_http_client_delete_header(c, "x-voice");
+    if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
+    else esp_http_client_delete_header(c, "x-pitch");
+    if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
+    else esp_http_client_delete_header(c, "x-rate");
+    if (io->dev) esp_http_client_set_header(c, "x-dev", "1");
+    else esp_http_client_delete_header(c, "x-dev");
+    if (io->force_edge) esp_http_client_set_header(c, "x-tts", "edge");
+    else esp_http_client_delete_header(c, "x-tts");
 }
 
 esp_err_t chat_relay_talk(const chat_relay_io_t *io)
@@ -633,34 +655,25 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     c = client_get();
     ESP_LOGI(TAG, "conn %s%s", fresh ? "fresh" : "warm", bg_busy ? " (waited for bg)" : "");
     if (!c) { log_heap("oom: http client"); set_error(io, "記憶體不足"); goto done; }
-    esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
-    prep_request(c, HTTP_METHOD_POST);
-    esp_http_client_set_header(c, "content-type", "application/octet-stream");
-    esp_http_client_set_header(c, "x-device-id", io->device_id);
-    esp_http_client_set_header(c, "x-sample-rate", "16000");
-    esp_http_client_set_header(c, "x-encoding", "mulaw");
-    esp_http_client_set_header(c, "x-proto", "2");
-    if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
-    else esp_http_client_delete_header(c, "x-voice");
-    if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
-    else esp_http_client_delete_header(c, "x-pitch");
-    if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
-    else esp_http_client_delete_header(c, "x-rate");
-    if (io->dev) esp_http_client_set_header(c, "x-dev", "1");
-    else esp_http_client_delete_header(c, "x-dev");
-    if (io->force_edge) esp_http_client_set_header(c, "x-tts", "edge");
-    else esp_http_client_delete_header(c, "x-tts");
+    talk_headers(c, io);
 
 
     // 開始請求（連線還熱著就直接用，不然重新握手）
     int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(c, -1) != ESP_OK) {
-        // 舊連線可能已經被伺服器關掉：重新連一次（client 和標頭都留著，用 ticket 續連）
-        ESP_LOGW(TAG, "open failed, reconnecting");
+        // 舊連線可能已經被伺服器關掉，或存著的加密 ticket 已經壞掉（當機重開後常見，
+        // 會一直出現 mbedtls_ssl_conf_session -0x2180，永遠連不上）。
+        // 所以整個 client 丟掉、連 ticket 一起清掉，重新建一個再完整握手一次。
+        ESP_LOGW(TAG, "open failed, new client");
         log_heap("retry");
-        client_drop();
+        client_destroy();
         fresh = true;
+        c = client_get();
+        if (!c) { log_heap("oom: http client"); set_error(io, "記憶體不足"); goto done; }
+        talk_headers(c, io);
         if (esp_http_client_open(c, -1) != ESP_OK) {
+            client_destroy();
+            c = NULL;
             set_error(io, "連不上伺服器，請確認網路");
             goto done;
         }
@@ -767,6 +780,8 @@ done:
     } else if (keep_conn && c) {
         drain(c);
         s_last_ok_us = esp_timer_get_time();
+    } else if (result != ESP_OK && result != ESP_ERR_NOT_FOUND) {
+        client_destroy();   // 出錯：連 ticket 一起丟，下次重新握手，免得一直用壞掉的
     } else {
         client_drop();
     }
