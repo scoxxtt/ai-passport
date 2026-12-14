@@ -24,6 +24,7 @@
 #include "chat_settings.h"
 #include "chat_ui.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -38,7 +39,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.23"
+#define FW_VERSION        "0.0.24"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -643,6 +644,7 @@ static void app_task(void *arg)
     bool last_net = chat_net_connected();
     int offline_ms = 0;
     int rssi_tick = 0;
+    int heap_tick = 0;
     for (;;) {
         app_event_t e;
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -677,6 +679,13 @@ static void app_task(void *arg)
             offline_ms = 0;
             do_setup();
             net = chat_net_connected();
+        }
+        if (++heap_tick >= 30) {   // 每 30 秒記一次記憶體，除錯「記憶體不足」用
+            heap_tick = 0;
+            ESP_LOGI(TAG, "heap free=%u largest=%u min=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
         }
         if (net && ++rssi_tick >= 5) {   // 每 5 秒更新一次訊號格數
             rssi_tick = 0;

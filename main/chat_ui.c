@@ -17,7 +17,10 @@
 #include "bsp_display.h"
 #include "lvgl.h"
 #include <stdio.h>
+#include "esp_log.h"
 #include <string.h>
+
+static const char *TAG = "chat_ui";
 
 LV_FONT_DECLARE(app_font_tc16);
 LV_FONT_DECLARE(app_font_cubic12);    // 俐方體 11 號（像素字，中文主字型）
@@ -172,6 +175,7 @@ static volatile bool s_poke;      // 有按鍵：叫回對話框（按鍵 task �
 // 字幕打字機：回答文字先收進 s_type_buf，再一個字一個字（大約跟念的速度一樣）打到對話框上，
 // 打到新的一行就往上捲一行，不用等整頁念完
 static char *s_type_buf;
+static char *s_type_show;   // 目前打出來的部分，label 直接指著它（不用每格重新配置記憶體）
 static size_t s_type_len, s_type_cap;
 static size_t s_type_pos;          // 已經打出來的 byte 數
 static uint32_t s_type_chars;      // 已經打出來的字數
@@ -589,10 +593,12 @@ static const char TYPE_NOISE[] = "#$%&*+/<=>?@0123456789ABCDEFXZ";
 
 static void type_commit(void)
 {
-    char keep = s_type_buf[s_type_pos];
-    s_type_buf[s_type_pos] = '\0';
-    lv_label_set_text(s_answer, s_type_buf);
-    s_type_buf[s_type_pos] = keep;
+    // 每 60ms 都 lv_label_set_text 的話，LVGL 會一直重新配置文字記憶體，
+    // 剛好跟加密連線、MP3 解碼搶堆積，久了切得太碎就配不到大塊記憶體。
+    if (!s_type_show) return;
+    memcpy(s_type_show, s_type_buf, s_type_pos);
+    s_type_show[s_type_pos] = '\0';
+    lv_label_set_text_static(s_answer, s_type_show);
 }
 
 // 現在一個字要多少毫秒；0 = 先停著等（還在思考、聲音還沒出來）
@@ -647,8 +653,9 @@ static void type_tick(void)
     bool decoding = typing && pace > 0 && s_type_buf[s_type_pos] != '\n';
     if (decoding && p.x + 16 > w) { p.x = 0; p.y += LINE_PX; }   // 下一個字會換行：亂碼直接放下一行開頭
     if (decoding) {
-        char g[2] = { TYPE_NOISE[lv_rand(0, sizeof(TYPE_NOISE) - 2)], 0 };
-        lv_label_set_text(s_glyph, g);
+        static char g[2];
+        g[0] = TYPE_NOISE[lv_rand(0, sizeof(TYPE_NOISE) - 2)];
+        lv_label_set_text_static(s_glyph, g);
     }
     type_place(s_glyph, p.x, p.y, decoding);
     bool blink_on = typing || (s_type_tick / 8) % 2 == 0;   // 打字中常亮，打完一閃一閃
@@ -678,10 +685,13 @@ static void type_set(const char *text, bool now)
     size_t n = strlen(text);
     bool cont = s_type_buf && s_type_pos <= n && memcmp(text, s_type_buf, s_type_pos) == 0;
     if (n + 1 > s_type_cap) {
-        char *nb = realloc(s_type_buf, n + 1);
-        if (!nb) { lv_label_set_text(s_answer, text); return; }
-        s_type_buf = nb;
-        s_type_cap = n + 1;
+        size_t cap = (n + 1 + 255) & ~(size_t)255;   // 一次多拿一點，回答一句一句變長時不用每次重配
+        char *nb = realloc(s_type_buf, cap);
+        if (nb) s_type_buf = nb;
+        char *ns = nb ? realloc(s_type_show, cap) : NULL;
+        if (ns) s_type_show = ns;
+        if (!nb || !ns) { lv_label_set_text(s_answer, text); return; }
+        s_type_cap = cap;
     }
     memcpy(s_type_buf, text, n + 1);
     s_type_len = n;
@@ -1033,10 +1043,21 @@ void chat_ui_set_answer(const char *text)
 {
     if (!bsp_lvgl_lock(500)) return;
     if (s_answer) {
-        // 字型裡沒有的連字號、空白先換掉，不然會變成方框
+        // 字型畫不出來的字（特殊標點、簡體字、表情符號、罕用字）先換掉或拿掉，不然會變成方框
         size_t n = text ? strlen(text) : 0;
         char *fixed = n ? malloc(n * 2 + 1) : NULL;
-        if (fixed) text_fix(text, fixed, n * 2 + 1);
+        if (fixed) {
+            text_fix_missing_t miss;
+            text_fix2(text, fixed, n * 2 + 1, &miss);
+            if (miss.count) {
+                char codes[8 * 8 + 1] = "";
+                for (int i = 0; i < miss.n; i++) {
+                    size_t l = strlen(codes);
+                    snprintf(codes + l, sizeof(codes) - l, " U+%04X", (unsigned)miss.codes[i]);
+                }
+                ESP_LOGW(TAG, "font missing %d char(s):%s", miss.count, codes);
+            }
+        }
         type_set(fixed ? fixed : (text ? text : ""), false);
         free(fixed);
         s_idle_ticks = 0;
