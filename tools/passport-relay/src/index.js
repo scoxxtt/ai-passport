@@ -359,6 +359,12 @@ function streamAnswer(env, ctx, wavBytes, id) {
         await say("沒聽清楚，可以再說一次嗎？");
       } else {
         let answer = "";
+        // AI 超過 FILLER_MS 還沒說出第一句（通常是在上網查）：先念一句「我查一下喔」，不要讓人乾等。
+        // 只念不顯示，也不記進對話紀錄。設 FILLER=0 可關掉。
+        const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
+        const filler = env.FILLER === "0" ? null : setTimeout(() => {
+          if (said === 0) { speaker.add(env.FILLER_TEXT || "我查一下喔。"); console.log("filler", Date.now() - t0, "ms"); }
+        }, fillerMs);
         // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來
         await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
@@ -370,6 +376,7 @@ function streamAnswer(env, ctx, wavBytes, id) {
             await say(answer);
           }
         }
+        if (filler) clearTimeout(filler);
         console.log("answer ok", Date.now() - t0, "ms");
         if (answer) await saveHistory(env, id, hist, heard, answer);
       }
@@ -405,6 +412,8 @@ function withVoice(request, env) {
 function makeSpeaker(env, write) {
   let chain = Promise.resolve();
   let active = 0;
+  // 第一句的語音連線現在就先開（跟聽寫、AI 回答同時進行），第一句好了就不用再等連線
+  let warm = edgeOpen().catch((e) => { console.log("edge preopen failed:", String(e.message || e).slice(0, 80)); return null; });
   const waiters = [];
   const acquire = () => (active < 2 ? (active++, Promise.resolve()) : new Promise((r) => waiters.push(r)));
   const release = () => {
@@ -416,7 +425,21 @@ function makeSpeaker(env, write) {
     add(text) {
       const job = { buf: [], live: false };
       job.done = acquire()
-        .then(() => edgeTts(env, text, null, (c) => (job.live ? write(c) : void job.buf.push(c))))
+        .then(async () => {
+          let got = 0;
+          const onChunk = (c) => { got++; return job.live ? write(c) : void job.buf.push(c); };
+          const pre = warm ? await warm : null;
+          warm = null;
+          if (pre) {
+            try {
+              return await edgeSpeak(env, pre, text, null, onChunk);
+            } catch (e) {
+              if (got) throw e;   // 已經念出一部分就不重來
+              console.log("edge preopened conn failed, retry:", String(e.message || e).slice(0, 80));
+            }
+          }
+          return edgeTts(env, text, null, onChunk);
+        })
         .catch((e) => console.log("tts failed:", String(e.message || e).slice(0, 80)))
         .finally(release);
       chain = chain.then(async () => {
@@ -427,6 +450,8 @@ function makeSpeaker(env, write) {
       });
     },
     finish() {
+      if (warm) warm.then((c) => { try { c && c.ws.close(); } catch (e) {} });   // 沒用到的預開連線關掉
+      warm = null;
       return chain;
     },
   };
@@ -460,7 +485,7 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started) {
     temperature: 0.3,
   };
   if (model.startsWith("openai/gpt-oss")) {
-    body.reasoning_effort = env.REASONING || "medium";
+    body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
     if (env.WEB_SEARCH !== "0") {
       body.tools = [{ type: "browser_search" }];
@@ -547,7 +572,7 @@ async function groqChat(env, heard, hist = []) {
     temperature: 0.3,
   };
   if (model.startsWith("openai/gpt-oss")) {
-    body.reasoning_effort = env.REASONING || "medium";
+    body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
     if (env.WEB_SEARCH !== "0") {
       body.tools = [{ type: "browser_search" }];
@@ -719,7 +744,11 @@ function edgeVoiceName(v) {
 
 // onChunk 有給：每收到一段 MP3 就交出去，回傳總長度；沒給：回傳整段 MP3
 async function edgeTts(env, text, voiceOverride, onChunk) {
-  const voice = edgeVoiceName(voiceOverride || env.TTS_VOICE || "zh-TW-HsiaoChenNeural");
+  return edgeSpeak(env, await edgeOpen(), text, voiceOverride, onChunk);
+}
+
+// 先把連到微軟語音的連線開好（約 0.2～0.4 秒），等第一句文字出來就直接送去念
+async function edgeOpen() {
   const id = crypto.randomUUID().replace(/-/g, "");
   const url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
     `?TrustedClientToken=${EDGE_TOKEN}&ConnectionId=${id}&Sec-MS-GEC=${secMsGec()}&Sec-MS-GEC-Version=2-${EDGE_VERSION}`;
@@ -737,6 +766,12 @@ async function edgeTts(env, text, voiceOverride, onChunk) {
   const ws = res.webSocket;
   if (!ws) throw new Error(`edge ${res.status}`);
   ws.accept();
+  return { ws, id };
+}
+
+async function edgeSpeak(env, conn, text, voiceOverride, onChunk) {
+  const voice = edgeVoiceName(voiceOverride || env.TTS_VOICE || "zh-TW-HsiaoChenNeural");
+  const { ws, id } = conn;
 
   // 每個音訊封包：前 2 bytes 是標頭長度，後面才是 MP3。封包可能是 ArrayBuffer 或 Blob，
   // 用 chain 依序處理，順序不會亂。
