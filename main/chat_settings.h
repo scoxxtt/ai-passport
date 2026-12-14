@@ -12,6 +12,7 @@ typedef enum {
     SET_VOICE,        // 聲音
     SET_PITCH,        // 音調
     SET_SPEED,        // 語速
+    SET_DEV,          // 開發者模式：關閉 / 開啟 / 開啟並只用 Edge 語音
     SET_COUNT,
 } chat_setting_t;
 
@@ -33,3 +34,5 @@ bool settings_tap_mode(void);
 const char *settings_voice_id(void); // zh-TW-HsiaoChenNeural
 const char *settings_pitch(void);    // +25Hz
 const char *settings_rate(void);     // +10%
+bool settings_dev_mode(void);        // 開發者模式（記憶體、連線時間等除錯紀錄）
+bool settings_force_edge(void);      // 開發者模式：要求伺服器只用 Edge 語音

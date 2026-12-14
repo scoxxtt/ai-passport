@@ -153,7 +153,8 @@ static esp_err_t write_chunk(esp_http_client_handle_t c, const void *data, int l
 // 但這中間按了確認鍵就馬上放棄（「思考中」也能打斷）；總共等超過 30 秒才算斷線。
 #define READ_POLL_MS     200
 #define READ_GIVEUP_MS   30000
-static const volatile bool *s_read_stop;   // 等回答時指向「使用者要打斷」的旗標
+static const volatile bool *s_read_stop;
+static int64_t s_t_sent;   // 錄音上傳完的時間（開發者模式算等多久用）   // 等回答時指向「使用者要打斷」的旗標
 
 static int read_some(esp_http_client_handle_t c, char *buf, int len)
 {
@@ -291,6 +292,18 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
             }
             rd->text[rd->text_len] = '\0';
             if (rd->io->on_text) rd->io->on_text(rd->text);
+        } else if (h[0] == 'I') {   // 除錯資訊（開發者模式才會有）：記下來，不顯示
+            char info[160];
+            uint32_t k = 0;
+            while (n > 0) {
+                char tmp[32];
+                int r = read_full(rd->c, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
+                if (r <= 0) { rd->ended = true; return 0; }
+                for (int i = 0; i < r && k < sizeof(info) - 1; i++) info[k++] = tmp[i];
+                n -= r;
+            }
+            info[k] = '\0';
+            ESP_LOGI(TAG, "dev: relay %s", info);
         } else {   // 'E' 或看不懂的：結束
             rd->ended = true;
             return 0;
@@ -366,6 +379,10 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
             if (fi.nChans == 2) {              // 立體聲就混成單聲道
                 n /= 2;
                 for (int i = 0; i < n; i++) pcm[i] = (int16_t)(((int32_t)pcm[2 * i] + pcm[2 * i + 1]) / 2);
+            }
+            if (frames == 0 && io->dev) {
+                ESP_LOGI(TAG, "dev: first audio %d ms after upload", (int)((esp_timer_get_time() - s_t_sent) / 1000));
+                log_heap("first audio");
             }
             if (frames++ == 0 && io->on_speaking) io->on_speaking();
             if (io->on_level) io->on_level(pcm_level(pcm, n));
@@ -559,7 +576,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
 
     buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
     text = malloc(TEXT_CAP);
-    if (!buf || !text) { set_error(io, "記憶體不足"); goto done; }
+    if (!buf || !text) { log_heap("oom: play/text buf"); set_error(io, "記憶體不足"); goto done; }
 
     if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
     radio_fast(true);
@@ -575,9 +592,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     rec.sb = bg_busy ? NULL : xStreamBufferCreate(PREBUF_BYTES, 1);
     if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MID, 1);
     if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
-    if (!rec.sb) { set_error(io, "記憶體不足"); goto done; }
+    if (!rec.sb) { log_heap("oom: record buffer"); set_error(io, "記憶體不足"); goto done; }
     if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
         rec.done = true;
+        log_heap("oom: record task");
         set_error(io, "記憶體不足");
         goto done;
     }
@@ -595,7 +613,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (fresh) client_drop();
     c = client_get();
     ESP_LOGI(TAG, "conn %s%s", fresh ? "fresh" : "warm", bg_busy ? " (waited for bg)" : "");
-    if (!c) { set_error(io, "記憶體不足"); goto done; }
+    if (!c) { log_heap("oom: http client"); set_error(io, "記憶體不足"); goto done; }
     esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
     prep_request(c, HTTP_METHOD_POST);
     esp_http_client_set_header(c, "content-type", "application/octet-stream");
@@ -609,6 +627,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     else esp_http_client_delete_header(c, "x-pitch");
     if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
     else esp_http_client_delete_header(c, "x-rate");
+    if (io->dev) esp_http_client_set_header(c, "x-dev", "1");
+    else esp_http_client_delete_header(c, "x-dev");
+    if (io->force_edge) esp_http_client_set_header(c, "x-tts", "edge");
+    else esp_http_client_delete_header(c, "x-tts");
 
 
     // 開始請求（連線還熱著就直接用，不然重新握手）
@@ -642,6 +664,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         goto done;
     }
     if (write_chunk(c, NULL, 0) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
+    s_t_sent = esp_timer_get_time();
     if (io->on_thinking) io->on_thinking();
 
     // 錄音已經結束：先把錄音緩衝還給系統，MP3 解碼需要記憶體
@@ -653,6 +676,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     int64_t len = esp_http_client_fetch_headers(c);
     int status = esp_http_client_get_status_code(c);
     ESP_LOGI(TAG, "status=%d len=%lld", status, (long long)len);
+    if (io->dev) ESP_LOGI(TAG, "dev: answer headers %d ms after upload", (int)((esp_timer_get_time() - s_t_sent) / 1000));
     if (stopped(io)) {   // 等回答的時候就被打斷了：不聽了，連線丟掉（還有沒讀完的資料）
         ESP_LOGI(TAG, "interrupted before answer");
         result = ESP_OK;

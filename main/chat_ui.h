@@ -23,6 +23,7 @@ void chat_ui_set_volume(int percent);
 void chat_ui_set_wifi(bool connected);
 // 按了任何鍵（按下那一下）：停掉一直循環的隱藏表情
 void chat_ui_any_key(void);
+void chat_ui_set_dev(const char *text);   // 開發者模式：狀態列的小字（記憶體）；NULL 或 "" = 不顯示
 void chat_ui_easter_egg(void);                 // 上下鍵一起按：隱藏表情幾秒（不拿鎖）
 void chat_ui_poke(void);                       // 按確認鍵：叫出藏起來的對話框（不拿鎖）
 void chat_ui_set_rssi(int rssi);                   // Wi-Fi 訊號強度（dBm），決定亮幾格

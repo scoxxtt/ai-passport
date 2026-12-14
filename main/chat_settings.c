@@ -19,6 +19,7 @@ static const setting_def_t DEFS[SET_COUNT] = {
     [SET_VOICE]  = { "聲音", "voice", 0, 2, { "曉臻", "曉雨" } },
     [SET_PITCH]  = { "音調", "pitch", 2, 4, { "原聲", "稍高", "高", "更高" } },
     [SET_SPEED]  = { "語速", "speed", 1, 3, { "慢", "正常", "快" } },
+    [SET_DEV]    = { "開發者模式", "dev", 0, 3, { "關閉", "開啟", "開+Edge" } },
 };
 
 static const int BRIGHT_PCT[] = { 20, 40, 60, 80, 100 };
@@ -68,3 +69,5 @@ bool settings_tap_mode(void) { return s_val[SET_MODE] == 1; }
 const char *settings_voice_id(void) { return VOICES[s_val[SET_VOICE]]; }
 const char *settings_pitch(void) { return PITCHES[s_val[SET_PITCH]]; }
 const char *settings_rate(void) { return RATES[s_val[SET_SPEED]]; }
+bool settings_dev_mode(void) { return s_val[SET_DEV] != 0; }
+bool settings_force_edge(void) { return s_val[SET_DEV] == 2; }

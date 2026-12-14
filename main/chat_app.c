@@ -39,7 +39,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.24"
+#define FW_VERSION        "0.0.25"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -301,6 +301,8 @@ static esp_err_t talk_once(bool tap)
         .voice = settings_voice_id(),
         .pitch = settings_pitch(),
         .rate = settings_rate(),
+        .dev = settings_dev_mode(),
+        .force_edge = settings_force_edge(),
         .on_seconds = cb_seconds,
         .on_recorded = cb_recorded,
         .on_thinking = cb_thinking,
@@ -644,7 +646,7 @@ static void app_task(void *arg)
     bool last_net = chat_net_connected();
     int offline_ms = 0;
     int rssi_tick = 0;
-    int heap_tick = 0;
+    int dev_tick = 4;
     for (;;) {
         app_event_t e;
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -680,12 +682,16 @@ static void app_task(void *arg)
             do_setup();
             net = chat_net_connected();
         }
-        if (++heap_tick >= 30) {   // 每 30 秒記一次記憶體，除錯「記憶體不足」用
-            heap_tick = 0;
-            ESP_LOGI(TAG, "heap free=%u largest=%u min=%u",
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+        if (++dev_tick >= 5) {   // 開發者模式：狀態列顯示剩多少記憶體（KB／最大一塊 KB）
+            dev_tick = 0;
+            if (settings_dev_mode()) {
+                char t[24];
+                snprintf(t, sizeof(t), "%u/%uK", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024),
+                         (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
+                chat_ui_set_dev(t);
+            } else {
+                chat_ui_set_dev(NULL);
+            }
         }
         if (net && ++rssi_tick >= 5) {   // 每 5 秒更新一次訊號格數
             rssi_tick = 0;
@@ -700,9 +706,39 @@ static void app_task(void *arg)
     }
 }
 
+// ---- 記憶體除錯 ----
+// 任何配置失敗都記下大小和是誰要的（一直開著，沒出錯就不花時間）。
+// 開發者模式：每 5 秒記一次記憶體，狀態列顯示剩多少。
+static void heap_log_tick(void *arg)
+{
+    (void)arg;
+    if (!settings_dev_mode()) return;
+    ESP_LOGI(TAG, "dev: heap%s free=%u largest=%u min=%u", s_busy ? " (talk)" : "",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+}
+
+static void heap_failed(size_t size, uint32_t caps, const char *function_name)
+{
+    ESP_EARLY_LOGE(TAG, "alloc failed: %u bytes caps 0x%x in %s (free=%u largest=%u)", (unsigned)size,
+                   (unsigned)caps, function_name ? function_name : "?",
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
+static void heap_debug_start(void)
+{
+    heap_caps_register_failed_alloc_callback(heap_failed);
+    const esp_timer_create_args_t a = { .callback = heap_log_tick, .name = "heaplog" };
+    esp_timer_handle_t t;
+    if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_periodic(t, 5 * 1000 * 1000);
+}
+
 void app_main(void)
 {
     chat_log_init();   // 最先做：之後的紀錄都會多存一份
+    heap_debug_start();
     ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION);
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {

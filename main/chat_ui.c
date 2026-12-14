@@ -168,15 +168,20 @@ static lv_obj_t *s_scan;           // 打字效果：掃過對話框的一條淡
 static lv_obj_t *s_egg_fx;        // 彩蛋掃描線特效（疊在人物上面的淡青色橫線，不動到人物圖）
 static lv_obj_t *s_egg_bar;       // 特效裡往下掃的那條亮線
 static int s_egg_bar_y;
+static lv_obj_t *s_dev;          // 開發者模式的記憶體小字
+static char s_dev_txt[24];
 static lv_obj_t *s_dlg;            // 對話框整組（狀態字、框、名字），閒置時整組藏起來
 #define DLG_IDLE_TICKS (5000 / 60)   // 回答完閒置 5 秒（face_tick 每 60ms 一次）
 static int s_idle_ticks;
 static volatile bool s_poke;      // 有按鍵：叫回對話框（按鍵 task 寫，畫面 timer 讀）
 // 字幕打字機：回答文字先收進 s_type_buf，再一個字一個字（大約跟念的速度一樣）打到對話框上，
 // 打到新的一行就往上捲一行，不用等整頁念完
-static char *s_type_buf;
-static char *s_type_show;   // 目前打出來的部分，label 直接指著它（不用每格重新配置記憶體）
-static size_t s_type_len, s_type_cap;
+// 緩衝都是固定大小（不從堆積拿），回答時不會跟加密連線、MP3 解碼搶記憶體。
+#define TYPE_CAP 1280   // 伺服器的回答最多 1024 byte，再留一點給字元替換
+static char s_type_buf[TYPE_CAP];
+static char s_type_show[TYPE_CAP];   // 目前打出來的部分，label 直接指著它
+static char s_fix_buf[TYPE_CAP];     // 字元替換的輸出
+static size_t s_type_len;
 static size_t s_type_pos;          // 已經打出來的 byte 數
 static uint32_t s_type_chars;      // 已經打出來的字數
 static size_t s_type_q_end;        // 「你問：…」那一行的結尾（這一行快速打出來）
@@ -286,6 +291,7 @@ static lv_obj_t *detach_screen(void)
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     s_glyph = s_cursor = s_scan = s_dlg = s_head = NULL;
     s_egg_fx = s_egg_bar = NULL;
+    s_dev = NULL;
     s_sway = NULL;
     s_batt_icon = s_batt_fill = NULL;
     for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
@@ -595,7 +601,6 @@ static void type_commit(void)
 {
     // 每 60ms 都 lv_label_set_text 的話，LVGL 會一直重新配置文字記憶體，
     // 剛好跟加密連線、MP3 解碼搶堆積，久了切得太碎就配不到大塊記憶體。
-    if (!s_type_show) return;
     memcpy(s_type_show, s_type_buf, s_type_pos);
     s_type_show[s_type_pos] = '\0';
     lv_label_set_text_static(s_answer, s_type_show);
@@ -622,7 +627,7 @@ static void type_place(lv_obj_t *o, int32_t x, int32_t y, bool show)
 
 static void type_tick(void)
 {
-    if (!s_answer || !s_card || !s_type_buf) return;
+    if (!s_answer || !s_card) return;
     s_type_tick++;
     bool typing = s_type_pos < s_type_len;
     int pace = typing ? type_pace() : 0;
@@ -683,17 +688,13 @@ static void type_set(const char *text, bool now)
 {
     if (!s_answer) return;
     size_t n = strlen(text);
-    bool cont = s_type_buf && s_type_pos <= n && memcmp(text, s_type_buf, s_type_pos) == 0;
-    if (n + 1 > s_type_cap) {
-        size_t cap = (n + 1 + 255) & ~(size_t)255;   // 一次多拿一點，回答一句一句變長時不用每次重配
-        char *nb = realloc(s_type_buf, cap);
-        if (nb) s_type_buf = nb;
-        char *ns = nb ? realloc(s_type_show, cap) : NULL;
-        if (ns) s_type_show = ns;
-        if (!nb || !ns) { lv_label_set_text(s_answer, text); return; }
-        s_type_cap = cap;
+    if (n > TYPE_CAP - 1) {   // 太長：切掉多的，不要切在字的中間
+        n = TYPE_CAP - 1;
+        while (n > 0 && ((uint8_t)text[n] & 0xC0) == 0x80) n--;
     }
-    memcpy(s_type_buf, text, n + 1);
+    bool cont = s_type_len > 0 && s_type_pos <= n && memcmp(text, s_type_buf, s_type_pos) == 0;
+    memcpy(s_type_buf, text, n);
+    s_type_buf[n] = '\0';
     s_type_len = n;
     if (!cont) {
         s_type_pos = 0;
@@ -933,6 +934,13 @@ void chat_ui_show_main(void)
     }
     hatch(s_scr, 32, 9, 4, 6, 7, COL_SPEAK);   // 狀態列裡的短斜線、點陣
     dots(s_scr, 136, 9, 4, 2, COL_DIM);
+    // 開發者模式：狀態列左邊（蓋在短斜線上）顯示剩多少記憶體
+    s_dev = label(s_scr, &s_font_en, COL_SPEAK);
+    lv_obj_set_style_bg_color(s_dev, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_dev, LV_OPA_COVER, 0);
+    lv_obj_set_pos(s_dev, 28, 4);
+    lv_label_set_text_static(s_dev, s_dev_txt);
+    if (!s_dev_txt[0]) lv_obj_add_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
     screen_frame(s_scr, TOP_H + 1, COL_SPEAK);
 
     // 對話框整組放在一個透明容器裡，閒置時一次藏起來（上面的狀態列不在裡面）
@@ -1044,11 +1052,10 @@ void chat_ui_set_answer(const char *text)
     if (!bsp_lvgl_lock(500)) return;
     if (s_answer) {
         // 字型畫不出來的字（特殊標點、簡體字、表情符號、罕用字）先換掉或拿掉，不然會變成方框
-        size_t n = text ? strlen(text) : 0;
-        char *fixed = n ? malloc(n * 2 + 1) : NULL;
-        if (fixed) {
+        const char *fixed = s_fix_buf;
+        {
             text_fix_missing_t miss;
-            text_fix2(text, fixed, n * 2 + 1, &miss);
+            text_fix2(text ? text : "", s_fix_buf, sizeof(s_fix_buf), &miss);
             if (miss.count) {
                 char codes[8 * 8 + 1] = "";
                 for (int i = 0; i < miss.n; i++) {
@@ -1058,9 +1065,22 @@ void chat_ui_set_answer(const char *text)
                 ESP_LOGW(TAG, "font missing %d char(s):%s", miss.count, codes);
             }
         }
-        type_set(fixed ? fixed : (text ? text : ""), false);
-        free(fixed);
+        type_set(fixed, false);
         s_idle_ticks = 0;
+    }
+    bsp_lvgl_unlock();
+}
+
+void chat_ui_set_dev(const char *text)
+{
+    const char *t = text ? text : "";
+    if (strcmp(t, s_dev_txt) == 0) return;
+    if (!bsp_lvgl_lock(200)) return;
+    snprintf(s_dev_txt, sizeof(s_dev_txt), "%s", t);
+    if (s_dev) {
+        lv_label_set_text_static(s_dev, s_dev_txt);
+        if (s_dev_txt[0]) lv_obj_remove_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
     }
     bsp_lvgl_unlock();
 }

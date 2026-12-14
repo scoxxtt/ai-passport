@@ -11,6 +11,8 @@ typedef struct {
     volatile bool *stop;             // 回答中被打斷（又按了確認鍵）：馬上停播、不等回答講完，可為 NULL
     bool vad;                        // 自動模式：自己判斷說完了沒
     const char *voice, *pitch, *rate;  // 語音設定（傳給伺服器），可為 NULL
+    bool dev;                        // 開發者模式：記連線時間、請伺服器回傳除錯資訊
+    bool force_edge;                 // 開發者模式：請伺服器只用 Edge 語音（比較用）
     void (*on_seconds)(int sec);     // 錄音秒數更新
     void (*on_recorded)(void);       // 錄音結束（放開按鍵／說完），還在上傳，可為 NULL
     void (*on_thinking)(void);       // 錄完、等回答
