@@ -34,13 +34,25 @@ static const char *TAG = "chat_relay";
 #define PLAY_BYTES       1024
 // 緩衝裡存的是 μ-law（每個樣本 1 byte），同樣記憶體能多存一倍時間。
 // HTTPS 握手在 C3 上要 2～4 秒，緩衝要能撐過去，不然中間的話會被丟掉。
-#define PREBUF_BYTES     (SAMPLE_RATE * 4)          // 4 秒
-#define PREBUF_MID       (SAMPLE_RATE * 3)          // 3 秒
 #define RATE_MP3         0x0033504Du   // "MP3\0"
 #define MP3_IN_CAP       4096
 #define MP3_OUT_SAMPLES  2304           // 一個 MP3 frame 最多 1152 樣本 × 2 聲道
 #define MP3_FIRST_FILL   720            // 開頭先湊這麼多就開始解碼（24kHz 48kbps 約 5 個 frame、0.12 秒）
-#define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 記憶體不夠時退而求其次
+#define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 1.5 秒（連線熱著時幾毫秒就開始上傳，夠用）
+
+// ---- 固定的記憶體（開機就留好，不跟別人搶）----
+// 以前錄音緩衝（24～64KB）和 MP3 解碼器（約 25KB）每輪對話都重新要、用完再還，
+// 用久了記憶體被切得很碎：總共還有 50KB，最大一塊卻不到 9KB，解碼器要不到就「記憶體不足」，
+// Wi-Fi 也要不到收資料的空間而斷線。現在改成：
+//   s_arena  錄音時當錄音緩衝（1.5 秒）；錄完、等回答時改當 MP3 的輸入／輸出緩衝（兩個時間不重疊）
+//   s_dec    MP3 解碼器開機就建好，一直留著
+#define ARENA_BYTES      PREBUF_MIN
+_Static_assert(ARENA_BYTES >= 4096 + 2304 * 2, "arena too small for mp3 buffers");
+static uint8_t s_arena[ARENA_BYTES + 1] __attribute__((aligned(4)));
+static StaticStreamBuffer_t s_arena_sb;
+static HMP3Decoder s_dec;
+static uint8_t s_buf[1024];          // 上傳／略過資料用
+static char s_text[1024];            // 回答文字
 
 // ---- 錄音 task ----
 typedef struct {
@@ -319,15 +331,17 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
 // 邊收 MP3 邊解碼邊播。回傳 ESP_OK 表示播完（或連線結束）。
 static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
 {
-    uint8_t *in = malloc(MP3_IN_CAP);
-    int16_t *pcm = malloc(MP3_OUT_SAMPLES * sizeof(int16_t));
-    resampler_t *rs = calloc(1, sizeof(resampler_t));
-    HMP3Decoder dec = MP3InitDecoder();
+    // 錄音已經結束，錄音緩衝那塊拿來當 MP3 的輸入／輸出緩衝
+    uint8_t *in = s_arena;
+    int16_t *pcm = (int16_t *)(s_arena + MP3_IN_CAP);
+    static resampler_t s_rs;
+    resampler_t *rs = &s_rs;
+    memset(rs, 0, sizeof(*rs));
+    if (!s_dec) s_dec = MP3InitDecoder();   // 開機時沒建成功才在這裡補
+    HMP3Decoder dec = s_dec;
     log_heap("mp3");
-    if (!in || !pcm || !rs || !dec) {
+    if (!dec) {
         ESP_LOGE(TAG, "mp3: out of memory");
-        free(in); free(pcm); free(rs);
-        if (dec) MP3FreeDecoder(dec);
         return ESP_ERR_NO_MEM;
     }
     rs->pos = (uint32_t)(-65536);
@@ -396,10 +410,6 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
     if (!stopped(io)) rs_flush(rs);
     if (io->on_level) io->on_level(0);
     ESP_LOGI(TAG, "mp3 frames=%d", frames);
-    MP3FreeDecoder(dec);
-    free(in);
-    free(pcm);
-    free(rs);
     return ESP_OK;
 }
 
@@ -452,6 +462,14 @@ static void client_destroy(void)
     esp_http_client_cleanup(s_client);
     s_client = NULL;
     s_last_ok_us = 0;
+}
+
+void chat_relay_init(void)
+{
+    // 開機時記憶體還完整：先把解碼器建好，之後一直沿用
+    if (!s_dec) s_dec = MP3InitDecoder();
+    if (!s_dec) ESP_LOGE(TAG, "mp3 decoder init failed");
+    log_heap("init");
 }
 
 void chat_relay_release(void)
@@ -574,24 +592,24 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     esp_http_client_handle_t c = NULL;
     bool locked = false, fresh = false;
 
-    buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
-    text = malloc(TEXT_CAP);
-    if (!buf || !text) { log_heap("oom: play/text buf"); set_error(io, "記憶體不足"); goto done; }
+    _Static_assert(sizeof(s_buf) >= PLAY_BYTES && sizeof(s_buf) >= CHUNK_BYTES, "s_buf");
+    _Static_assert(sizeof(s_text) >= TEXT_CAP, "s_text");
+    buf = s_buf;
+    text = s_text;
 
     if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
     radio_fast(true);
 
     // 背景正在連線（例如剛開機、剛叫醒螢幕的預熱）：它正在做加密握手、很吃記憶體。
-    // 這時錄音緩衝少拿一點，讓那邊的握手能做完，等一下直接沿用它建好的連線；
+    // 先開始錄音（錄進固定的緩衝），等它做完握手直接沿用它建好的連線；
     // 不然兩邊搶記憶體，握手失敗要重來，第一句話會慢好幾秒。
     bool bg_busy = xSemaphoreTake(s_lock, 0) != pdTRUE;
     if (!bg_busy) locked = true;
 
     // 1. 先開始錄音（放進緩衝），使用者按下就能講話
     rec.io = io;
-    rec.sb = bg_busy ? NULL : xStreamBufferCreate(PREBUF_BYTES, 1);
-    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MID, 1);
-    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
+    (void)bg_busy;
+    rec.sb = xStreamBufferCreateStatic(ARENA_BYTES, 1, s_arena, &s_arena_sb);
     if (!rec.sb) { log_heap("oom: record buffer"); set_error(io, "記憶體不足"); goto done; }
     if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
         rec.done = true;
@@ -752,8 +770,6 @@ done:
     s_last_talk_us = esp_timer_get_time();
     if (locked) xSemaphoreGive(s_lock);
     radio_fast(false);
-    free(buf);
-    free(text);
     log_heap("end");
     return result;
 }

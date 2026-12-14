@@ -41,7 +41,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.28"
+#define FW_VERSION        "0.0.29"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -585,12 +585,15 @@ static bool warm_due(void)
 
 // ---- 遠端除錯：把系統紀錄送上伺服器（開機後第一次、出錯後馬上送，平常 10 分鐘最多一次）----
 #define LOG_UPLOAD_EVERY_US  (10LL * 60 * 1000 * 1000)
+#define LOG_RETRY_US         (60LL * 1000 * 1000)
+static int64_t s_log_retry_us;
 
 static bool log_due(void)
 {
     if (!chat_net_connected() || s_busy || s_going_to_sleep) return false;
     if (chat_log_pending() == 0 && !chat_log_has_prev()) return false;
     int64_t now = esp_timer_get_time();
+    if (now < s_log_retry_us) return false;   // 上次送失敗：等一下再試，不要每秒重新握手
     return s_log_urgent || now - s_last_log_us >= LOG_UPLOAD_EVERY_US;
 }
 
@@ -612,7 +615,7 @@ static void log_upload(void)
             free(b);
         }
         if (ok) free(prev);
-        else { chat_log_give_back_prev(prev); s_last_log_us = now; return; }
+        else { chat_log_give_back_prev(prev); s_last_log_us = now; s_log_retry_us = now + LOG_RETRY_US; return; }
     }
     char *buf = malloc(3100);
     if (!buf) return;
@@ -621,6 +624,8 @@ static void log_upload(void)
     if (n && chat_relay_upload_log(s_id, buf, (int)n) == ESP_OK) {
         chat_log_mark_sent(mark);
         s_log_urgent = false;
+    } else if (n) {
+        s_log_retry_us = now + LOG_RETRY_US;
     }
     s_last_log_us = now;
     free(buf);
@@ -774,7 +779,8 @@ void app_main(void)
 {
     chat_log_init();   // 最先做：之後的紀錄都會多存一份
     heap_debug_start();
-    esp_log_level_set("wifi", ESP_LOG_WARN);   // Wi-Fi 驅動的一般訊息太多，會把重要的紀錄擠掉
+    esp_log_level_set("wifi", ESP_LOG_WARN);
+    chat_relay_init();   // 記憶體還完整時先留好 MP3 解碼器   // Wi-Fi 驅動的一般訊息太多，會把重要的紀錄擠掉
     ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION " (reset: %s)", chat_log_reset_name());
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {

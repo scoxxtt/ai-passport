@@ -24,6 +24,9 @@ typedef struct {
 } chat_relay_io_t;
 
 // 回傳 ESP_ERR_NOT_FOUND：自動模式一直沒聽到人講話（沒有送出）。
+// 開機時呼叫一次（記憶體還完整時先留好 MP3 解碼器）
+void chat_relay_init(void);
+
 esp_err_t chat_relay_talk(const chat_relay_io_t *io);
 
 // 待機時定期呼叫（約每 20 秒）：送個小請求讓 HTTPS 連線保持熱著，下次對話不用重新握手。
