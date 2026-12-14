@@ -41,7 +41,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.29"
+#define FW_VERSION        "0.0.30"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -779,8 +779,8 @@ void app_main(void)
 {
     chat_log_init();   // 最先做：之後的紀錄都會多存一份
     heap_debug_start();
-    esp_log_level_set("wifi", ESP_LOG_WARN);
-    chat_relay_init();   // 記憶體還完整時先留好 MP3 解碼器   // Wi-Fi 驅動的一般訊息太多，會把重要的紀錄擠掉
+    esp_log_level_set("wifi", ESP_LOG_WARN);   // Wi-Fi 驅動的一般訊息太多，會把重要的紀錄擠掉
+    chat_relay_init();
     ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION " (reset: %s)", chat_log_reset_name());
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
