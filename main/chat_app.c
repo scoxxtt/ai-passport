@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.8"
+#define FW_VERSION        "0.0.9"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -53,6 +53,7 @@ typedef enum {
     EV_MENU_DOWN,
     EV_MENU_OK,
     EV_SCREEN_OFF,
+    EV_WARM,          // 螢幕剛被叫醒：馬上預熱連線（app task 收到就會跑 bg_check）
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -63,6 +64,7 @@ static volatile bool s_holding;     // 按住模式：OK 按著；自動模式�
 static volatile bool s_log_urgent = true;   // 有新錯誤：紀錄盡快上傳
 static int64_t s_last_log_us;
 static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
+static volatile bool s_warm_force;          // 剛開機／螢幕剛被叫醒：不等 20 秒，馬上預熱連線
 static volatile bool s_busy;
 static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
@@ -118,7 +120,11 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     if (ev == BSP_BTN_PRESS) {
         bool was_off = s_screen == SCR_OFF;
         touch_activity();
-        if (was_off) return;   // 螢幕關著：這一下只負責叫醒
+        if (was_off) {         // 螢幕關著：這一下只負責叫醒，順便先把連線建好
+            s_warm_force = true;
+            send_ev(EV_WARM);
+            return;
+        }
     }
 
     // 設定選單打開時，三個鍵都給選單用
@@ -339,6 +345,7 @@ static void back_to_main(void)
 static void do_setup(void)
 {
     s_busy = true;
+    chat_relay_release();   // 設定 Wi-Fi 時記憶體很吃緊，先把連線用的記憶體全部還回去
     s_in_setup_ui = true;
     char ap[24];
     chat_net_run_setup(ap, sizeof(ap), ui_setup_ready, ui_setup_status);
@@ -529,9 +536,10 @@ static int64_t s_last_warm_us;
 static bool warm_due(void)
 {
     int64_t now = esp_timer_get_time();
-    if (now - s_last_warm_us < (int64_t)WARM_EVERY_MS * 1000) return false;
+    if (!s_warm_force && now - s_last_warm_us < (int64_t)WARM_EVERY_MS * 1000) return false;
+    if (!chat_net_connected() || s_busy || s_going_to_sleep || s_screen == SCR_OFF) return false;
     s_last_warm_us = now;
-    return chat_net_connected() && !s_busy && !s_going_to_sleep && s_screen != SCR_OFF;
+    return true;
 }
 
 // ---- 遠端除錯：把系統紀錄送上伺服器（開機後第一次、出錯後馬上送，平常 10 分鐘最多一次）----
@@ -563,11 +571,11 @@ static void log_upload(void)
 // 背景連線工作（保溫、上傳紀錄）另開一個暫時的 task 做，做完就結束、記憶體還回去。
 // 以前放在 app task 裡做：剛好碰上時按確認鍵要等它做完才開始錄音，看起來像「冷卻時間」。
 static volatile bool s_bg_running;
-static volatile bool s_bg_warm, s_bg_log;
+static volatile bool s_bg_warm, s_bg_log, s_bg_force;
 
 static void bg_task(void *arg)
 {
-    if (s_bg_warm) chat_relay_keep_warm(WARM_IDLE_S);
+    if (s_bg_warm) chat_relay_keep_warm(WARM_IDLE_S, s_bg_force);
     if (s_bg_log && !s_busy) log_upload();
     s_bg_running = false;
     vTaskDelete(NULL);
@@ -579,6 +587,8 @@ static void bg_check(void)
     bool w = warm_due(), l = log_due();
     if (!w && !l) return;
     s_bg_warm = w;
+    s_bg_force = w && s_warm_force;
+    if (w) s_warm_force = false;
     s_bg_log = l;
     s_bg_running = true;
     if (xTaskCreate(bg_task, "chat_bg", 7168, NULL, 3, NULL) != pdPASS) s_bg_running = false;
@@ -592,11 +602,17 @@ static void app_task(void *arg)
         do_setup();
     } else {
         chat_ui_set_state(CHAT_UI_OFFLINE, "搜尋已儲存的 Wi-Fi…");
+        int64_t t0 = esp_timer_get_time();
         bool ok = chat_net_connect(12000) == ESP_OK;
+        ESP_LOGI(TAG, "wifi %s at %d ms since boot (%d ms)", ok ? "up" : "not found",
+                 (int)(esp_timer_get_time() / 1000), (int)((esp_timer_get_time() - t0) / 1000));
         chat_ui_set_wifi(ok);
         show_idle();
         if (!ok) do_setup();   // 附近沒有認識的網路：直接開設定熱點
     }
+    // 一連上就先把加密連線建好（背景做），使用者按確認鍵時就不用再等握手
+    s_warm_force = true;
+    bg_check();
 
     bool last_net = chat_net_connected();
     int offline_ms = 0;
@@ -618,6 +634,8 @@ static void app_task(void *arg)
             case EV_MENU_OK:
                 if (s_menu_open) menu_event(e);
                 break;
+            case EV_WARM:
+                break;   // 下面的 bg_check 會處理
             }
         }
         power_check();

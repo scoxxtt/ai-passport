@@ -14,6 +14,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
@@ -362,6 +363,9 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
 
 // ---- 連線：同一條 HTTPS 連線重複使用（keep-alive），省掉每次 2～4 秒的加密握手 ----
 // 待機時 chat_relay_keep_warm() 會定期送一個很小的請求，讓連線不被伺服器關掉。
+// 連線斷掉要重連時，用上次存下的 TLS session ticket「續連」：不用再驗證整串憑證和
+// 交換金鑰，比完整握手快很多、也比較省記憶體。所以平常只關連線、不丟掉 client
+// （ticket 存在 client 裡），只有設定 Wi-Fi 前才整個釋放（那時記憶體最吃緊）。
 #define BG_TIMEOUT_MS    4000
 #define TALK_TIMEOUT_MS  30000
 #define WARM_REUSE_US    (25LL * 1000 * 1000)   // 連線閒置超過這麼久就不信任，重新連
@@ -382,18 +386,45 @@ static esp_http_client_handle_t client_get(void)
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
         .keep_alive_enable = true,
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        .save_client_session = true,
+#endif
     };
     s_client = esp_http_client_init(&cfg);
     return s_client;
 }
 
+// 只關掉連線（保留 client 和裡面的 session ticket，下次重連比較快）
 static void client_drop(void)
+{
+    if (!s_client) return;
+    esp_http_client_close(s_client);
+    s_last_ok_us = 0;
+}
+
+// 整個釋放（連 ticket 一起丟掉）
+static void client_destroy(void)
 {
     if (!s_client) return;
     esp_http_client_close(s_client);
     esp_http_client_cleanup(s_client);
     s_client = NULL;
     s_last_ok_us = 0;
+}
+
+void chat_relay_release(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    client_destroy();
+    xSemaphoreGive(s_lock);
+}
+
+// 跟伺服器來回的時候關掉 Wi-Fi 省電模式：省電模式下網卡會打瞌睡，每次來回都可能
+// 多等 0.1～0.3 秒（加密握手要來回好幾次）。做完再打開省電。
+static void radio_fast(bool on)
+{
+    esp_wifi_set_ps(on ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
 }
 
 // 把這次回應剩下的部分讀完，連線才能給下一次用
@@ -405,10 +436,14 @@ static void drain(esp_http_client_handle_t c)
     }
 }
 
-void chat_relay_keep_warm(int idle_limit_s)
+void chat_relay_keep_warm(int idle_limit_s, bool force)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     int64_t now = esp_timer_get_time();
+    // 剛開機、螢幕剛被叫醒：使用者可能馬上要講話，先把連線建好
+    if (force) s_last_talk_us = now;
+    // 已經熱著就不用再送
+    if (force && s_client && s_last_ok_us && now - s_last_ok_us < 10LL * 1000 * 1000) return;
     // 太久沒用就讓連線自然斷掉，省電
     if (s_last_talk_us && now - s_last_talk_us > (int64_t)idle_limit_s * 1000000) {
         if (xSemaphoreTake(s_lock, 0) == pdTRUE) { client_drop(); xSemaphoreGive(s_lock); }
@@ -417,8 +452,12 @@ void chat_relay_keep_warm(int idle_limit_s)
     if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;   // 正在對話
     esp_http_client_handle_t c = client_get();
     if (c) {
-        esp_http_client_set_timeout_ms(c, BG_TIMEOUT_MS);   // 背景小請求：卡住就快點放棄，別讓對話等
+        // 背景小請求：卡住就快點放棄，別讓對話等（強制預熱多給一點時間，開機那次要完整握手）
+        esp_http_client_set_timeout_ms(c, force ? BG_TIMEOUT_MS + 2000 : BG_TIMEOUT_MS);
         esp_http_client_set_method(c, HTTP_METHOD_GET);
+        radio_fast(true);
+        int64_t t0 = esp_timer_get_time();
+        bool fresh = s_last_ok_us == 0;
         bool ok = esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0 &&
                   esp_http_client_get_status_code(c) > 0;
         if (ok) {
@@ -426,6 +465,10 @@ void chat_relay_keep_warm(int idle_limit_s)
             s_last_ok_us = esp_timer_get_time();
         } else {
             client_drop();
+        }
+        radio_fast(false);
+        if (fresh || !ok) {
+            ESP_LOGI(TAG, "warm %s %d ms", ok ? "ok" : "failed", (int)((esp_timer_get_time() - t0) / 1000));
         }
         if (!s_last_talk_us) s_last_talk_us = now;
     }
@@ -449,6 +492,7 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
         esp_http_client_set_method(c, HTTP_METHOD_POST);
         esp_http_client_set_header(c, "x-device-id", device_id);
         esp_http_client_set_header(c, "content-type", "text/plain; charset=utf-8");
+        radio_fast(true);
         if (esp_http_client_open(c, len) == ESP_OK && write_all(c, text, len) == ESP_OK &&
             esp_http_client_fetch_headers(c) >= 0 && esp_http_client_get_status_code(c) == 200) {
             drain(c);
@@ -457,6 +501,7 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
         } else {
             client_drop();
         }
+        radio_fast(false);
         if (s_client) esp_http_client_set_url(s_client, CONFIG_CHAT_RELAY_URL);
     }
     xSemaphoreGive(s_lock);
@@ -481,10 +526,17 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (!buf || !text) { set_error(io, "記憶體不足"); goto done; }
 
     if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
+    radio_fast(true);
+
+    // 背景正在連線（例如剛開機、剛叫醒螢幕的預熱）：它正在做加密握手、很吃記憶體。
+    // 這時錄音緩衝少拿一點，讓那邊的握手能做完，等一下直接沿用它建好的連線；
+    // 不然兩邊搶記憶體，握手失敗要重來，第一句話會慢好幾秒。
+    bool bg_busy = xSemaphoreTake(s_lock, 0) != pdTRUE;
+    if (!bg_busy) locked = true;
 
     // 1. 先開始錄音（放進緩衝），使用者按下就能講話
     rec.io = io;
-    rec.sb = xStreamBufferCreate(PREBUF_BYTES, 1);
+    rec.sb = bg_busy ? NULL : xStreamBufferCreate(PREBUF_BYTES, 1);
     if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MID, 1);
     if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
     if (!rec.sb) { set_error(io, "記憶體不足"); goto done; }
@@ -496,13 +548,17 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (io->on_seconds) io->on_seconds(1);
     log_heap("rec");
 
-    // 2. 錄音已經開始了，才去拿連線（背景保溫請求最多 4 秒會讓出來，聲音先存在緩衝裡）
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    locked = true;
+    // 2. 錄音已經開始了，才去拿連線（背景保溫請求最多幾秒會讓出來，聲音先存在緩衝裡）
+    if (!locked) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        locked = true;
+    }
+    radio_fast(true);   // 背景工作做完時可能把省電模式打開了，再關一次
     s_last_talk_us = esp_timer_get_time();
     fresh = s_last_ok_us == 0 || esp_timer_get_time() - s_last_ok_us > WARM_REUSE_US;
     if (fresh) client_drop();
     c = client_get();
+    ESP_LOGI(TAG, "conn %s%s", fresh ? "fresh" : "warm", bg_busy ? " (waited for bg)" : "");
     if (!c) { set_error(io, "記憶體不足"); goto done; }
     esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
     esp_http_client_set_method(c, HTTP_METHOD_POST);
@@ -519,19 +575,11 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     // 開始請求（連線還熱著就直接用，不然重新握手）
     int64_t t_open = esp_timer_get_time();
     if (esp_http_client_open(c, -1) != ESP_OK) {
-        // 舊連線可能已經被伺服器關掉：重新連一次
-        ESP_LOGW(TAG, "reuse failed, reconnecting");
+        // 舊連線可能已經被伺服器關掉：重新連一次（client 和標頭都留著，用 ticket 續連）
+        ESP_LOGW(TAG, "open failed, reconnecting");
+        log_heap("retry");
         client_drop();
-        c = client_get();
-        if (!c) { set_error(io, "記憶體不足"); goto done; }
-        esp_http_client_set_header(c, "content-type", "application/octet-stream");
-        esp_http_client_set_header(c, "x-device-id", io->device_id);
-        esp_http_client_set_header(c, "x-sample-rate", "16000");
-        esp_http_client_set_header(c, "x-encoding", "mulaw");
-        esp_http_client_set_header(c, "x-proto", "2");
-        if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
-        if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
-        if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
+        fresh = true;
         if (esp_http_client_open(c, -1) != ESP_OK) {
             set_error(io, "連不上伺服器，請確認網路");
             goto done;
@@ -615,8 +663,8 @@ done:
     rec.stop = true;
     while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
     if (rec.sb) vStreamBufferDelete(rec.sb);
-    if (!locked) {
-        // 還沒拿到連線就出錯：不動連線
+    if (!locked || !c) {
+        // 還沒開始用連線就出錯：不動連線
     } else if (keep_conn && c) {
         drain(c);
         s_last_ok_us = esp_timer_get_time();
@@ -625,6 +673,7 @@ done:
     }
     s_last_talk_us = esp_timer_get_time();
     if (locked) xSemaphoreGive(s_lock);
+    radio_fast(false);
     free(buf);
     free(text);
     log_heap("end");

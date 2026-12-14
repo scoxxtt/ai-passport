@@ -12,6 +12,7 @@
 #include "chat_net.h"
 #include "chat_log.h"
 
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -19,6 +20,7 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
@@ -71,6 +73,11 @@ static bool s_new_use_saved;
 static char s_page_msg[160];
 
 static chat_net_status_cb_t s_status_cb;
+
+// 上次連上的網路和頻道，存在 RTC 記憶體：深度睡眠醒來時還在（拔電重開就清掉）。
+// 醒來時直接在這個頻道找這個網路，不用把 13 個頻道全部掃一遍，省 1～2 秒。
+static RTC_DATA_ATTR char s_rtc_ssid[33];
+static RTC_DATA_ATTR uint8_t s_rtc_channel;
 
 // ---------- 已儲存網路（NVS） ----------
 
@@ -150,7 +157,13 @@ static volatile int s_last_reason;   // 最後一次斷線原因（設定畫面�
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        wifi_event_sta_connected_t *e = (wifi_event_sta_connected_t *)data;
+        size_t n = e->ssid_len < sizeof(s_rtc_ssid) - 1 ? e->ssid_len : sizeof(s_rtc_ssid) - 1;
+        memcpy(s_rtc_ssid, e->ssid, n);
+        s_rtc_ssid[n] = '\0';
+        s_rtc_channel = e->channel;
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_last_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
         ESP_LOGW(TAG, "disconnected, reason %d", s_last_reason);
         xEventGroupClearBits(s_events, BIT_GOT_IP);
@@ -201,11 +214,13 @@ static void scan_networks(void)
 
 static chat_net_status_cb_t s_progress_cb;   // 設定模式時：連線中每 2 秒回報一次
 
-static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
+// channel = 0：一般連線；1～13：先在這個頻道找（醒來快速重連用）
+static bool try_connect_ch(const char *ssid, const char *pass, int timeout_ms, uint8_t channel)
 {
     wifi_config_t sta = { 0 };
     memcpy(sta.sta.ssid, ssid, strnlen(ssid, sizeof(sta.sta.ssid)));
     memcpy(sta.sta.password, pass, strnlen(pass, sizeof(sta.sta.password)));
+    sta.sta.channel = channel;
     sta.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     bool prev_auto = s_auto;
     s_auto = false;                       // 這段自己控制重試次數
@@ -237,6 +252,30 @@ static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
     if (!ok) esp_wifi_disconnect();
     s_fail_count = 0;
     s_auto = prev_auto;
+    return ok;
+}
+
+static bool try_connect(const char *ssid, const char *pass, int timeout_ms)
+{
+    return try_connect_ch(ssid, pass, timeout_ms, 0);
+}
+
+// 深度睡眠醒來：直接在上次的頻道連上次的網路，不先掃描。失敗就回傳 false，改走一般流程。
+static bool connect_last_fast(void)
+{
+    if (!s_rtc_ssid[0] || s_rtc_channel < 1 || s_rtc_channel > 14) return false;
+    int k = saved_find(s_rtc_ssid);
+    if (k < 0) return false;
+    if (s_status_cb) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "連線到 %.32s…", s_saved[k].ssid);
+        s_status_cb(msg);
+    }
+    int64_t t0 = esp_timer_get_time();
+    bool ok = try_connect_ch(s_saved[k].ssid, s_saved[k].pass, 6000, s_rtc_channel);
+    ESP_LOGI(TAG, "fast reconnect ch%u: %s (%d ms)", s_rtc_channel, ok ? "ok" : "failed",
+             (int)((esp_timer_get_time() - t0) / 1000));
+    if (!ok) s_rtc_channel = 0;   // 下次別再試這個頻道
     return ok;
 }
 
@@ -343,7 +382,7 @@ esp_err_t chat_net_connect(int timeout_ms)
         return err;
     }
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-    bool ok = connect_best_known(timeout_ms);
+    bool ok = connect_last_fast() || connect_best_known(timeout_ms);
     s_auto = true;
     xSemaphoreGive(s_wifi_lock);
     return ok ? ESP_OK : ESP_ERR_NOT_FOUND;

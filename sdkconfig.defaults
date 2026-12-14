@@ -47,3 +47,7 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 
 # --- 中文字型（2bpp 點陣，約 5900 字） ---
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
+
+# --- 加快連線（v0.0.9）---
+# TLS session ticket：重連時「續連」，不用再驗證整串憑證、交換金鑰。
+CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
