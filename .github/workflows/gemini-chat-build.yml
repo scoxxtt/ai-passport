@@ -49,9 +49,13 @@ jobs:
           mkdir -p out
           sudo chown -R "$(id -u)" . || true
           if [ -f build.log ]; then tail -n 400 build.log > out/build-tail.log; grep -nE "error|Error|ERROR|warning: implicit" build.log | head -n 200 > out/build-errors.log || true; fi
-          if [ -f build/FoloToy-AI-Passport-full.bin ]; then cp build/FoloToy-AI-Passport-full.bin out/; fi
+          VER="$(sed -n 's/^#define FW_VERSION *"\([^"]*\)".*/\1/p' main/chat_app.c | head -n 1)"
+          if [ -f build/FoloToy-AI-Passport-full.bin ]; then
+            cp build/FoloToy-AI-Passport-full.bin out/
+            if [ -n "${VER}" ]; then cp build/FoloToy-AI-Passport-full.bin "out/FoloToy-AI-Passport-v${VER}-full.bin"; fi
+          fi
           if [ -f egg.log ]; then cp egg.log out/egg.log; fi
-          printf 'outcome=%s\nsha=%s\ndate=%s\negg=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" "${EGG_OUTCOME}" > out/STATUS
+          printf 'outcome=%s\nsha=%s\ndate=%s\negg=%s\nversion=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" "${EGG_OUTCOME}" "${VER}" > out/STATUS
           cd out
           git init -q -b ci-out
           git config user.name "ci"
