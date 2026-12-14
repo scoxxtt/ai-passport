@@ -34,13 +34,13 @@ static const char *TAG = "chat_relay";
 #define PLAY_BYTES       1024
 // 緩衝裡存的是 μ-law（每個樣本 1 byte），同樣記憶體能多存一倍時間。
 // HTTPS 握手在 C3 上要 2～4 秒，緩衝要能撐過去，不然中間的話會被丟掉。
-#define PREBUF_BYTES     (SAMPLE_RATE * 4)          // 4 秒
-#define PREBUF_MID       (SAMPLE_RATE * 3)          // 3 秒
 #define RATE_MP3         0x0033504Du   // "MP3\0"
 #define MP3_IN_CAP       4096
 #define MP3_OUT_SAMPLES  2304           // 一個 MP3 frame 最多 1152 樣本 × 2 聲道
 #define MP3_FIRST_FILL   720            // 開頭先湊這麼多就開始解碼（24kHz 48kbps 約 5 個 frame、0.12 秒）
-#define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 記憶體不夠時退而求其次
+#define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 1.5 秒
+// 以前先試 4 秒、3 秒：剛開機時真的會拿到 64KB，接著加密握手只剩不到 1KB 可用而失敗。
+// 用久之後也從來拿不到，只是多試兩次。現在固定 1.5 秒（連線熱著時幾毫秒就開始上傳）。
 
 // ---- 錄音 task ----
 typedef struct {
@@ -317,12 +317,33 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
 }
 
 // 邊收 MP3 邊解碼邊播。回傳 ESP_OK 表示播完（或連線結束）。
+// 錄音緩衝一還回去就馬上拿解碼器和緩衝（見 mp3_reserve），趁那塊大空間還沒被別人切掉。
+// 以前等收到回答才拿，中間加密連線先切走一部分，解碼器那塊 8.7KB 常常就要不到了。
+static HMP3Decoder s_pre_dec;
+static uint8_t *s_pre_in;
+static int16_t *s_pre_pcm;
+
+static void mp3_reserve(void)
+{
+    if (!s_pre_dec) s_pre_dec = MP3InitDecoder();
+    if (!s_pre_pcm) s_pre_pcm = malloc(MP3_OUT_SAMPLES * sizeof(int16_t));
+    if (!s_pre_in) s_pre_in = malloc(MP3_IN_CAP);
+}
+
+static void mp3_unreserve(void)
+{
+    if (s_pre_dec) { MP3FreeDecoder(s_pre_dec); s_pre_dec = NULL; }
+    free(s_pre_in); s_pre_in = NULL;
+    free(s_pre_pcm); s_pre_pcm = NULL;
+}
+
 static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
 {
-    uint8_t *in = malloc(MP3_IN_CAP);
-    int16_t *pcm = malloc(MP3_OUT_SAMPLES * sizeof(int16_t));
+    uint8_t *in = s_pre_in ? s_pre_in : malloc(MP3_IN_CAP);
+    int16_t *pcm = s_pre_pcm ? s_pre_pcm : malloc(MP3_OUT_SAMPLES * sizeof(int16_t));
+    HMP3Decoder dec = s_pre_dec ? s_pre_dec : MP3InitDecoder();
+    s_pre_in = NULL; s_pre_pcm = NULL; s_pre_dec = NULL;   // 交給這裡，結束時照常釋放
     resampler_t *rs = calloc(1, sizeof(resampler_t));
-    HMP3Decoder dec = MP3InitDecoder();
     log_heap("mp3");
     if (!in || !pcm || !rs || !dec) {
         ESP_LOGE(TAG, "mp3: out of memory");
@@ -582,16 +603,14 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     radio_fast(true);
 
     // 背景正在連線（例如剛開機、剛叫醒螢幕的預熱）：它正在做加密握手、很吃記憶體。
-    // 這時錄音緩衝少拿一點，讓那邊的握手能做完，等一下直接沿用它建好的連線；
+    // 這時先錄音，等那邊的握手做完，直接沿用它建好的連線；
     // 不然兩邊搶記憶體，握手失敗要重來，第一句話會慢好幾秒。
     bool bg_busy = xSemaphoreTake(s_lock, 0) != pdTRUE;
     if (!bg_busy) locked = true;
 
     // 1. 先開始錄音（放進緩衝），使用者按下就能講話
     rec.io = io;
-    rec.sb = bg_busy ? NULL : xStreamBufferCreate(PREBUF_BYTES, 1);
-    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MID, 1);
-    if (!rec.sb) rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
+    rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
     if (!rec.sb) { log_heap("oom: record buffer"); set_error(io, "記憶體不足"); goto done; }
     if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
         rec.done = true;
@@ -671,6 +690,8 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     rec.stop = true;
     while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
     if (rec.sb) { vStreamBufferDelete(rec.sb); rec.sb = NULL; }
+    mp3_reserve();
+    log_heap("reserve");
 
     // 4. 等回答
     int64_t len = esp_http_client_fetch_headers(c);
@@ -754,6 +775,7 @@ done:
     radio_fast(false);
     free(buf);
     free(text);
+    mp3_unreserve();   // 沒用到（出錯或舊格式）就還回去
     log_heap("end");
     return result;
 }
