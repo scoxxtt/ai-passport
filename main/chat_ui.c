@@ -10,6 +10,9 @@
 // 頭像圖檔由 tools/avatar/make_avatar.py 產生（assets/avatar/avatar_img.c）：
 // 基本圖整張，閉眼、嘴巴只存不同的那一小塊，疊在上面換，重畫範圍很小。
 #include "chat_ui.h"
+#include "text_fix.h"
+
+#include <stdlib.h>
 
 #include "bsp_display.h"
 #include "lvgl.h"
@@ -471,7 +474,12 @@ void chat_ui_set_answer(const char *text)
 {
     if (!bsp_lvgl_lock(500)) return;
     if (s_answer) {
-        lv_label_set_text(s_answer, text ? text : "");
+        // 字型裡沒有的連字號、空白先換掉，不然會變成方框
+        size_t n = text ? strlen(text) : 0;
+        char *fixed = n ? malloc(n * 2 + 1) : NULL;
+        if (fixed) text_fix(text, fixed, n * 2 + 1);
+        lv_label_set_text(s_answer, fixed ? fixed : (text ? text : ""));
+        free(fixed);
         start_card_scroll();
     }
     bsp_lvgl_unlock();
