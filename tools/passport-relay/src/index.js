@@ -77,7 +77,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v4\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v5\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
     if (request.method === "GET" && url.pathname === "/tts") {
@@ -85,8 +85,27 @@ export default {
       try {
         // 試聽時可以用 p=音高（例如 %2B20Hz）、r=語速（例如 %2B10%25）
         const tryEnv = lazyProsody({ ...env, TTS_PITCH: url.searchParams.get("p") || env.TTS_PITCH, TTS_RATE: url.searchParams.get("r") || env.TTS_RATE });
-        const mp3 = await edgeTts(tryEnv, url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？", url.searchParams.get("v"));
-        return new Response(mp3, { headers: { "content-type": "audio/mpeg" } });
+        const say = url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？";
+        // 有設 Azure 就先試 Azure（跟工牌對話時一樣），回應標頭 x-tts 會寫是哪一邊念的
+        let why = "";
+        if (azureEnabled(env) && !url.searchParams.get("v")) {
+          const b = await azureBudgetLoad(env);
+          const parts = [];
+          try {
+            if (await azureSpeak(tryEnv, b, say, (c) => { parts.push(c); })) {
+              ctx.waitUntil(azureBudgetSave(env, b));
+              return new Response(new Blob(parts), { headers: { "content-type": "audio/mpeg", "x-tts": "azure" } });
+            }
+            why = "monthly cap";
+          } catch (e) {
+            why = String(e.message || e).slice(0, 80);
+          }
+          ctx.waitUntil(azureBudgetSave(env, b));
+        } else {
+          why = env.MEM ? "azure not set" : "azure not set (no MEM)";
+        }
+        const mp3 = await edgeTts(tryEnv, say, url.searchParams.get("v"));
+        return new Response(mp3, { headers: { "content-type": "audio/mpeg", "x-tts": "edge", "x-tts-why": why.replace(/[^\x20-\x7e]/g, "?") } });
       } catch (e) {
         return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
       }
