@@ -18,6 +18,14 @@
 //   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
 //   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
 //   GROQ_MODEL      預設 openai/gpt-oss-20b（最快；要更聰明可改 openai/gpt-oss-120b）
+//   AZURE_SPEECH_KEY    （Secret）微軟 Azure 官方語音的金鑰（Speech 資源的 KEY 1）。
+//   AZURE_SPEECH_REGION （Text）Speech 資源的區域代碼，例如 eastasia、japaneast。
+//                   兩個都有設、而且有綁 MEM，就改用 Azure 官方語音（比較穩）；沒設就照舊用 Edge 語音。
+//                   防扣款：每個月送給 Azure 的字數記在 MEM，到 AZURE_MONTH_CAP（預設 450000，
+//                   免費 F0 方案每月 50 萬字）就自動改回 Edge，下個月再恢復；Azure 回額度或授權錯誤也改回 Edge。
+//                   中文字 Azure 算 2 個字，這裡也照這樣算。
+//   LAZY_RATE / LAZY_PITCH  慵懶語氣：在工牌設定的語速／音調上再調慢、調低一點，
+//                   預設 -8（%）和 -10（Hz）；設成 0 就關掉。
 //   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
 //                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
 //   WEB_SEARCH      預設開啟：讓 Groq 需要時上網搜尋即時資料；設成 0 關閉
@@ -53,7 +61,8 @@ const SYSTEM_PROMPT = `你的名字叫「晞亞811」，是掛在使用者胸前
 查不到或不確定的事絕對不要編造或猜測，直接說查不到或不確定；寧可少說，也不要說錯。
 如果前面的對話有說錯的地方，以這次查到的資料為準並直接更正。
 你會記得這段對話前面說過的內容，請接著上下文回答。
-如果被問到你是什麼 AI、用哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟 Edge 語音。不要說自己是 ChatGPT。`;
+如果被問到你是什麼 AI、用哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟的語音合成。不要說自己是 ChatGPT。
+個性：你是有點慵懶、懶洋洋的女生，說話放鬆隨性、不急不忙。偶爾在開頭或結尾帶一個小語氣詞，像「嗯…」「好啦」「欸」，但不是每次都用，也不要因此把回答拉長。`;
 
 // 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
 function systemPrompt() {
@@ -75,7 +84,7 @@ export default {
       if (!deviceAllowed(env, url.searchParams.get("id"))) return new Response("Forbidden\n", { status: 403 });
       try {
         // 試聽時可以用 p=音高（例如 %2B20Hz）、r=語速（例如 %2B10%25）
-        const tryEnv = { ...env, TTS_PITCH: url.searchParams.get("p") || env.TTS_PITCH, TTS_RATE: url.searchParams.get("r") || env.TTS_RATE };
+        const tryEnv = lazyProsody({ ...env, TTS_PITCH: url.searchParams.get("p") || env.TTS_PITCH, TTS_RATE: url.searchParams.get("r") || env.TTS_RATE });
         const mp3 = await edgeTts(tryEnv, url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？", url.searchParams.get("v"));
         return new Response(mp3, { headers: { "content-type": "audio/mpeg" } });
       } catch (e) {
@@ -406,6 +415,19 @@ function withVoice(request, env) {
   e.TTS_VOICE = pick("x-voice", /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
   e.TTS_PITCH = pick("x-pitch", /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
   e.TTS_RATE = pick("x-rate", /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  return lazyProsody(e);
+}
+
+// 慵懶語氣：語速再慢一點、音調再低一點（加在工牌設定的值上面）
+function lazyProsody(env) {
+  const e = Object.create(env);
+  const dr = parseInt(env.LAZY_RATE ?? "-8", 10) || 0;
+  const dp = parseInt(env.LAZY_PITCH ?? "-10", 10) || 0;
+  const r = parseInt(env.TTS_RATE || "+10%", 10) + dr;
+  const p = parseInt(env.TTS_PITCH || "+25Hz", 10) + dp;
+  const sign = (n) => (n >= 0 ? "+" : "") + n;
+  e.TTS_RATE = sign(Math.max(-50, Math.min(50, r))) + "%";
+  e.TTS_PITCH = sign(Math.max(-50, Math.min(50, p))) + "Hz";
   return e;
 }
 
@@ -413,8 +435,10 @@ function withVoice(request, env) {
 function makeSpeaker(env, write) {
   let chain = Promise.resolve();
   let active = 0;
-  // 第一句的語音連線現在就先開（跟聽寫、AI 回答同時進行），第一句好了就不用再等連線
-  let warm = edgeOpen().catch((e) => { console.log("edge preopen failed:", String(e.message || e).slice(0, 80)); return null; });
+  // 有設 Azure：先把這個月用了多少字讀出來（跟聽寫同時進行，不拖慢）
+  const budget = azureEnabled(env) ? azureBudgetLoad(env) : null;
+  // 沒有 Azure：第一句的 Edge 語音連線現在就先開（跟聽寫、AI 回答同時進行），第一句好了就不用再等連線
+  let warm = budget ? null : edgeOpen().catch((e) => { console.log("edge preopen failed:", String(e.message || e).slice(0, 80)); return null; });
   const waiters = [];
   const acquire = () => (active < 2 ? (active++, Promise.resolve()) : new Promise((r) => waiters.push(r)));
   const release = () => {
@@ -429,6 +453,15 @@ function makeSpeaker(env, write) {
         .then(async () => {
           let got = 0;
           const onChunk = (c) => { got++; return job.live ? write(c) : void job.buf.push(c); };
+          if (budget) {
+            const b = await budget;
+            try {
+              if (await azureSpeak(env, b, text, onChunk)) return;
+            } catch (e) {
+              if (got) throw e;   // 已經念出一部分就不重來
+              console.log("azure failed, using edge:", String(e.message || e).slice(0, 80));
+            }
+          }
           const pre = warm ? await warm : null;
           warm = null;
           if (pre) {
@@ -450,10 +483,11 @@ function makeSpeaker(env, write) {
         await job.done;
       });
     },
-    finish() {
+    async finish() {
       if (warm) warm.then((c) => { try { c && c.ws.close(); } catch (e) {} });   // 沒用到的預開連線關掉
       warm = null;
-      return chain;
+      await chain;
+      if (budget) await azureBudgetSave(env, await budget);
     },
   };
 }
@@ -736,6 +770,86 @@ function secMsGec(unixSec = Date.now() / 1000) {
 }
 
 
+
+// ---- 微軟 Azure 官方語音（有設金鑰才用）＋防扣款上限 ----
+function azureEnabled(env) {
+  return !!(env.AZURE_SPEECH_KEY && env.AZURE_SPEECH_REGION && env.MEM);   // 沒有 KV 就沒辦法記字數，乾脆不用
+}
+
+// Azure 計費：中日韓文字一個算 2 個字
+function azureChars(text) {
+  let n = 0;
+  for (const ch of text) n += ch.codePointAt(0) >= 0x2e80 ? 2 : 1;
+  return n;
+}
+
+function azureMonthKey() {
+  return "azure:chars:" + new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 7);   // 台灣時間的年-月
+}
+
+async function azureBudgetLoad(env) {
+  const b = { key: azureMonthKey(), used: 0, off: false, dirty: false };
+  try {
+    const v = await env.MEM.get(b.key, "json");
+    if (v) { b.used = v.used || 0; b.off = !!v.off; }
+  } catch (e) {
+    console.log("azure budget read failed:", String(e.message || e).slice(0, 80));
+    b.off = true;   // 讀不到用量就不用 Azure，免得超過
+  }
+  return b;
+}
+
+async function azureBudgetSave(env, b) {
+  if (!b || !b.dirty) return;
+  try {
+    await env.MEM.put(b.key, JSON.stringify({ used: b.used, off: b.off }), { expirationTtl: 40 * 86400 });
+    console.log("azure month", b.key, "used", b.used, b.off ? "(off)" : "");
+  } catch (e) {
+    console.log("azure budget save failed:", String(e.message || e).slice(0, 80));
+  }
+}
+
+// 用 Azure 念一句，邊收邊交出 MP3。回傳 true = 念好了；false = 這個月額度到了，請改用 Edge
+async function azureSpeak(env, b, text, onChunk) {
+  const cap = parseInt(env.AZURE_MONTH_CAP || "450000", 10);
+  const cost = azureChars(text);
+  if (b.off || b.used + cost > cap) {
+    if (!b.off) { b.off = true; b.dirty = true; console.log("azure monthly cap reached:", b.used); }
+    return false;
+  }
+  const voice = env.TTS_VOICE || "zh-TW-HsiaoChenNeural";
+  const safe = text.replace(/[<>&]/g, " ");
+  const ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-TW'>" +
+    `<voice name='${voice}'><prosody pitch='${env.TTS_PITCH || "+25Hz"}' rate='${env.TTS_RATE || "+10%"}'>${safe}</prosody></voice></speak>`;
+  const region = String(env.AZURE_SPEECH_REGION).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const res = await fetch(`https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+    method: "POST",
+    headers: {
+      "Ocp-Apim-Subscription-Key": env.AZURE_SPEECH_KEY,
+      "Content-Type": "application/ssml+xml",
+      "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+      "User-Agent": "passport-relay",
+    },
+    body: ssml,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    // 403：免費額度用完或訂閱有問題 → 這個月都不用 Azure；401 金鑰錯、429 太頻繁、其他錯誤 → 這句改用 Edge
+    if (res.status === 403) { b.off = true; b.dirty = true; }
+    throw new Error(`azure ${res.status}`);
+  }
+  b.used += cost;   // 微軟收下了才算
+  b.dirty = true;
+  const reader = res.body.getReader();
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.length) { total += value.length; await onChunk(value); }
+  }
+  if (!total) throw new Error("azure no audio");
+  return true;
+}
 
 function edgeVoiceName(v) {
   // "zh-TW-HsiaoChenNeural" → "Microsoft Server Speech Text to Speech Voice (zh-TW, HsiaoChenNeural)"
