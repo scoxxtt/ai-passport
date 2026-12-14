@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.14"
+#define FW_VERSION        "0.0.15"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -122,6 +122,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     if (ev == BSP_BTN_PRESS) {
         bool was_off = s_screen == SCR_OFF;
         touch_activity();
+        chat_ui_poke();
         if (was_off) {         // 螢幕關著：這一下只負責叫醒，順便先把連線建好
             s_warm_force = true;
             send_ev(EV_WARM);
