@@ -431,6 +431,16 @@ static void radio_fast(bool on)
     esp_wifi_set_ps(on ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
 }
 
+// 同一個 client 重複使用時，上一個請求設的標頭會一直留著。上傳紀錄設的
+// Content-Length 和對話設的 Transfer-Encoding: chunked 同時出現，伺服器會直接回 400。
+// 所以每次送請求前先把這兩個清掉，再讓這次的請求自己設。
+static void prep_request(esp_http_client_handle_t c, esp_http_client_method_t method)
+{
+    esp_http_client_set_method(c, method);
+    esp_http_client_delete_header(c, "Content-Length");
+    esp_http_client_delete_header(c, "Transfer-Encoding");
+}
+
 // 把這次回應剩下的部分讀完，連線才能給下一次用
 static void drain(esp_http_client_handle_t c)
 {
@@ -458,7 +468,8 @@ void chat_relay_keep_warm(int idle_limit_s, bool force)
     if (c) {
         // 背景小請求：卡住就快點放棄，別讓對話等（強制預熱多給一點時間，開機那次要完整握手）
         esp_http_client_set_timeout_ms(c, force ? BG_TIMEOUT_MS + 2000 : BG_TIMEOUT_MS);
-        esp_http_client_set_method(c, HTTP_METHOD_GET);
+        prep_request(c, HTTP_METHOD_GET);
+        esp_http_client_delete_header(c, "content-type");
         radio_fast(true);
         int64_t t0 = esp_timer_get_time();
         bool fresh = s_last_ok_us == 0;
@@ -493,7 +504,7 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
         char *slash = strrchr(url, '/');
         if (slash) snprintf(slash, sizeof(url) - (size_t)(slash - url), "/log");
         esp_http_client_set_url(c, url);
-        esp_http_client_set_method(c, HTTP_METHOD_POST);
+        prep_request(c, HTTP_METHOD_POST);
         esp_http_client_set_header(c, "x-device-id", device_id);
         esp_http_client_set_header(c, "content-type", "text/plain; charset=utf-8");
         radio_fast(true);
@@ -565,15 +576,18 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     ESP_LOGI(TAG, "conn %s%s", fresh ? "fresh" : "warm", bg_busy ? " (waited for bg)" : "");
     if (!c) { set_error(io, "記憶體不足"); goto done; }
     esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
-    esp_http_client_set_method(c, HTTP_METHOD_POST);
+    prep_request(c, HTTP_METHOD_POST);
     esp_http_client_set_header(c, "content-type", "application/octet-stream");
     esp_http_client_set_header(c, "x-device-id", io->device_id);
     esp_http_client_set_header(c, "x-sample-rate", "16000");
     esp_http_client_set_header(c, "x-encoding", "mulaw");
     esp_http_client_set_header(c, "x-proto", "2");
     if (io->voice) esp_http_client_set_header(c, "x-voice", io->voice);
+    else esp_http_client_delete_header(c, "x-voice");
     if (io->pitch) esp_http_client_set_header(c, "x-pitch", io->pitch);
+    else esp_http_client_delete_header(c, "x-pitch");
     if (io->rate) esp_http_client_set_header(c, "x-rate", io->rate);
+    else esp_http_client_delete_header(c, "x-rate");
 
 
     // 開始請求（連線還熱著就直接用，不然重新握手）
