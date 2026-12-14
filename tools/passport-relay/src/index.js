@@ -24,6 +24,7 @@
 //                   防扣款：每個月送給 Azure 的字數記在 MEM，到 AZURE_MONTH_CAP（預設 450000，
 //                   免費 F0 方案每月 50 萬字）就自動改回 Edge，下個月再恢復；Azure 回額度或授權錯誤也改回 Edge。
 //                   中文字 Azure 算 2 個字，這裡也照這樣算。
+//   TTS_FORCE_EDGE  設成 1 就一律用 Edge 語音（不用 Azure），方便比較；工牌開發者模式也能單次指定
 //   LAZY_RATE / LAZY_PITCH  慵懶語氣：在工牌設定的語速／音調上再調慢、調低一點，
 //                   預設 -8（%）和 -10（Hz）；設成 0 就關掉。
 //   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
@@ -45,6 +46,7 @@
 //   "PPT2"，接著一格一格：type u8 | len uint32 | data
 //     'T' 一句回答文字（接在前面的後面顯示）
 //     'A' 一段 MP3
+//     'I' 除錯資訊（只有工牌送 x-dev: 1 時才有，舊韌體不會收到）
 //     'E' 結束
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
@@ -88,7 +90,7 @@ export default {
         const say = url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？";
         // 有設 Azure 就先試 Azure（跟工牌對話時一樣），回應標頭 x-tts 會寫是哪一邊念的
         let why = "";
-        if (azureEnabled(env) && !url.searchParams.get("v")) {
+        if (azureEnabled(env) && !url.searchParams.get("v") && env.TTS_FORCE_EDGE !== "1" && url.searchParams.get("edge") !== "1") {
           const b = await azureBudgetLoad(env);
           const parts = [];
           try {
@@ -370,7 +372,11 @@ function streamAnswer(env, ctx, wavBytes, id) {
   };
   const pump = (async () => {
     const t0 = Date.now();
-    const speaker = makeSpeaker(env, (d) => frame("A", d));
+    let firstAudio = 0;
+    const speaker = makeSpeaker(env, (d) => {
+      if (!firstAudio) firstAudio = Date.now() - t0;
+      return frame("A", d);
+    });
     let said = 0;
     const say = async (sentence) => {
       sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
@@ -414,8 +420,13 @@ function streamAnswer(env, ctx, wavBytes, id) {
       if (said === 0) await say("AI 沒有回應：" + shortErr(e));
     }
     await speaker.finish();
-    console.log("all done", Date.now() - t0, "ms");
+    console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
     try {
+      if (env.DEV_INFO === "1") {
+        const info = `tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}${env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : ""}` +
+          ` first_audio=${firstAudio}ms total=${Date.now() - t0}ms`;
+        await frame("I", enc.encode(info));
+      }
       await frame("E", new Uint8Array(0));
       await w.close();
     } catch (e) {}
@@ -434,6 +445,9 @@ function withVoice(request, env) {
   e.TTS_VOICE = pick("x-voice", /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
   e.TTS_PITCH = pick("x-pitch", /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
   e.TTS_RATE = pick("x-rate", /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  // 工牌開發者模式：x-tts: edge = 這次只用 Edge（比較 Azure／Edge 用）；x-dev: 1 = 結尾多送一格除錯資訊
+  if (request.headers.get("x-tts") === "edge") e.TTS_FORCE_EDGE = "1";
+  e.DEV_INFO = request.headers.get("x-dev") === "1" ? "1" : "";
   return lazyProsody(e);
 }
 
@@ -455,7 +469,8 @@ function makeSpeaker(env, write) {
   let chain = Promise.resolve();
   let active = 0;
   // 有設 Azure：先把這個月用了多少字讀出來（跟聽寫同時進行，不拖慢）
-  const budget = azureEnabled(env) ? azureBudgetLoad(env) : null;
+  const budget = azureEnabled(env) && env.TTS_FORCE_EDGE !== "1" ? azureBudgetLoad(env) : null;
+  const stats = { azure: 0, edge: 0 };
   // 沒有 Azure：第一句的 Edge 語音連線現在就先開（跟聽寫、AI 回答同時進行），第一句好了就不用再等連線
   let warm = budget ? null : edgeOpen().catch((e) => { console.log("edge preopen failed:", String(e.message || e).slice(0, 80)); return null; });
   const waiters = [];
@@ -466,6 +481,7 @@ function makeSpeaker(env, write) {
     else active--;
   };
   return {
+    stats,
     add(text) {
       const job = { buf: [], live: false };
       job.done = acquire()
@@ -475,7 +491,7 @@ function makeSpeaker(env, write) {
           if (budget) {
             const b = await budget;
             try {
-              if (await azureSpeak(env, b, text, onChunk)) return;
+              if (await azureSpeak(env, b, text, onChunk)) { stats.azure++; return; }
             } catch (e) {
               if (got) throw e;   // 已經念出一部分就不重來
               console.log("azure failed, using edge:", String(e.message || e).slice(0, 80));
@@ -485,13 +501,17 @@ function makeSpeaker(env, write) {
           warm = null;
           if (pre) {
             try {
-              return await edgeSpeak(env, pre, text, null, onChunk);
+              const r = await edgeSpeak(env, pre, text, null, onChunk);
+              stats.edge++;
+              return r;
             } catch (e) {
               if (got) throw e;   // 已經念出一部分就不重來
               console.log("edge preopened conn failed, retry:", String(e.message || e).slice(0, 80));
             }
           }
-          return edgeTts(env, text, null, onChunk);
+          const r = await edgeTts(env, text, null, onChunk);
+          stats.edge++;
+          return r;
         })
         .catch((e) => console.log("tts failed:", String(e.message || e).slice(0, 80)))
         .finally(release);
@@ -829,6 +849,7 @@ async function azureBudgetSave(env, b) {
 }
 
 // 用 Azure 念一句，邊收邊交出 MP3。回傳 true = 念好了；false = 這個月額度到了，請改用 Edge
+const AZURE_PIECE = 1024;
 async function azureSpeak(env, b, text, onChunk) {
   const cap = parseInt(env.AZURE_MONTH_CAP || "450000", 10);
   const cost = azureChars(text);
@@ -864,7 +885,12 @@ async function azureSpeak(env, b, text, onChunk) {
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (value && value.length) { total += value.length; await onChunk(value); }
+    // 切成小段再送：一次送一大塊，Cloudflare 會包成 16KB 的加密封包，工牌（沒有 PSRAM）要一次配 16KB 才解得開
+    for (let i = 0; value && i < value.length; i += AZURE_PIECE) {
+      const piece = value.subarray(i, i + AZURE_PIECE);
+      total += piece.length;
+      await onChunk(piece);
+    }
   }
   if (!total) throw new Error("azure no audio");
   return true;
