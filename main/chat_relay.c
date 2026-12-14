@@ -39,6 +39,7 @@ static const char *TAG = "chat_relay";
 #define RATE_MP3         0x0033504Du   // "MP3\0"
 #define MP3_IN_CAP       4096
 #define MP3_OUT_SAMPLES  2304           // 一個 MP3 frame 最多 1152 樣本 × 2 聲道
+#define MP3_FIRST_FILL   720            // 開頭先湊這麼多就開始解碼（24kHz 48kbps 約 5 個 frame、0.12 秒）
 #define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 記憶體不夠時退而求其次
 
 // ---- 錄音 task ----
@@ -301,8 +302,11 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
     bool eof = false, need = false;
     int frames = 0;
     for (;;) {
-        // 補資料：緩衝少於一半、或解碼器說資料不夠時就讀
-        while (!eof && (fill < MP3_IN_CAP / 2 || need) && fill < MP3_IN_CAP) {
+        // 補資料：緩衝少於一半、或解碼器說資料不夠時就讀。
+        // 還沒開始出聲時只要湊到一小段就先解碼播放（不等滿 2KB，第一個字早一點出來），
+        // 開始播了之後才多存一點，避免網路一頓就斷音。
+        int want_fill = frames == 0 ? MP3_FIRST_FILL : MP3_IN_CAP / 2;
+        while (!eof && (fill < want_fill || need) && fill < MP3_IN_CAP) {
             int r = read_audio(rd, in + fill, MP3_IN_CAP - fill);
             if (r <= 0) { eof = true; break; }
             fill += r;
