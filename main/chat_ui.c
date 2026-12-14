@@ -53,10 +53,10 @@ typedef struct {
 static const theme_t THEMES[] = {
     {   // 賽博
         .bg = 0x05060A, .card = 0x0E1018, .ink = 0xE6F9FF, .dim = 0x4F6A75,
-        .idle = 0xFCEE0A, .rec = 0xFF2A6D, .think = 0xFCEE0A, .speak = 0x00F0FF,
+        .idle = 0x00F0FF, .rec = 0xFF2A6D, .think = 0x00F0FF, .speak = 0x00F0FF,
         .error = 0xFF2A6D, .offline = 0x4F6A75,
-        .title = 0xFF2A6D, .accent = 0xFCEE0A, .frame = 0x00F0FF,
-        .sel_bg = 0xFCEE0A, .sel_ink = 0x05060A, .value = 0x00F0FF,
+        .title = 0x00F0FF, .accent = 0x00F0FF, .frame = 0x00F0FF,
+        .sel_bg = 0x00F0FF, .sel_ink = 0x05060A, .value = 0x00F0FF,
         .radius = 0, .cyber = true,
     },
     {   // 經典
@@ -193,6 +193,65 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
     return l;
 }
 
+// ---- 科幻面板線條（照參考圖風格用程式畫：切角、階梯缺口、短斜線、點陣、加號）----
+static lv_obj_t *poly(lv_obj_t *parent, const lv_point_precise_t *pts, int n, uint32_t color, int w)
+{
+    lv_obj_t *l = lv_line_create(parent);
+    lv_line_set_points(l, pts, (uint32_t)n);
+    lv_obj_set_style_line_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_line_width(l, w, 0);
+    lv_obj_set_style_line_rounded(l, false, 0);
+    lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    return l;
+}
+
+static void dots(lv_obj_t *parent, int x, int y, int cols, int rows, uint32_t color)
+{
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++) hline(parent, x + c * 4, y + r * 4, 1, 1, color);
+}
+
+static void plus(lv_obj_t *parent, int cx, int cy, uint32_t color)
+{
+    hline(parent, cx - 3, cy, 7, 1, color);
+    hline(parent, cx, cy - 3, 1, 7, color);
+}
+
+// 一排短斜線（/ / / /），左下角從 (x, y+h-1) 開始
+static void hatch(lv_obj_t *parent, int x, int y, int n, int h, int step, uint32_t color)
+{
+    static lv_point_precise_t pts[32][2];
+    static int used;
+    for (int k = 0; k < n; k++) {
+        lv_point_precise_t *p = pts[(used + k) % 32];
+        p[0].x = x + k * step;     p[0].y = y + h - 1;
+        p[1].x = x + k * step + h; p[1].y = y;
+        poly(parent, p, 2, color, 1);
+    }
+    used = (used + n) % 32;
+}
+
+// 全螢幕外框：四角切角、左側階梯缺口、右側內線、上方留空（不壓頭髮）
+static void screen_frame(lv_obj_t *parent, int top, uint32_t c)
+{
+    static lv_point_precise_t f[14];
+    const lv_point_precise_t F[14] = {
+        {60, 0}, {8, 0}, {1, 7}, {1, 177}, {4, 180}, {4, 237}, {1, 240},
+        {1, 288}, {8, 295}, {231, 295}, {238, 288}, {238, 7}, {231, 0}, {176, 0},
+    };
+    for (int i = 0; i < 14; i++) { f[i] = F[i]; f[i].y += top; }
+    poly(parent, f, 14, c, 1);
+    static lv_point_precise_t r[3];
+    r[0].x = 238; r[0].y = top + 14; r[1].x = 235; r[1].y = top + 17; r[2].x = 235; r[2].y = top + 100;
+    poly(parent, r, 3, c, 1);
+    hline(parent, 3, top + 40, 2, 7, c);   // 左邊短線段
+    hline(parent, 3, top + 51, 2, 7, c);
+    hline(parent, 3, top + 62, 2, 4, c);
+    hline(parent, 186, top - 1, 30, 2, c); // 上緣右側的凸起段
+    dots(parent, 210, top + 4, 5, 2, c);   // 右上點陣
+    hatch(parent, 12, top + 287, 6, 5, 5, c);   // 左下斜紋
+    plus(parent, 228, top + 284, c);
+}
 // 先把舊畫面的指標清掉（新畫面載入後才刪舊畫面，不刪正在顯示的 screen）。
 static lv_obj_t *detach_screen(void)
 {
@@ -345,6 +404,8 @@ static void glitch_tick(void)
 {
     if (!s_glitch[0]) return;
     if (s_glitch_left <= 0) {
+        // 雜訊會讓整張人物重畫：只在待機（對話框收起來）時做，對話中不搶 CPU
+        if (!((s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && dlg_hidden())) return;
         if (--s_glitch_wait > 0) return;
         s_glitch_left = 4 + (int)lv_rand(0, 3);
         s_glitch_wait = 130 + (int)lv_rand(0, 200);
@@ -664,6 +725,9 @@ void chat_ui_show_main(void)
         hline(s_batt_icon, 17, 3, 2, 3, COL_SPEAK);
         s_batt_fill = hline(s_batt_icon, 2, 2, 13, 5, COL_SPEAK);
     }
+    hatch(s_scr, 32, 9, 4, 6, 7, COL_SPEAK);   // 狀態列裡的短斜線、點陣
+    dots(s_scr, 136, 9, 4, 2, COL_DIM);
+    screen_frame(s_scr, TOP_H + 1, COL_SPEAK);
 
     // 對話框整組放在一個透明容器裡，閒置時一次藏起來（上面的狀態列不在裡面）
     lv_obj_t *dlg = lv_obj_create(s_scr);
@@ -683,9 +747,7 @@ void chat_ui_show_main(void)
     lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_80, 0);
     lv_obj_set_style_radius(card, s_th->radius ? 8 : 0, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(s_th->frame ? s_th->frame : s_th->title), 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 0, 0);
     lv_obj_set_style_pad_all(card, BOX_PAD, 0);
     lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
     s_answer = label(card, &s_font, COL_INK);
@@ -694,12 +756,19 @@ void chat_ui_show_main(void)
     lv_obj_set_style_text_line_space(s_answer, LINE_PX - 14, 0);
     lv_obj_set_style_pad_bottom(s_answer, PAGE_PX, 0);   // 墊一頁空白，最後一頁才能整頁對齊
     lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。");
-    if (s_th->cyber) {   // 四角黃色小角標
-        const int k = 10;
-        hline(dlg, BOX_X - 2, BOX_Y + BOX_H - k + 2, 3, k, s_th->accent);
-        hline(dlg, BOX_X - 2, BOX_Y + BOX_H - 1, k, 3, s_th->accent);
-        hline(dlg, BOX_X + BOX_W - k + 2, BOX_Y + BOX_H - 1, k, 3, s_th->accent);
-        hline(dlg, BOX_X + BOX_W - 1, BOX_Y + BOX_H - k + 2, 3, k, s_th->accent);
+    {   // 對話框外框：右上、左下切角，右側外加一條細線，底下一排短斜線
+        static const lv_point_precise_t B[] = {
+            {BOX_X, BOX_Y}, {BOX_X + BOX_W - 9, BOX_Y}, {BOX_X + BOX_W - 1, BOX_Y + 8},
+            {BOX_X + BOX_W - 1, BOX_Y + BOX_H - 1}, {BOX_X + 8, BOX_Y + BOX_H - 1},
+            {BOX_X, BOX_Y + BOX_H - 9}, {BOX_X, BOX_Y},
+        };
+        static const lv_point_precise_t R[] = {
+            {BOX_X + BOX_W + 2, BOX_Y + 12}, {BOX_X + BOX_W + 2, BOX_Y + BOX_H - 20},
+        };
+        uint32_t c = s_th->frame ? s_th->frame : s_th->title;
+        poly(dlg, B, 7, c, 1);
+        poly(dlg, R, 2, c, 1);
+        hatch(dlg, BOX_X + 150, BOX_Y + BOX_H + 1, 5, 3, 6, c);
     }
 
     // 名字標籤：壓在對話框左上角的框線上
@@ -875,31 +944,45 @@ void chat_ui_show_menu(const char *title, int n, const char *const *names, const
     lv_obj_t *old = detach_screen();
     s_scr = new_screen();
 
-    lv_obj_t *t = label(s_scr, &s_font, s_th->title);
-    lv_label_set_text(t, title);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 6);
+    // 標題（粗體）＋全螢幕外框，跟主畫面同一套線條
+    for (int k = 0; k < 2; k++) {
+        lv_obj_t *t = label(s_scr, &s_font, s_th->title);
+        lv_label_set_text(t, title);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, k, 6);
+    }
     if (s_th->cyber) {
-        hline(s_scr, 0, 28, 240, 1, s_th->frame);
-        hline(s_scr, 0, 27, 46, 3, s_th->accent);
+        screen_frame(s_scr, 23, s_th->frame);
+        hatch(s_scr, 14, 8, 4, 6, 7, s_th->frame);
+        dots(s_scr, 196, 9, 4, 2, COL_DIM);
     }
 
     for (int i = 0; i < n; i++) {
+        bool on = i == sel;
         lv_obj_t *row = lv_obj_create(s_scr);
-        lv_obj_set_size(row, 228, MENU_ROW_H - 2);
-        lv_obj_set_pos(row, 6, MENU_TOP + i * MENU_ROW_H);
+        lv_obj_set_size(row, 220, MENU_ROW_H - 3);
+        lv_obj_set_pos(row, 10, MENU_TOP + i * MENU_ROW_H);
         lv_obj_set_style_radius(row, s_th->cyber ? 0 : 8, 0);
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_pad_all(row, 0, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(i == sel ? s_th->sel_bg : COL_CARD), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(on ? s_th->sel_bg : COL_CARD), 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        uint32_t ink = i == sel ? s_th->sel_ink : COL_INK;
-        lv_obj_t *nm = label(row, &s_font, ink);
-        lv_label_set_text(nm, names[i]);
-        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 10, 0);
-        if (values && values[i] && values[i][0]) {
-            lv_obj_t *v = label(row, &s_font, i == sel ? s_th->sel_ink : s_th->value);
-            lv_label_set_text(v, values[i]);
-            lv_obj_align(v, LV_ALIGN_RIGHT_MID, -10, 0);
+        if (s_th->cyber) {   // 左上、右下切角（用底色的小階梯蓋掉角落）
+            for (int k = 0; k < 4; k++) {
+                hline(row, 0, k, 4 - k, 1, COL_BG);
+                hline(row, 220 - (k + 1), MENU_ROW_H - 3 - 4 + k, k + 1, 1, COL_BG);
+            }
+            if (on) hline(s_scr, 4, MENU_TOP + i * MENU_ROW_H + 4, 3, MENU_ROW_H - 11, s_th->sel_bg);   // 選中列左邊的小標記
+        }
+        uint32_t ink = on ? s_th->sel_ink : COL_INK;
+        for (int k = 0; k < 2; k++) {   // 粗體：疊兩次
+            lv_obj_t *nm = label(row, &s_font, ink);
+            lv_label_set_text(nm, names[i]);
+            lv_obj_align(nm, LV_ALIGN_LEFT_MID, 10 + k, 0);
+            if (values && values[i] && values[i][0]) {
+                lv_obj_t *v = label(row, &s_font, on ? s_th->sel_ink : s_th->value);
+                lv_label_set_text(v, values[i]);
+                lv_obj_align(v, LV_ALIGN_RIGHT_MID, -10 + k, 0);
+            }
         }
     }
 
