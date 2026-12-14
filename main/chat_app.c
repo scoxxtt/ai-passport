@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.17"
+#define FW_VERSION        "0.0.18"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -253,8 +253,8 @@ static void audio_idle_check(void)
 static void cb_seconds(int sec)
 {
     char buf[64];
-    if (settings_tap_mode()) snprintf(buf, sizeof(buf), "聆聽中 %d 秒，說完停一下就送出", sec);
-    else snprintf(buf, sizeof(buf), "錄音中 %d 秒，放開送出", sec);
+    if (settings_tap_mode()) snprintf(buf, sizeof(buf), "聆聽中 %d 秒", sec);
+    else snprintf(buf, sizeof(buf), "錄音中 %d 秒", sec);
     chat_ui_set_state(CHAT_UI_RECORDING, buf);
 }
 static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
@@ -321,7 +321,7 @@ static void do_talk(void)
     bool tap = settings_tap_mode();
     bool failed = false;
     if (!tap) {
-        chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒，放開送出");
+        chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒");
         failed = talk_once(false) != ESP_OK;
     } else {
         // 自動模式：一句說完、回答完，接著繼續聽；沒人講話或再按一下 OK 就結束
