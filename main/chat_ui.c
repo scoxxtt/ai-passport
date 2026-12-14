@@ -462,13 +462,24 @@ static void start_card_scroll(void)
     s_page_done = pages <= 1;
     s_arrow_tick = 0;
     if (pages <= 1) return;
-    uint32_t chars = lv_text_get_encoded_length(lv_label_get_text(s_answer));
+    uint32_t chars = 0;   // UTF-8 字數（不算後續位元組）
+    for (const char *q = lv_label_get_text(s_answer); *q; q++)
+        if (((unsigned char)*q & 0xC0) != 0x80) chars++;
     s_page_ms = chars * MS_PER_CHAR / (uint32_t)pages;
     if (s_page_ms < 2500) s_page_ms = 2500;
     if (!s_page_timer) s_page_timer = lv_timer_create(page_next, s_page_ms, NULL);
     lv_timer_set_period(s_page_timer, s_page_ms + 1500);   // 第一頁多停一下（聲音晚一點才開始）
     lv_timer_reset(s_page_timer);
     lv_timer_resume(s_page_timer);
+}
+
+// 狀態字：空字串就藏起來
+static void status_set(const char *text)
+{
+    if (!s_status) return;
+    lv_label_set_text(s_status, text);
+    if (text[0]) lv_obj_remove_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_status, LV_OBJ_FLAG_HIDDEN);
 }
 
 // 一組像素：rows 是點陣圖，key 那個字元的地方畫成小方塊，全部放進一個容器（方便一起換色、藏起來）
@@ -726,15 +737,6 @@ void chat_ui_show_main(void)
     apply_state();
     load_screen(old);
     bsp_lvgl_unlock();
-}
-
-// 狀態字：空字串就藏起來
-static void status_set(const char *text)
-{
-    if (!s_status) return;
-    lv_label_set_text(s_status, text);
-    if (text[0]) lv_obj_remove_flag(s_status, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(s_status, LV_OBJ_FLAG_HIDDEN);
 }
 
 void chat_ui_set_state(chat_ui_state_t state, const char *status)
