@@ -1,13 +1,13 @@
 // main/chat_ui.c —— 對講工牌的畫面（240×320 直式）。
 //
-// 版面（由上到下）：
-//   頂列     Wi-Fi …… 音量 …… 電量（充電時顯示閃電）
-//   頭像     140×140 卡通頭像：待機會眨眼，說話時嘴巴跟著音量開合
-//   狀態字   「按住 OK 說話」「錄音中 3 秒」…，顏色代表狀態
-//   回答卡   AI 的回答（太長時會自動慢慢往下捲）
-//   底列     裝置 ID（要填進 Cloudflare 的 DEVICE_IDS）
+// 版面（日式 AVG 冒險遊戲風）：
+//   人物     240×320 滿版：待機會眨眼、偶爾瞇眼笑晃頭，說話時嘴巴跟著音量開合
+//   頂列     Wi-Fi …… 音量 …… 電量（疊在人物上，底下墊一條半透明暗條）
+//   狀態字   「按住確認鍵說話」「錄音中 3 秒」…，在對話框上方，顏色代表狀態
+//   對話框   半透明暗底＋霓虹細框，左上角名字標籤；AI 的回答寫在裡面
+//            （太長時會慢慢往下捲），整頁顯示完右下角閃 ▼
 //
-// 頭像圖檔由 tools/avatar/make_avatar.py 產生（assets/avatar/avatar_img.c）：
+// 人物圖檔由 tools/avatar/make_avatar_one.py 產生（assets/avatar/avatar_img.c）：
 // 基本圖整張，閉眼、嘴巴只存不同的那一小塊，疊在上面換，重畫範圍很小。
 #include "chat_ui.h"
 #include "text_fix.h"
@@ -109,10 +109,14 @@ static void hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
     lv_obj_remove_flag(l, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 }
 
-#define AVATAR_SIZE  140
-#define AVATAR_Y     28
-#define CARD_Y       194
-#define CARD_H       120
+#define SCR_W        240
+#define BOX_X        6       // 對話框
+#define BOX_Y        212
+#define BOX_W        228
+#define BOX_H        102
+#define BOX_PAD      10
+#define STATUS_Y     (BOX_Y - 34)
+#define NAME_TEXT    "AI PASSPORT"
 
 static lv_font_t s_font;          // 像素中文字型；缺字時用思源黑體，再缺用 Montserrat（符號）
 static lv_font_t s_font_tc;       // 思源黑體（備援）
@@ -132,6 +136,9 @@ static lv_obj_t *s_mouth;
 static lv_obj_t *s_status;
 static lv_obj_t *s_answer;
 static lv_obj_t *s_card;
+static lv_obj_t *s_arrow;          // 對話框右下角的 ▼
+static bool s_page_done;           // 這一頁字已經全部顯示（捲完了）
+static int s_arrow_tick;
 static lv_timer_t *s_face_timer;
 static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
 static int s_blink_left;          // 還要閉眼幾格
@@ -171,6 +178,7 @@ static lv_obj_t *detach_screen(void)
     s_scr = NULL;
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
+    s_arrow = NULL;
     return old;
 }
 
@@ -297,10 +305,22 @@ static void glitch_tick(void)
         if (lv_rand(0, 2) == 0) { lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN); continue; }
         int w = 30 + (int)lv_rand(0, 110);
         lv_obj_set_size(s_glitch[i], w, 1 + (int)lv_rand(0, 2));
-        lv_obj_set_pos(s_glitch[i], s_face_x + (int)lv_rand(0, AVATAR_SIZE - 20) - 10,
-                       AVATAR_Y + (int)lv_rand(0, AVATAR_SIZE - 3));
+        lv_obj_set_pos(s_glitch[i], (int)lv_rand(0, SCR_W - 40) - 10, 22 + (int)lv_rand(0, STATUS_Y - 30));
         lv_obj_set_style_bg_color(s_glitch[i], lv_color_hex(lv_rand(0, 1) ? COL_SPEAK : COL_REC), 0);
         lv_obj_remove_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// 對話框右下角的 ▼：這一頁字顯示完了才出現，一閃一閃（錄音、思考時不顯示）
+static void arrow_tick(void)
+{
+    if (!s_arrow) return;
+    bool want = s_page_done && s_state != CHAT_UI_RECORDING && s_state != CHAT_UI_THINKING &&
+                s_answer && lv_label_get_text(s_answer)[0];
+    bool on = want && (s_arrow_tick++ / 8) % 2 == 0;
+    if (on == lv_obj_has_flag(s_arrow, LV_OBJ_FLAG_HIDDEN)) {
+        if (on) lv_obj_remove_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -310,6 +330,7 @@ static void face_tick(lv_timer_t *t)
     (void)t;
     if (!s_eyes || !s_mouth || !s_face) return;
     glitch_tick();
+    arrow_tick();
     if (sway_tick()) return;
 
     // 眨眼：隨機 2.5～5 秒一次，閉 2 格（約 120ms）；思考中眨得比較慢
@@ -337,13 +358,21 @@ static void card_scroll_cb(void *obj, int32_t v)
     lv_obj_scroll_to_y(obj, v, LV_ANIM_OFF);
 }
 
+static void card_scroll_done(lv_anim_t *a)
+{
+    (void)a;
+    s_page_done = true;
+}
+
 static void start_card_scroll(void)
 {
     if (!s_card || !s_answer) return;
     lv_anim_delete(s_card, card_scroll_cb);
     lv_obj_scroll_to_y(s_card, 0, LV_ANIM_OFF);
     lv_obj_update_layout(s_card);
-    int32_t extra = lv_obj_get_height(s_answer) - (CARD_H - 20);
+    int32_t extra = lv_obj_get_height(s_answer) - (BOX_H - 2 * BOX_PAD);
+    s_page_done = extra <= 0;
+    s_arrow_tick = 0;
     if (extra <= 0) return;
     lv_anim_t a;
     lv_anim_init(&a);
@@ -352,6 +381,7 @@ static void start_card_scroll(void)
     lv_anim_set_values(&a, 0, extra);
     lv_anim_set_delay(&a, 2500);
     lv_anim_set_duration(&a, (uint32_t)extra * 120);   // 大約跟念的速度差不多
+    lv_anim_set_completed_cb(&a, card_scroll_done);
     lv_anim_start(&a);
 }
 
@@ -384,46 +414,19 @@ void chat_ui_show_main(void)
     lv_obj_t *old = detach_screen();
     s_scr = new_screen();
 
-    // 頂列：Wi-Fi（左）、音量（中）、電量（右）
-    s_wifi = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_set_pos(s_wifi, 10, 4);
-    s_volume = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 4);
-    s_battery = label(s_scr, &s_font_en, COL_DIM);
-    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -10, 4);
-
-    if (s_th->cyber) {
-        // 頭像外框：青色細框，四角黃色小角標
-        int fx = (240 - AVATAR_SIZE) / 2 - 3, fy = AVATAR_Y - 3, fs = AVATAR_SIZE + 6;
-        lv_obj_t *fr = lv_obj_create(s_scr);
-        lv_obj_remove_style_all(fr);
-        lv_obj_set_size(fr, fs, fs);
-        lv_obj_set_pos(fr, fx, fy);
-        lv_obj_set_style_border_color(fr, lv_color_hex(s_th->frame), 0);
-        lv_obj_set_style_border_width(fr, 1, 0);
-        lv_obj_set_style_border_opa(fr, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(fr, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        const int k = 12;   // 角標長度
-        hline(s_scr, fx - 2, fy - 2, k, 3, s_th->accent);
-        hline(s_scr, fx - 2, fy - 2, 3, k, s_th->accent);
-        hline(s_scr, fx + fs - k + 2, fy + fs - 1, k, 3, s_th->accent);
-        hline(s_scr, fx + fs - 1, fy + fs - k + 2, 3, k, s_th->accent);
-    }
-
-    // 頭像：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
+    // 人物（滿版）：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
     lv_obj_t *face = lv_image_create(s_scr);
     s_face = face;
     s_sway_step = -1;
     lv_image_set_src(face, &avatar_base);
-    lv_obj_align(face, LV_ALIGN_TOP_MID, 0, AVATAR_Y);
+    s_face_x = 0;
+    lv_obj_set_pos(face, s_face_x, 0);
     s_eyes = lv_image_create(face);
     lv_image_set_src(s_eyes, &avatar_eyes_open);
     lv_obj_set_pos(s_eyes, avatar_eyes_xy[0], avatar_eyes_xy[1]);
     s_mouth = lv_image_create(face);
     lv_image_set_src(s_mouth, &avatar_mouth_closed);
     lv_obj_set_pos(s_mouth, avatar_mouth_xy[0], avatar_mouth_xy[1]);
-    s_face_x = (240 - AVATAR_SIZE) / 2;
-    lv_obj_align(face, LV_ALIGN_TOP_LEFT, s_face_x, AVATAR_Y);   // 改成絕對位置，抖動時好算
     for (int i = 0; i < GLITCH_BARS; i++) {
         s_glitch[i] = lv_obj_create(s_scr);
         lv_obj_remove_style_all(s_glitch[i]);
@@ -432,27 +435,75 @@ void chat_ui_show_main(void)
         lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
     }
     s_glitch_left = 0;
-    s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
-    // 狀態字
+    // 頂列：Wi-Fi（左）、音量（中）、電量（右），底下墊一條半透明暗條才看得清楚
+    lv_obj_t *bar = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, SCR_W, 22);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_60, 0);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    s_wifi = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_set_pos(s_wifi, 10, 4);
+    s_volume = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_align(s_volume, LV_ALIGN_TOP_MID, 0, 4);
+    s_battery = label(s_scr, &s_font_en, COL_DIM);
+    lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -10, 4);
+
+    // 狀態字：對話框上方，半透明暗底
     s_status = label(s_scr, &s_font, COL_INK);
-    lv_obj_set_width(s_status, 220);
+    lv_obj_set_width(s_status, BOX_W);
     lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, AVATAR_Y + AVATAR_SIZE + 4);
+    lv_obj_set_style_bg_color(s_status, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_status, LV_OPA_70, 0);
+    lv_obj_set_style_pad_ver(s_status, 2, 0);
+    lv_obj_set_pos(s_status, BOX_X, STATUS_Y);
 
-    // 回答卡
+    // 對話框：半透明暗底＋霓虹細框
     lv_obj_t *card = lv_obj_create(s_scr);
     s_card = card;
-    lv_obj_set_size(card, 224, CARD_H);
-    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, CARD_Y);
-    style_card(card);
-    lv_obj_set_style_pad_all(card, 10, 0);
+    lv_obj_set_size(card, BOX_W, BOX_H);
+    lv_obj_set_pos(card, BOX_X, BOX_Y);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_80, 0);
+    lv_obj_set_style_radius(card, s_th->radius ? 8 : 0, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(s_th->frame ? s_th->frame : s_th->title), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(card, BOX_PAD, 0);
     lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
     s_answer = label(card, &s_font, COL_INK);
-    lv_obj_set_width(s_answer, 200);
+    lv_obj_set_width(s_answer, BOX_W - 2 * BOX_PAD - 2);
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_answer, 4, 0);
     lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。");
+    if (s_th->cyber) {   // 四角黃色小角標
+        const int k = 10;
+        hline(s_scr, BOX_X - 2, BOX_Y + BOX_H - k + 2, 3, k, s_th->accent);
+        hline(s_scr, BOX_X - 2, BOX_Y + BOX_H - 1, k, 3, s_th->accent);
+        hline(s_scr, BOX_X + BOX_W - k + 2, BOX_Y + BOX_H - 1, k, 3, s_th->accent);
+        hline(s_scr, BOX_X + BOX_W - 1, BOX_Y + BOX_H - k + 2, 3, k, s_th->accent);
+    }
+
+    // 名字標籤：壓在對話框左上角的框線上
+    lv_obj_t *tab = label(s_scr, &s_font_en, s_th->sel_ink);
+    lv_label_set_text(tab, NAME_TEXT);
+    lv_obj_set_style_bg_color(tab, lv_color_hex(s_th->cyber ? s_th->accent : s_th->title), 0);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(tab, 6, 0);
+    lv_obj_set_style_pad_ver(tab, 1, 0);
+    lv_obj_set_style_radius(tab, s_th->radius ? 4 : 0, 0);
+    lv_obj_set_pos(tab, BOX_X + 8, BOX_Y - 9);
+
+    // 右下角 ▼（一頁顯示完才閃）
+    s_arrow = label(s_scr, &s_font, s_th->cyber ? s_th->accent : s_th->title);
+    lv_label_set_text(s_arrow, "\xE2\x96\xBC");   // ▼
+    lv_obj_set_pos(s_arrow, BOX_X + BOX_W - 18, BOX_Y + BOX_H - 18);
+    lv_obj_add_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
+    s_page_done = true;
+    s_arrow_tick = 0;
+
+    s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
     refresh_topbar();
     lv_label_set_text(s_status, "");

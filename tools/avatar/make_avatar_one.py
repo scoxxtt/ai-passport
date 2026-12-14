@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""用「一張」頭像圖產生工牌滿版人物的全部圖（基本、閉眼、嘴微張、嘴張大、瞇眼笑、晃頭）。
+
+用法：python3 tools/avatar/make_avatar_one.py 頭像.png [預覽.png]
+輸出：assets/avatar/avatar_img.c（變數名稱和 make_avatar.py 一樣，畫面程式不用改讀法）
+
+* 人物佔滿整個 240×320 螢幕，下半部會被 AVG 風格的對話框蓋住，所以臉放在上半部。
+* 其他表情不用另外準備，由程式在原圖上畫出來：把眼睛塗成皮膚（閉眼）、畫 ∩ 形笑眼
+  （瞇眼笑）、畫張嘴。座標是照 avatar-v3（1024×1024、黑底）量的，換別張圖要重量。
+* 黑色背景換成介面底色；圖的下緣漸漸變暗，不會有一條切線。
+* 全部共用一組 48 色調色盤（像素感），再加上原本的電子螢幕掃描線。
+"""
+import sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+from make_avatar import crt, emit   # 掃描線效果、輸出 LVGL 圖
+
+W, H = 240, 320                 # 螢幕大小
+UI_BG = (0x05, 0x06, 0x0A)      # 賽博主題底色
+SKIN = (252, 216, 189)
+INK = (24, 16, 28)
+COLORS = 48
+CANVAS_H = 1320                 # 原圖下面補底色，讓 3:4 的裁切放得下
+CROP = (62, 80, 900)            # 在畫布上取的範圍：左、上、寬（高 = 寬 × 4/3）
+PIVOT = (512, 760)              # 晃頭支點：下巴下方的脖子
+TILTS = (-6, -3, 3, 6)
+OUT = "assets/avatar/avatar_img.c"
+
+
+def canvas(src):
+    """原圖放在 1024×CANVAS_H 的底色畫布上；黑背景換成底色；下緣淡出。"""
+    a = np.asarray(src.convert("RGB").resize((1024, 1024), Image.LANCZOS)).astype(np.float32)
+    dark = Image.fromarray(((a.max(2) < 40) * 255).astype(np.uint8))
+    for seed in ((0, 0), (1023, 0), (0, 1023), (1023, 1023)):
+        if dark.getpixel(seed) == 255:
+            ImageDraw.floodfill(dark, seed, 128)
+    a[np.asarray(dark) == 128] = UI_BG
+    k = np.clip((1024 - np.arange(1024)) / 140.0, 0, 1)[:, None, None]   # 最下面 140px 淡出
+    a = a * k + np.array(UI_BG, np.float32) * (1 - k)
+    c = np.zeros((CANVAS_H, 1024, 3), np.float32) + np.array(UI_BG, np.float32)
+    c[:1024] = a
+    return Image.fromarray(c.astype(np.uint8))
+
+
+# ---- 表情（原圖座標）----
+EYE_OPEN_L = [(322, 512), (360, 511), (420, 510), (478, 508), (484, 530), (462, 554), (420, 568),
+              (370, 568), (330, 558), (314, 535)]
+EYE_OPEN_R = [(584, 499), (640, 498), (700, 497), (730, 501), (724, 526), (702, 548), (650, 552),
+              (604, 548), (584, 526)]
+EYE_ALL_L = [(286, 497), (330, 492), (400, 490), (470, 486), (488, 496), (488, 530), (464, 556),
+             (420, 570), (370, 570), (328, 560), (300, 530)]
+EYE_ALL_R = [(578, 488), (640, 482), (700, 479), (738, 484), (740, 505), (726, 530), (704, 550),
+             (650, 554), (602, 550), (580, 528)]
+MOUTH_AREA = (498, 648, 562, 674)
+
+
+def arc(d, x0, x1, y_end, y_mid, width):
+    pts = [(x0 + (x1 - x0) * t, y_end + (y_mid - y_end) * (1 - (2 * t - 1) ** 2))
+           for t in (i / 40 for i in range(41))]
+    d.line(pts, fill=INK, width=width, joint="curve")
+
+
+def blink(im):
+    im = im.copy()
+    d = ImageDraw.Draw(im)
+    d.polygon(EYE_OPEN_L, fill=SKIN)
+    d.polygon(EYE_OPEN_R, fill=SKIN)
+    return im
+
+
+def squint(im):
+    im = im.copy()
+    d = ImageDraw.Draw(im)
+    d.polygon(EYE_ALL_L, fill=SKIN)
+    d.polygon(EYE_ALL_R, fill=SKIN)
+    arc(d, 318, 482, 550, 512, 12)      # ∩ 形笑眼
+    arc(d, 588, 734, 534, 498, 12)
+    d.line([(320, 550), (300, 541)], fill=INK, width=8)
+    d.line([(732, 534), (752, 522)], fill=INK, width=8)
+    d.rectangle(MOUTH_AREA, fill=SKIN)
+    arc(d, 498, 562, 655, 674, 8)       # 微笑
+    return im
+
+
+def mouth(im, h):
+    im = im.copy()
+    d = ImageDraw.Draw(im)
+    d.rectangle(MOUTH_AREA, fill=SKIN)
+    cx, cy = 530, 664
+    w = 22 if h < 12 else 26
+    d.ellipse((cx - w, cy - h, cx + w, cy + h), fill=(120, 36, 58), outline=INK, width=6)
+    if h >= 12:
+        d.ellipse((cx - 14, cy + h - 16, cx + 14, cy + h - 3), fill=(232, 112, 124))
+    return im
+
+
+def tilt(im, angle):
+    rot = im.rotate(angle, resample=Image.BICUBIC, center=PIVOT, fillcolor=UI_BG)
+    yy, xx = np.mgrid[0:CANVAS_H, 0:1024]
+    head = (yy < 745) | ((np.abs(xx - PIVOT[0]) > 160) & (yy < 835))
+    mask = Image.fromarray((head * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(8))
+    return Image.composite(rot, im, mask)
+
+
+def bbox(diff, pad=2):
+    ys, xs = np.where(diff)
+    return (int(max(0, xs.min() - pad)), int(max(0, ys.min() - pad)),
+            int(min(W, xs.max() + pad + 1)), int(min(H, ys.max() + pad + 1)))
+
+
+def small(im):
+    x, y, w = CROP
+    return im.crop((x, y, x + w, y + w * H // W)).resize((W, H), Image.LANCZOS)
+
+
+def make(src_path, preview=None):
+    base_c = canvas(Image.open(src_path))
+    v = {"base": base_c, "blink": blink(base_c), "half": mouth(base_c, 10), "open": mouth(base_c, 20),
+         "squint": squint(base_c)}
+    pal = small(v["base"]).quantize(COLORS, method=Image.Quantize.MEDIANCUT)
+
+    def pix(im):
+        q = small(im).quantize(palette=pal, dither=Image.Dither.NONE).convert("RGB")
+        return crt(np.asarray(q))
+
+    base, blk, half, opn = (pix(v[k]) for k in ("base", "blink", "half", "open"))
+    idle = [pix(v["squint"])] + [pix(tilt(v["squint"], a)) for a in TILTS]
+
+    eye_diff = np.abs(blk - base).sum(2) > 30
+    eyes = bbox(eye_diff)
+    md = (np.abs(half - base).sum(2) > 30) | (np.abs(opn - base).sum(2) > 30)
+    md[: eyes[3]] = False
+    mouth_box = bbox(md)
+
+    with open(OUT, "w") as f:
+        f.write("// 由 tools/avatar/make_avatar_one.py 產生，請勿手改。\n#include \"lvgl.h\"\n\n")
+        emit(f, "avatar_base", base)
+        x0, y0, x1, y1 = eyes
+        emit(f, "avatar_eyes_closed", blk[y0:y1, x0:x1])
+        emit(f, "avatar_eyes_open", base[y0:y1, x0:x1])
+        mx0, my0, mx1, my1 = mouth_box
+        emit(f, "avatar_mouth_half", half[my0:my1, mx0:mx1])
+        emit(f, "avatar_mouth_open", opn[my0:my1, mx0:mx1])
+        emit(f, "avatar_mouth_closed", base[my0:my1, mx0:mx1])
+        f.write(f"const int avatar_eyes_xy[2] = {{ {x0}, {y0} }};\n")
+        f.write(f"const int avatar_mouth_xy[2] = {{ {mx0}, {my0} }};\n")
+        f.write("const uint32_t avatar_bg_rgb = 0x%02X%02X%02X;\n" % UI_BG)
+        f.write(f"const int avatar_w = {W}, avatar_h = {H};\n\n")
+        names = []
+        for i, fr in enumerate(idle):
+            emit(f, f"avatar_idle_{i}", fr)
+            names.append(f"&avatar_idle_{i}")
+        f.write("const lv_image_dsc_t *const avatar_idle[] = { " + ", ".join(names) + " };\n")
+        f.write(f"const int avatar_idle_count = {len(names)};\n")
+        f.write(f"const int avatar_idle_angles[] = {{ 0, {', '.join(str(a) for a in TILTS)} }};\n")
+    print("eyes", eyes, "mouth", mouth_box)
+
+    if preview:
+        frames = [base, blk, half, opn] + idle
+        s = 2
+        sheet = Image.new("RGB", ((W * s + 12) * len(frames) + 12, H * s + 24), (40, 40, 48))
+        for i, fr in enumerate(frames):
+            im = Image.fromarray(np.clip(fr, 0, 255).astype(np.uint8)).resize((W * s, H * s), Image.NEAREST)
+            sheet.paste(im, (12 + i * (W * s + 12), 12))
+        sheet.save(preview)
+
+
+if __name__ == "__main__":
+    make(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
