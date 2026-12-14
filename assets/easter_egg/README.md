@@ -8,7 +8,8 @@ filename order, 0.3 s each. With no images here the badge uses the built-in plac
 
 `order.txt` (optional): image numbers in play order; the part after `|` repeats until any
 button is pressed. Example: `1234|45` plays 1 2 3 4, then 4 5 4 5 ... An optional line
-`ms=300` sets the time per image in milliseconds.
+`ms=300` sets the time per image in milliseconds. An optional line `fx=scan` adds a cyan
+scanline overlay while the images play (off by default).
 
 ## Adding images on the GitHub website
 

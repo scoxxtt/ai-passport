@@ -42,6 +42,8 @@ extern const int8_t avatar_egg_seq[];               // 播放順序（order.txt�
 extern const int avatar_egg_seq_len;
 extern const int avatar_egg_loop_from;              // 從第幾步開始一直重複到按鍵（-1 = 播一次）
 extern const int avatar_egg_ms;                     // 每張停幾毫秒
+extern const int avatar_w, avatar_h;
+extern const int avatar_egg_fx;                     // 1 = 播的時候疊青色掃描線（order.txt 寫 fx=scan）
 
 // ---- 主題 ----
 // 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
@@ -276,6 +278,7 @@ static lv_obj_t *detach_screen(void)
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     s_glyph = s_cursor = s_scan = s_dlg = s_head = NULL;
+    s_egg_fx = s_egg_bar = NULL;
     s_sway = NULL;
     s_batt_icon = s_batt_fill = NULL;
     for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
@@ -350,6 +353,9 @@ static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情替�
 static int s_egg_i = -1;          // 使用者彩蛋圖播到第幾步（-1 = 沒在播）
 static int s_egg_left;            // 這一步還要停幾格
 static volatile bool s_any_key;   // 有按任何鍵：停掉一直循環的彩蛋
+static lv_obj_t *s_egg_fx;        // 彩蛋掃描線特效（疊在人物上面的淡青色橫線，不動到人物圖）
+static lv_obj_t *s_egg_bar;       // 特效裡往下掃的那條亮線
+static int s_egg_bar_y;
 static volatile bool s_egg;       // 按了上下鍵組合（按鍵 task 寫，畫面 timer 讀）
 static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
@@ -382,12 +388,25 @@ static bool dlg_hidden(void);
 static void type_tick(void);
 
 // 回傳 true 表示這格由待機動作接手（不做眨眼、對嘴）
+// 彩蛋掃描線特效：開關，和每格把亮線往下移 4px（只重畫那兩條細線）
+static void egg_fx(bool on)
+{
+    if (!s_egg_fx) return;
+    if (!on) {
+        if (!lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+    s_egg_bar_y = (s_egg_bar_y + 4) % avatar_h;
+    lv_obj_set_y(s_egg_bar, s_egg_bar_y);
+}
+
 static bool sway_tick(void)
 {
     bool calm = s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE;
     if (s_any_key) {   // 按了任何鍵：彩蛋停下來回到正面
         s_any_key = false;
-        if (s_egg_i >= 0) { s_egg_i = -1; sway_show(-1); }
+        if (s_egg_i >= 0) { s_egg_i = -1; egg_fx(false); sway_show(-1); }
     }
     if (s_egg) {   // 隱藏表情：只在待機時做；對話框開著就先收起來
         s_egg = false;
@@ -409,6 +428,7 @@ static bool sway_tick(void)
             }
         }
     }
+    egg_fx(s_egg_i >= 0 && avatar_egg_fx && calm && dlg_hidden());
     if (s_egg_i >= 0) {
         if (!calm || !dlg_hidden()) {   // 開始錄音、叫出對話框：停掉
             s_egg_i = -1;
@@ -418,6 +438,7 @@ static bool sway_tick(void)
                 if (s_egg_i >= avatar_egg_seq_len) {
                     if (avatar_egg_loop_from < 0) {   // 播完一次：回到待機
                         s_egg_i = -1;
+                        egg_fx(false);
                         sway_show(-1);
                         s_sway_wait = 35 + (int)lv_rand(0, 30);
                         return false;
@@ -809,6 +830,27 @@ void chat_ui_show_main(void)
         s_head = lv_image_create(face);
         lv_image_set_src(s_head, avatar_head[0]);
         lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (avatar_egg_count > 0 && avatar_egg_fx) {   // 彩蛋掃描線：每 12px 一條很淡的青線＋一條往下掃的亮線，平常藏著
+        s_egg_fx = lv_obj_create(s_scr);
+        lv_obj_remove_style_all(s_egg_fx);
+        lv_obj_set_size(s_egg_fx, avatar_w, avatar_h);
+        lv_obj_set_pos(s_egg_fx, 0, TOP_H);
+        lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        for (int y = 6; y < avatar_h; y += 12) {
+            lv_obj_t *l = lv_obj_create(s_egg_fx);
+            lv_obj_remove_style_all(l);
+            lv_obj_set_size(l, avatar_w, 1);
+            lv_obj_set_pos(l, 0, y);
+            lv_obj_set_style_bg_color(l, lv_color_hex(COL_SPEAK), 0);
+            lv_obj_set_style_bg_opa(l, LV_OPA_10, 0);
+        }
+        s_egg_bar = lv_obj_create(s_egg_fx);
+        lv_obj_remove_style_all(s_egg_bar);
+        lv_obj_set_size(s_egg_bar, avatar_w, 2);
+        lv_obj_set_style_bg_color(s_egg_bar, lv_color_hex(COL_SPEAK), 0);
+        lv_obj_set_style_bg_opa(s_egg_bar, LV_OPA_40, 0);
+        lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
     }
     for (int i = 0; i < GLITCH_BARS; i++) {
         s_glitch[i] = lv_obj_create(s_scr);

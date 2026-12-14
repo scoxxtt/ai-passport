@@ -7,3 +7,4 @@ const int8_t avatar_egg_seq[] = { 0 };
 const int avatar_egg_seq_len = 0;
 const int avatar_egg_loop_from = -1;
 const int avatar_egg_ms = 300;
+const int avatar_egg_fx = 0;

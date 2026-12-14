@@ -11,7 +11,7 @@
 * 播放順序寫在同一個資料夾的 order.txt（可以不放）：
     用數字寫第幾張，例如 12321；「|」後面那段會一直重複，直到按任何一個鍵。
     例如 1234|45 = 1 2 3 4 之後 4 5 4 5 4 5… 一直循環。
-    另外可以寫一行 ms=300 改每張停多久（毫秒，預設 300）。
+    另外可以寫一行 ms=300 改每張停多久（毫秒，預設 300）；寫 fx=scan 會在播的時候疊上青色掃描線。
     沒有 order.txt：照檔名順序播一次。
 * 資料夾裡沒有圖：輸出 0 張，工牌繼續用原本的替身表情。
 * 推到 gemini-chat 分支時，GitHub Actions 編譯前會自動跑這支程式。
@@ -34,12 +34,16 @@ DEFAULT_MS = 300
 
 
 def read_order(folder, count):
-    """讀 order.txt：回傳（播放順序[從 0 算], 從第幾步開始循環[-1 = 不循環], 每張毫秒）。"""
-    seq, loop, ms = list(range(count)), -1, DEFAULT_MS
+    """讀 order.txt：回傳（播放順序[從 0 算], 從第幾步開始循環[-1 = 不循環], 每張毫秒, 特效）。"""
+    seq, loop, ms, fx = list(range(count)), -1, DEFAULT_MS, 0
     path = os.path.join(folder, "order.txt")
     if count == 0 or not os.path.isfile(path):
-        return seq, loop, ms
+        return seq, loop, ms, fx
     text = open(path, encoding="utf-8-sig", errors="replace").read()
+    m = re.search(r"fx\s*[=:：]\s*scan", text, re.I)
+    if m:
+        fx = 1
+        text = text[:m.start()] + text[m.end():]
     m = re.search(r"ms\s*[=:：]?\s*(\d+)", text, re.I)
     if m:
         ms = max(60, min(5000, int(m.group(1))))
@@ -59,10 +63,10 @@ def read_order(folder, count):
         seq = seq[:MAX_STEPS]
     if not seq:
         print("注意：order.txt 裡沒有可用的數字，改成照檔名順序播一次")
-        return list(range(count)), -1, ms
+        return list(range(count)), -1, ms, fx
     if loop >= len(seq):
         loop = -1   # 「|」後面沒東西：不循環
-    return seq, loop, ms
+    return seq, loop, ms, fx
 
 
 def frame_files(folder):
@@ -121,17 +125,18 @@ def main():
         else:
             f.write("const lv_image_dsc_t *const avatar_egg[1] = { 0 };\n")
         f.write(f"const int avatar_egg_count = {len(names)};\n")
-        seq, loop, ms = read_order(folder, len(frames))
+        seq, loop, ms, fx = read_order(folder, len(frames))
         f.write("const int8_t avatar_egg_seq[] = { " + (", ".join(str(i) for i in seq) or "0") + " };\n")
         f.write(f"const int avatar_egg_seq_len = {len(seq)};\n")
         f.write(f"const int avatar_egg_loop_from = {loop};\n")
         f.write(f"const int avatar_egg_ms = {ms};\n")
+        f.write(f"const int avatar_egg_fx = {fx};\n")
     os.replace(tmp, out)
     print(f"彩蛋表情：{len(frames)} 張 → {out}" + ("（沒有圖，用原本的替身表情）" if not frames else ""))
     if frames:
         print("播放順序：", "".join(str(i + 1) for i in seq[:loop] if loop >= 0) if loop >= 0 else "".join(str(i + 1) for i in seq),
               ("，接著一直重複 " + "".join(str(i + 1) for i in seq[loop:]) + " 直到按鍵") if loop >= 0 else "（播一次）",
-              f"，每張 {ms} 毫秒")
+              f"，每張 {ms} 毫秒" + ("，加掃描線" if fx else ""))
 
 
 if __name__ == "__main__":
