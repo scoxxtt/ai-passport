@@ -3,11 +3,14 @@
 
 用法：python3 tools/avatar/make_avatar_one.py 頭像.png [預覽.png]
       [--blink 閉眼.png] [--half 嘴微張.png] [--open 嘴張大.png] [--squint 瞇眼笑.png]
+      [--head 轉頭A 轉頭B 噘嘴 小泡泡 大泡泡 泡泡破]
 輸出：assets/avatar/avatar_img.c（變數名稱和 make_avatar.py 一樣，畫面程式不用改讀法）
 
 * 人物佔滿整個 240×320 螢幕，下半部會被 AVG 風格的對話框蓋住，所以臉放在上半部。
 * 有用 --blink 等參數給「同一張圖改出來的表情圖」時，就用那張：先對齊原圖，
   只取跟原圖不一樣的臉部那一塊（眼睛、嘴巴、臉頰）貼回原圖，其他地方保持原圖，畫面不會抖。
+* --head 給的是待機動作圖（轉頭、吹泡泡糖），整顆頭會變：用肩膀對齊原圖，只取脖子以上
+  貼回原圖（身體固定），再只存頭部有變的那一塊（avatar_head_*），省空間、畫面也只重畫那塊。
 * 沒給的表情由程式在原圖上畫出來：把眼睛塗成皮膚（閉眼）、畫 ∩ 形笑眼
   （瞇眼笑）、畫張嘴。座標是照 avatar-v3（1024×1024、黑底）量的，換別張圖要重量。
 * 黑色背景換成介面底色；圖的下緣漸漸變暗，不會有一條切線。
@@ -101,14 +104,15 @@ def mouth(im, h):
 FACE_BOX = (250, 430, 800, 730)   # 表情圖只在這個範圍內取差異（眼睛、臉頰、嘴巴）
 
 
-def best_shift(src, ref, r=6):
-    """用頭髮那一區找表情圖相對原圖的位移（AI 改圖有時會整張偏幾個像素）。"""
-    a = np.asarray(src.convert("L"), np.float32)[100:420, 150:870]
+def best_shift(src, ref, r=6, rows=(100, 420)):
+    """找表情圖相對原圖的位移（AI 改圖有時會整張偏幾個像素）。預設用頭髮那一區，轉頭圖用肩膀。"""
+    y0, y1 = rows
+    a = np.asarray(src.convert("L"), np.float32)[y0:y1, 150:870]
     b = np.asarray(ref.convert("L"), np.float32)
     best = (1e9, 0, 0)
     for dy in range(-r, r + 1):
         for dx in range(-r, r + 1):
-            e = np.abs(a - b[100 - dy:420 - dy, 150 - dx:870 - dx]).mean()
+            e = np.abs(a - b[y0 - dy:y1 - dy, 150 - dx:870 - dx]).mean()
             if e < best[0]:
                 best = (e, dx, dy)
     return best[1], best[2]
@@ -132,12 +136,26 @@ def from_frame(base_c, path):
     return Image.composite(fr, base_c, m)
 
 
-def tilt(im, angle):
-    rot = im.rotate(angle, resample=Image.BICUBIC, center=PIVOT, fillcolor=UI_BG)
+def head_mask():
+    """脖子以上（含兩側頭髮）＝1，身體＝0，邊緣羽化。"""
     yy, xx = np.mgrid[0:CANVAS_H, 0:1024]
     head = (yy < 745) | ((np.abs(xx - PIVOT[0]) > 160) & (yy < 835))
-    mask = Image.fromarray((head * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(8))
-    return Image.composite(rot, im, mask)
+    return Image.fromarray((head * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(8))
+
+
+def tilt(im, angle):
+    rot = im.rotate(angle, resample=Image.BICUBIC, center=PIVOT, fillcolor=UI_BG)
+    return Image.composite(rot, im, head_mask())
+
+
+def from_head_frame(base_c, path):
+    """待機動作圖：用肩膀對齊原圖，脖子以上用新圖、身體用原圖。"""
+    fr = canvas(Image.open(path))
+    dx, dy = best_shift(fr, base_c, rows=(800, 1000))
+    if dx or dy:
+        fr = fr.transform(fr.size, Image.AFFINE, (1, 0, dx, 0, 1, dy), fillcolor=UI_BG)
+    print(f"  {path}: shift ({dx},{dy})")
+    return Image.composite(fr, base_c, head_mask())
 
 
 def bbox(diff, pad=2):
@@ -151,7 +169,7 @@ def small(im):
     return im.crop((x, y, x + w, y + w * H // W)).resize((W, H), Image.LANCZOS)
 
 
-def make(src_path, preview=None, frames=None):
+def make(src_path, preview=None, frames=None, heads=()):
     base_c = canvas(Image.open(src_path))
     v = {"base": base_c, "blink": blink(base_c), "half": mouth(base_c, 10), "open": mouth(base_c, 20),
          "squint": squint(base_c)}
@@ -166,6 +184,12 @@ def make(src_path, preview=None, frames=None):
 
     base, blk, half, opn = (pix(v[k]) for k in ("base", "blink", "half", "open"))
     idle = [pix(v["squint"])] + [pix(tilt(v["squint"], a)) for a in TILTS]
+
+    head = []
+    for path in heads:
+        fr = pix(from_head_frame(base_c, path))
+        hb = bbox(np.abs(fr - base).sum(2) > 40, pad=2)
+        head.append((fr, hb))
 
     eye_diff = np.abs(blk - base).sum(2) > 30
     eyes = bbox(eye_diff)
@@ -193,11 +217,25 @@ def make(src_path, preview=None, frames=None):
             names.append(f"&avatar_idle_{i}")
         f.write("const lv_image_dsc_t *const avatar_idle[] = { " + ", ".join(names) + " };\n")
         f.write(f"const int avatar_idle_count = {len(names)};\n")
-        f.write(f"const int avatar_idle_angles[] = {{ 0, {', '.join(str(a) for a in TILTS)} }};\n")
+        f.write(f"const int avatar_idle_angles[] = {{ 0, {', '.join(str(a) for a in TILTS)} }};\n\n")
+        names, xy = [], []
+        for i, (fr, (x0, y0, x1, y1)) in enumerate(head):
+            emit(f, f"avatar_head_{i}", fr[y0:y1, x0:x1])
+            names.append(f"&avatar_head_{i}")
+            xy.append(f"{{ {x0}, {y0} }}")
+        if names:
+            f.write("const lv_image_dsc_t *const avatar_head[] = { " + ", ".join(names) + " };\n")
+            f.write("const int avatar_head_xy[][2] = { " + ", ".join(xy) + " };\n")
+        else:
+            f.write("const lv_image_dsc_t *const avatar_head[1] = { 0 };\n")
+            f.write("const int avatar_head_xy[1][2] = { { 0, 0 } };\n")
+        f.write(f"const int avatar_head_count = {len(names)};\n")
     print("eyes", eyes, "mouth", mouth_box)
+    for i, (_, hb) in enumerate(head):
+        print(f"head {i} box {hb} = {(hb[2] - hb[0]) * (hb[3] - hb[1]) * 2 // 1024} KB")
 
     if preview:
-        frames = [base, blk, half, opn] + idle
+        frames = [base, blk, half, opn] + idle + [fr for fr, _ in head]
         s = 2
         sheet = Image.new("RGB", ((W * s + 12) * len(frames) + 12, H * s + 24), (40, 40, 48))
         for i, fr in enumerate(frames):
@@ -212,5 +250,6 @@ if __name__ == "__main__":
     ap.add_argument("preview", nargs="?")
     for k in ("blink", "half", "open", "squint"):
         ap.add_argument("--" + k)
+    ap.add_argument("--head", nargs="*", default=[])
     o = ap.parse_args()
-    make(o.src, o.preview, {k: getattr(o, k) for k in ("blink", "half", "open", "squint")})
+    make(o.src, o.preview, {k: getattr(o, k) for k in ("blink", "half", "open", "squint")}, o.head)

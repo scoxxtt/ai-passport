@@ -32,6 +32,9 @@ extern const int avatar_eyes_xy[2];
 extern const int avatar_mouth_xy[2];
 extern const lv_image_dsc_t *const avatar_idle[];   // 待機晃頭：[0] 正面瞇眼笑，[1..4] = -6°, -3°, +3°, +6°
 extern const int avatar_idle_count;
+extern const lv_image_dsc_t *const avatar_head[];   // 待機動作（只換頭部那塊）：轉頭A、轉頭B、噘嘴、小泡泡、大泡泡、泡泡破
+extern const int avatar_head_xy[][2];
+extern const int avatar_head_count;
 
 // ---- 主題 ----
 // 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
@@ -143,7 +146,7 @@ static lv_obj_t *s_answer;
 static lv_obj_t *s_card;
 static lv_obj_t *s_arrow;          // 對話框右下角的 ▼
 static lv_obj_t *s_dlg;            // 對話框整組（狀態字、框、名字、▼），閒置時整組藏起來
-#define DLG_IDLE_TICKS (15000 / 60)  // 閒置 15 秒（face_tick 每 60ms 一次）
+#define DLG_IDLE_TICKS (5000 / 60)   // 回答完閒置 5 秒（face_tick 每 60ms 一次）
 static int s_idle_ticks;
 static volatile bool s_poke;      // 有按鍵：叫回對話框（按鍵 task 寫，畫面 timer 讀）
 static bool s_page_done;           // 這一頁字已經全部顯示（捲完了）
@@ -187,7 +190,8 @@ static lv_obj_t *detach_screen(void)
     s_scr = NULL;
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
-    s_arrow = s_dlg = NULL;
+    s_arrow = s_dlg = s_head = NULL;
+    s_sway = NULL;
     s_batt_icon = s_batt_fill = NULL;
     for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
     s_spk_wave[0] = s_spk_wave[1] = NULL;
@@ -240,23 +244,43 @@ static void apply_state(void)
     lv_obj_set_style_text_color(s_status, lv_color_hex(c), 0);
 }
 
-// ---- 待機晃頭 ----
-// 待機時每隔 6～10 秒：瞇眼笑 → 往左歪 → 回正 → 往右歪 → 回正，然後恢復一般臉。
-// 每一步是（第幾張圖, 停幾格），一格 60ms。開始錄音／說話會立刻中斷。
-typedef struct { uint8_t frame, ticks; } sway_step_t;
-static const sway_step_t SWAY[] = {
-    {0, 3}, {2, 2}, {1, 6}, {2, 2}, {0, 2}, {3, 2}, {4, 6}, {3, 2}, {0, 4},
+// ---- 待機動作 ----
+// 對話框藏起來（待機）時，每隔 4～8 秒隨機做一個動作：
+//   歪頭：瞇眼笑 → 往左歪 → 回正 → 往右歪 → 回正（整張圖）
+//   左右看：轉頭看一邊 → 正面 → 看另一邊 → 正面（只換頭部那塊）
+//   泡泡糖：噘嘴 → 小泡泡 → 大泡泡 → 破掉 → 正面（只換頭部那塊）
+// 每一步是（第幾張圖, 停幾格），一格 60ms。-1 = 原本的臉，0～4 = 整張待機圖，10 以上 = 頭部圖。
+// 開始錄音／說話、按確認鍵叫出對話框會立刻中斷。
+typedef struct { int8_t frame; uint8_t ticks; } sway_step_t;
+static const sway_step_t SWAY_TILT[] = {
+    {0, 3}, {2, 2}, {1, 6}, {2, 2}, {0, 2}, {3, 2}, {4, 6}, {3, 2}, {0, 4}, {-1, 0},
 };
-#define SWAY_STEPS ((int)(sizeof(SWAY) / sizeof(SWAY[0])))
-static int s_sway_step = -1;      // -1 = 沒在晃
+static const sway_step_t SWAY_LOOK[] = {
+    {10, 25}, {-1, 4}, {11, 25}, {-1, 0},
+};
+static const sway_step_t SWAY_BUBBLE[] = {
+    {12, 12}, {13, 12}, {14, 22}, {15, 18}, {-1, 0},
+};
+static const sway_step_t *s_sway;  // 正在做的動作（NULL = 沒在做）
+static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
-static int s_sway_wait = 120;     // 距離下次晃頭幾格
+static int s_sway_wait = 40;      // 距離下次動作幾格
+static lv_obj_t *s_head;          // 頭部圖（疊在人物上面）
 
 static void sway_show(int frame)
 {
-    bool on = frame >= 0;
-    lv_image_set_src(s_face, on ? avatar_idle[frame] : &avatar_base);
-    if (on) {
+    bool full = frame >= 0 && frame < 10;
+    bool head = frame >= 10 && s_head;
+    lv_image_set_src(s_face, full ? avatar_idle[frame] : &avatar_base);
+    if (head) {
+        int i = frame - 10;
+        lv_image_set_src(s_head, avatar_head[i]);
+        lv_obj_set_pos(s_head, avatar_head_xy[i][0], avatar_head_xy[i][1]);
+        lv_obj_remove_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+    } else if (s_head) {
+        lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (full || head) {
         lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -265,31 +289,39 @@ static void sway_show(int frame)
     }
 }
 
-// 回傳 true 表示這格由晃頭動畫接手（不做眨眼、對嘴）
+static bool dlg_hidden(void);
+
+// 回傳 true 表示這格由待機動作接手（不做眨眼、對嘴）
 static bool sway_tick(void)
 {
-    if (avatar_idle_count < 5) return false;
-    if (s_state != CHAT_UI_IDLE) {
-        if (s_sway_step >= 0) { s_sway_step = -1; sway_show(-1); }
-        s_sway_wait = 100 + (int)lv_rand(0, 60);
+    bool ok = (s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && dlg_hidden();
+    if (!ok) {
+        if (s_sway) { s_sway = NULL; sway_show(-1); }
+        s_sway_wait = 35 + (int)lv_rand(0, 30);   // 回到待機 2～4 秒後開始
         return false;
     }
-    if (s_sway_step < 0) {
+    if (!s_sway) {
         if (--s_sway_wait > 0) return false;
+        const sway_step_t *pick[3];
+        int n = 0;
+        if (avatar_idle_count >= 5) pick[n++] = SWAY_TILT;
+        if (avatar_head_count >= 6) { pick[n++] = SWAY_LOOK; pick[n++] = SWAY_BUBBLE; }
+        if (n == 0) { s_sway_wait = 1000; return false; }
+        s_sway = pick[lv_rand(0, n - 1)];
         s_sway_step = 0;
-        s_sway_left = SWAY[0].ticks;
-        sway_show(SWAY[0].frame);
+    } else if (--s_sway_left > 0) {
         return true;
+    } else {
+        s_sway_step++;
     }
-    if (--s_sway_left > 0) return true;
-    if (++s_sway_step >= SWAY_STEPS) {
-        s_sway_step = -1;
-        s_sway_wait = 100 + (int)lv_rand(0, 60);   // 6～10 秒後再晃
-        sway_show(-1);
+    const sway_step_t *st = &s_sway[s_sway_step];
+    sway_show(st->frame);
+    if (st->ticks == 0) {          // 最後一步：回到原本的臉，結束
+        s_sway = NULL;
+        s_sway_wait = 65 + (int)lv_rand(0, 70);   // 4～8 秒後再做下一個
         return false;
     }
-    s_sway_left = SWAY[s_sway_step].ticks;
-    sway_show(SWAY[s_sway_step].frame);
+    s_sway_left = st->ticks;
     return true;
 }
 
@@ -341,7 +373,7 @@ static void dlg_tick(void)
 {
     if (!s_dlg) return;
     if (s_poke) { s_poke = false; s_idle_ticks = 0; }
-    bool idle = s_state == CHAT_UI_IDLE && s_page_done;
+    bool idle = (s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && s_page_done;
     if (!idle) s_idle_ticks = 0;
     else if (s_idle_ticks < DLG_IDLE_TICKS) s_idle_ticks++;
     bool hide = s_idle_ticks >= DLG_IDLE_TICKS;
@@ -349,6 +381,11 @@ static void dlg_tick(void)
         if (hide) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
     }
+}
+
+static bool dlg_hidden(void)
+{
+    return !s_dlg || lv_obj_has_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
 }
 
 void chat_ui_poke(void)
@@ -476,7 +513,6 @@ void chat_ui_show_main(void)
     // 人物（滿版）：基本圖 + 眼睛、嘴巴兩塊可替換的小圖
     lv_obj_t *face = lv_image_create(s_scr);
     s_face = face;
-    s_sway_step = -1;
     lv_image_set_src(face, &avatar_base);
     s_face_x = 0;
     lv_obj_set_pos(face, s_face_x, 0);
@@ -486,6 +522,12 @@ void chat_ui_show_main(void)
     s_mouth = lv_image_create(face);
     lv_image_set_src(s_mouth, &avatar_mouth_closed);
     lv_obj_set_pos(s_mouth, avatar_mouth_xy[0], avatar_mouth_xy[1]);
+    s_head = NULL;
+    if (avatar_head_count > 0) {   // 待機動作的頭部圖，平常藏著
+        s_head = lv_image_create(face);
+        lv_image_set_src(s_head, avatar_head[0]);
+        lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+    }
     for (int i = 0; i < GLITCH_BARS; i++) {
         s_glitch[i] = lv_obj_create(s_scr);
         lv_obj_remove_style_all(s_glitch[i]);
@@ -555,11 +597,12 @@ void chat_ui_show_main(void)
     // 對話框整組放在一個透明容器裡，閒置時一次藏起來（上面的狀態列不在裡面）
     lv_obj_t *dlg = lv_obj_create(s_scr);
     s_dlg = dlg;
-    s_idle_ticks = 0;
+    s_idle_ticks = DLG_IDLE_TICKS;   // 一進來就是待機：對話框先藏著，按確認鍵才出來
     lv_obj_remove_style_all(dlg);
     lv_obj_set_size(dlg, SCR_W, LV_PCT(100));
     lv_obj_set_pos(dlg, 0, 0);
     lv_obj_remove_flag(dlg, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(dlg, LV_OBJ_FLAG_HIDDEN);
 
     // 狀態字：對話框上方，半透明暗底
     s_status = label(dlg, &s_font, COL_INK);
@@ -627,7 +670,6 @@ void chat_ui_set_state(chat_ui_state_t state, const char *status)
 {
     if (!bsp_lvgl_lock(500)) return;
     s_state = state;
-    s_idle_ticks = 0;
     if (s_status && status) lv_label_set_text(s_status, status);
     apply_state();
     bsp_lvgl_unlock();

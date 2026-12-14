@@ -21,7 +21,7 @@ void chat_ui_set_answer(const char *text);
 void chat_ui_set_seconds(int seconds);
 void chat_ui_set_volume(int percent);
 void chat_ui_set_wifi(bool connected);
-void chat_ui_poke(void);                       // 有按鍵：閒置藏起來的對話框叫回來（不拿鎖）
+void chat_ui_poke(void);                       // 按確認鍵：叫出藏起來的對話框（不拿鎖）
 void chat_ui_set_rssi(int rssi);                   // Wi-Fi 訊號強度（dBm），決定亮幾格
 void chat_ui_set_level(int level);                 // 播放音量 0～100，給嘴巴動畫（不拿鎖，可在任何 task 呼叫）
 void chat_ui_set_battery(int soc, bool charging);  // soc < 0 表示讀不到
