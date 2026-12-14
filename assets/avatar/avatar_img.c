@@ -66822,3 +66822,4 @@ const lv_image_dsc_t avatar_head_5 = {
 const lv_image_dsc_t *const avatar_head[] = { &avatar_head_0, &avatar_head_1, &avatar_head_2, &avatar_head_3, &avatar_head_4, &avatar_head_5 };
 const int avatar_head_xy[][2] = { { 0, 0 }, { 0, 0 }, { 0, 1 }, { 0, 1 }, { 0, 1 }, { 0, 1 } };
 const int avatar_head_count = 6;
+const int avatar_egg_head = 5;

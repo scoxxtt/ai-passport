@@ -38,7 +38,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.19"
+#define FW_VERSION        "0.0.20"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -54,6 +54,7 @@ typedef enum {
     EV_MENU_OK,
     EV_SCREEN_OFF,
     EV_WARM,          // 螢幕剛被叫醒：馬上預熱連線（app task 收到就會跑 bg_check）
+    EV_EGG,           // 上下鍵一起按：隱藏表情
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -71,6 +72,7 @@ static volatile bool s_busy;
 static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
 static volatile bool s_up_held;
+static volatile bool s_combo;        // 上下鍵一起按住中（隱藏表情）：取消音量、長按功能
 static volatile bool s_menu_open;
 static volatile bool s_in_setup_ui;
 static volatile bool s_going_to_sleep;
@@ -119,6 +121,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         if (ev == BSP_BTN_PRESS) s_up_held = true;
         else if (ev == BSP_BTN_RELEASE) s_up_held = false;
     }
+    if (!s_up_held && !s_down_held) s_combo = false;
     if (ev == BSP_BTN_PRESS) {
         bool was_off = s_screen == SCR_OFF;
         touch_activity();
@@ -168,6 +171,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         return;
     }
     if (ev == BSP_BTN_PRESS && !s_in_setup_ui) {
+        if (s_up_held && s_down_held) {   // 第二個鍵按下時另一個還按著：隱藏表情，這一下不調音量
+            if (!s_combo) { s_combo = true; send_ev(EV_EGG); }
+            return;
+        }
         vol_event_t v = btn == BSP_BTN_UP ? VOL_UP : VOL_DOWN;
         if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
     }
@@ -211,15 +218,20 @@ static void volume_task(void *arg)
     vol_event_t e;
     for (;;) {
         if (xQueueReceive(s_vol_queue, &e, portMAX_DELAY) != pdTRUE) continue;
+        int before = s_volume;
         volume_apply(e == VOL_UP ? 10 : -10);
+        int delta = s_volume - before;
 
         // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 關螢幕待命（剛剛調的音量還原）
+        // 按著的時候另一個鍵也按下去（隱藏表情）→ 音量還原、不做長按功能
         if (!s_busy) {
             volatile bool *held = e == VOL_DOWN ? &s_down_held : &s_up_held;
             int ms = 0;
-            while (*held && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
-            if (ms >= MENU_HOLD_MS && *held && !s_busy) {
-                volume_apply(e == VOL_DOWN ? +10 : -10);
+            while (*held && !s_combo && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
+            if (s_combo) {
+                if (delta) volume_apply(-delta);
+            } else if (ms >= MENU_HOLD_MS && *held && !s_busy) {
+                if (delta) volume_apply(-delta);
                 send_ev(e == VOL_DOWN ? EV_MENU_OPEN : EV_SCREEN_OFF);
             }
         }
@@ -650,6 +662,9 @@ static void app_task(void *arg)
                 break;
             case EV_WARM:
                 break;   // 下面的 bg_check 會處理
+            case EV_EGG:
+                if (!s_menu_open && !s_busy) chat_ui_easter_egg();
+                break;
             }
         }
         power_check();

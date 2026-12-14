@@ -35,6 +35,7 @@ extern const int avatar_idle_count;
 extern const lv_image_dsc_t *const avatar_head[];   // 待機動作（只換頭部那塊）：轉頭A、轉頭B、噘嘴、小泡泡、大泡泡、泡泡破
 extern const int avatar_head_xy[][2];
 extern const int avatar_head_count;
+extern const int avatar_egg_head;                   // 隱藏表情用哪一張頭部圖（-1 = 沒有）
 
 // ---- 主題 ----
 // 賽博：近黑底，主色螢光黃、副色青藍、警示粉紅；直角、細線框、左側色條。
@@ -332,6 +333,8 @@ static const sway_step_t SWAY_LOOK[] = {
 static const sway_step_t SWAY_BUBBLE[] = {
     {12, 12}, {13, 12}, {14, 22}, {15, 18}, {-1, 0},
 };
+static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情：停約 3 秒（第一格開機時填入）
+static volatile bool s_egg;       // 按了上下鍵組合（按鍵 task 寫，畫面 timer 讀）
 static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
 static int s_sway_wait = 40;      // 距離下次動作幾格
@@ -363,7 +366,21 @@ static bool dlg_hidden(void);
 // 回傳 true 表示這格由待機動作接手（不做眨眼、對嘴）
 static bool sway_tick(void)
 {
-    bool ok = (s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && dlg_hidden();
+    bool calm = s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE;
+    if (s_egg) {   // 隱藏表情：對話中不做；對話框開著就先收起來
+        s_egg = false;
+        if (calm && avatar_egg_head >= 0) {
+            s_idle_ticks = DLG_IDLE_TICKS;
+            if (s_dlg) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+            s_egg_steps[0].frame = (int8_t)(10 + avatar_egg_head);
+            s_sway = s_egg_steps;
+            s_sway_step = 0;
+            sway_show(s_egg_steps[0].frame);
+            s_sway_left = s_egg_steps[0].ticks;
+            return true;
+        }
+    }
+    bool ok = calm && dlg_hidden();
     if (!ok) {
         if (s_sway) { s_sway = NULL; sway_show(-1); }
         s_sway_wait = 35 + (int)lv_rand(0, 30);   // 回到待機 2～4 秒後開始
@@ -457,6 +474,11 @@ static void dlg_tick(void)
 static bool dlg_hidden(void)
 {
     return !s_dlg || lv_obj_has_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+}
+
+void chat_ui_easter_egg(void)
+{
+    s_egg = true;
 }
 
 void chat_ui_poke(void)

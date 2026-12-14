@@ -3,7 +3,7 @@
 
 用法：python3 tools/avatar/make_avatar_one.py 頭像.png [預覽.png]
       [--blink 閉眼.png] [--half 嘴微張.png] [--open 嘴張大.png] [--squint 瞇眼笑.png]
-      [--head 轉頭A 轉頭B 噘嘴 小泡泡 大泡泡 泡泡破]
+      [--head 轉頭A 轉頭B 噘嘴 小泡泡 大泡泡 泡泡破] [--egg 隱藏表情.png]
 輸出：assets/avatar/avatar_img.c（變數名稱和 make_avatar.py 一樣，畫面程式不用改讀法）
 
 * 人物佔滿狀態列以下的 240×298，頭髮左右不切到；AVG 對話框只蓋到下巴以下。
@@ -169,7 +169,7 @@ def small(im):
     return im.crop((x, y, x + w, y + w * H // W)).resize((W, H), Image.LANCZOS)
 
 
-def make(src_path, preview=None, frames=None, heads=()):
+def make(src_path, preview=None, frames=None, heads=(), egg=None):
     base_c = canvas(Image.open(src_path))
     v = {"base": base_c, "blink": blink(base_c), "half": mouth(base_c, 10), "open": mouth(base_c, 20),
          "squint": squint(base_c)}
@@ -186,6 +186,7 @@ def make(src_path, preview=None, frames=None, heads=()):
     idle = [pix(v["squint"])] + [pix(tilt(v["squint"], a)) for a in TILTS]
 
     head = []
+    heads = list(heads) + ([egg] if egg else [])
     for path in heads:
         fr = pix(from_head_frame(base_c, path))
         hb = bbox(np.abs(fr - base).sum(2) > 40, pad=2)
@@ -230,6 +231,9 @@ def make(src_path, preview=None, frames=None, heads=()):
             f.write("const lv_image_dsc_t *const avatar_head[1] = { 0 };\n")
             f.write("const int avatar_head_xy[1][2] = { { 0, 0 } };\n")
         f.write(f"const int avatar_head_count = {len(names)};\n")
+        # 上下鍵隱藏表情：有 --egg 用那張；沒有就先借「泡泡破掉」那張
+        egg_i = len(names) - 1 if egg else (5 if len(names) >= 6 else -1)
+        f.write(f"const int avatar_egg_head = {egg_i};\n")
     print("eyes", eyes, "mouth", mouth_box)
     for i, (_, hb) in enumerate(head):
         print(f"head {i} box {hb} = {(hb[2] - hb[0]) * (hb[3] - hb[1]) * 2 // 1024} KB")
@@ -251,5 +255,6 @@ if __name__ == "__main__":
     for k in ("blink", "half", "open", "squint"):
         ap.add_argument("--" + k)
     ap.add_argument("--head", nargs="*", default=[])
+    ap.add_argument("--egg")
     o = ap.parse_args()
-    make(o.src, o.preview, {k: getattr(o, k) for k in ("blink", "half", "open", "squint")}, o.head)
+    make(o.src, o.preview, {k: getattr(o, k) for k in ("blink", "half", "open", "squint")}, o.head, o.egg)
