@@ -41,7 +41,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.27"
+#define FW_VERSION        "0.0.28"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -384,6 +384,7 @@ static void back_to_main(void)
 
 static void do_setup(void)
 {
+    ESP_LOGW(TAG, "opening Wi-Fi setup hotspot");
     s_busy = true;
     chat_relay_release();   // 設定 Wi-Fi 時記憶體很吃緊，先把連線用的記憶體全部還回去
     s_in_setup_ui = true;
@@ -588,7 +589,7 @@ static bool warm_due(void)
 static bool log_due(void)
 {
     if (!chat_net_connected() || s_busy || s_going_to_sleep) return false;
-    if (chat_log_pending() == 0) return false;
+    if (chat_log_pending() == 0 && !chat_log_has_prev()) return false;
     int64_t now = esp_timer_get_time();
     return s_log_urgent || now - s_last_log_us >= LOG_UPLOAD_EVERY_US;
 }
@@ -596,6 +597,23 @@ static bool log_due(void)
 static void log_upload(void)
 {
     int64_t now = esp_timer_get_time();
+    char *prev = chat_log_take_prev();   // 先送「重開前」那段：當機、沒電重開的原因都在這裡
+    if (prev) {
+        char head[128];
+        snprintf(head, sizeof(head), "\n==== v" FW_VERSION " 重開前的最後紀錄（這次開機原因：%s）====\n",
+                 chat_log_reset_name());
+        size_t hl = strlen(head), pl = strlen(prev);
+        char *b = malloc(hl + pl + 1);
+        bool ok = false;
+        if (b) {
+            memcpy(b, head, hl);
+            memcpy(b + hl, prev, pl + 1);
+            ok = chat_relay_upload_log(s_id, b, (int)(hl + pl)) == ESP_OK;
+            free(b);
+        }
+        if (ok) free(prev);
+        else { chat_log_give_back_prev(prev); s_last_log_us = now; return; }
+    }
     char *buf = malloc(3100);
     if (!buf) return;
     unsigned mark;
@@ -756,7 +774,8 @@ void app_main(void)
 {
     chat_log_init();   // 最先做：之後的紀錄都會多存一份
     heap_debug_start();
-    ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION);
+    esp_log_level_set("wifi", ESP_LOG_WARN);   // Wi-Fi 驅動的一般訊息太多，會把重要的紀錄擠掉
+    ESP_LOGI(TAG, "AI Passport chat v" FW_VERSION " (reset: %s)", chat_log_reset_name());
     bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
         ESP_LOGE(TAG, "display init failed");
