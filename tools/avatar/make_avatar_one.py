@@ -2,15 +2,18 @@
 """用「一張」頭像圖產生工牌滿版人物的全部圖（基本、閉眼、嘴微張、嘴張大、瞇眼笑、晃頭）。
 
 用法：python3 tools/avatar/make_avatar_one.py 頭像.png [預覽.png]
+      [--blink 閉眼.png] [--half 嘴微張.png] [--open 嘴張大.png] [--squint 瞇眼笑.png]
 輸出：assets/avatar/avatar_img.c（變數名稱和 make_avatar.py 一樣，畫面程式不用改讀法）
 
 * 人物佔滿整個 240×320 螢幕，下半部會被 AVG 風格的對話框蓋住，所以臉放在上半部。
-* 其他表情不用另外準備，由程式在原圖上畫出來：把眼睛塗成皮膚（閉眼）、畫 ∩ 形笑眼
+* 有用 --blink 等參數給「同一張圖改出來的表情圖」時，就用那張：先對齊原圖，
+  只取跟原圖不一樣的臉部那一塊（眼睛、嘴巴、臉頰）貼回原圖，其他地方保持原圖，畫面不會抖。
+* 沒給的表情由程式在原圖上畫出來：把眼睛塗成皮膚（閉眼）、畫 ∩ 形笑眼
   （瞇眼笑）、畫張嘴。座標是照 avatar-v3（1024×1024、黑底）量的，換別張圖要重量。
 * 黑色背景換成介面底色；圖的下緣漸漸變暗，不會有一條切線。
 * 全部共用一組 48 色調色盤（像素感），再加上原本的電子螢幕掃描線。
 """
-import sys
+import argparse
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -95,6 +98,40 @@ def mouth(im, h):
     return im
 
 
+FACE_BOX = (250, 430, 800, 730)   # 表情圖只在這個範圍內取差異（眼睛、臉頰、嘴巴）
+
+
+def best_shift(src, ref, r=6):
+    """用頭髮那一區找表情圖相對原圖的位移（AI 改圖有時會整張偏幾個像素）。"""
+    a = np.asarray(src.convert("L"), np.float32)[100:420, 150:870]
+    b = np.asarray(ref.convert("L"), np.float32)
+    best = (1e9, 0, 0)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            e = np.abs(a - b[100 - dy:420 - dy, 150 - dx:870 - dx]).mean()
+            if e < best[0]:
+                best = (e, dx, dy)
+    return best[1], best[2]
+
+
+def from_frame(base_c, path):
+    """把一張表情圖對齊原圖，只把臉部有變的地方（羽化邊緣）貼回原圖。"""
+    fr = canvas(Image.open(path))
+    dx, dy = best_shift(fr, base_c)
+    if dx or dy:
+        fr = fr.transform(fr.size, Image.AFFINE, (1, 0, dx, 0, 1, dy), fillcolor=UI_BG)
+    a = np.asarray(fr, np.int32)
+    b = np.asarray(base_c, np.int32)
+    d = np.abs(a - b).sum(2) > 60
+    x0, y0, x1, y1 = FACE_BOX
+    keep = np.zeros_like(d)
+    keep[y0:y1, x0:x1] = True
+    m = Image.fromarray(((d & keep) * 255).astype(np.uint8))
+    m = m.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(5))
+    print(f"  {path}: shift ({dx},{dy})")
+    return Image.composite(fr, base_c, m)
+
+
 def tilt(im, angle):
     rot = im.rotate(angle, resample=Image.BICUBIC, center=PIVOT, fillcolor=UI_BG)
     yy, xx = np.mgrid[0:CANVAS_H, 0:1024]
@@ -114,10 +151,13 @@ def small(im):
     return im.crop((x, y, x + w, y + w * H // W)).resize((W, H), Image.LANCZOS)
 
 
-def make(src_path, preview=None):
+def make(src_path, preview=None, frames=None):
     base_c = canvas(Image.open(src_path))
     v = {"base": base_c, "blink": blink(base_c), "half": mouth(base_c, 10), "open": mouth(base_c, 20),
          "squint": squint(base_c)}
+    for k, path in (frames or {}).items():
+        if path:
+            v[k] = from_frame(base_c, path)
     pal = small(v["base"]).quantize(COLORS, method=Image.Quantize.MEDIANCUT)
 
     def pix(im):
@@ -167,4 +207,10 @@ def make(src_path, preview=None):
 
 
 if __name__ == "__main__":
-    make(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("src")
+    ap.add_argument("preview", nargs="?")
+    for k in ("blink", "half", "open", "squint"):
+        ap.add_argument("--" + k)
+    o = ap.parse_args()
+    make(o.src, o.preview, {k: getattr(o, k) for k in ("blink", "half", "open", "squint")})
