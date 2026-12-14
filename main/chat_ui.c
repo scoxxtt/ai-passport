@@ -539,7 +539,7 @@ static void refresh_topbar(void)
         group_color(s_wifi_bar[i], k);
     }
     // 音量
-    char buf[8];
+    char buf[12];
     snprintf(buf, sizeof(buf), "%d", s_volume_pct);
     bold_set(s_vol_lbl, buf, c);
     for (int i = 0; i < 2; i++) {
