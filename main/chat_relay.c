@@ -149,12 +149,30 @@ static esp_err_t write_chunk(esp_http_client_handle_t c, const void *data, int l
     return write_all(c, "\r\n", 2);
 }
 
-// 讀滿 len bytes；回傳實際讀到的數量（連線結束會少於 len）
+// 等回答時用很短的逾時一小段一小段等：伺服器還在想（還沒資料）就繼續等，
+// 但這中間按了確認鍵就馬上放棄（「思考中」也能打斷）；總共等超過 30 秒才算斷線。
+#define READ_POLL_MS     200
+#define READ_GIVEUP_MS   30000
+static const volatile bool *s_read_stop;   // 等回答時指向「使用者要打斷」的旗標
+
+static int read_some(esp_http_client_handle_t c, char *buf, int len)
+{
+    int waited = 0;
+    for (;;) {
+        int r = esp_http_client_read(c, buf, len);
+        if (r != -ESP_ERR_HTTP_EAGAIN) return r;
+        if (s_read_stop && *s_read_stop) return -1;
+        waited += READ_POLL_MS;
+        if (waited >= READ_GIVEUP_MS) return -1;
+    }
+}
+
+// 讀滿 len bytes；回傳實際讀到的數量（連線結束或被打斷會少於 len）
 static int read_full(esp_http_client_handle_t c, void *buf, int len)
 {
     int got = 0;
     while (got < len) {
-        int r = esp_http_client_read(c, (char *)buf + got, len - got);
+        int r = read_some(c, (char *)buf + got, len - got);
         if (r <= 0) break;
         got += r;
     }
@@ -243,7 +261,7 @@ typedef struct {
 // 讀出下一段 MP3 資料；回傳 0 表示結束
 static int read_audio(reader_t *rd, uint8_t *buf, int len)
 {
-    if (!rd->framed) return esp_http_client_read(rd->c, (char *)buf, len);
+    if (!rd->framed) return read_some(rd->c, (char *)buf, len);
     while (rd->left == 0) {
         if (rd->ended) return 0;
         uint8_t h[5];
@@ -279,7 +297,7 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
         }
     }
     int want = len < (int)rd->left ? len : (int)rd->left;
-    int r = esp_http_client_read(rd->c, (char *)buf, want);
+    int r = read_some(rd->c, (char *)buf, want);
     if (r <= 0) { rd->ended = true; return 0; }
     rd->left -= r;
     return r;
@@ -640,6 +658,9 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         result = ESP_OK;
         goto done;
     }
+    // 開始等回答內容：改成短逾時，讓「思考中」按確認鍵也能馬上打斷（見 read_some）
+    esp_http_client_set_timeout_ms(c, READ_POLL_MS);
+    s_read_stop = io->stop;
     if (status != 200) {
         snprintf(text, TEXT_CAP, "伺服器回應錯誤（%d）", status);
         set_error(io, text);
@@ -691,6 +712,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     result = ESP_OK;
 
 done:
+    s_read_stop = NULL;
     // 確定錄音 task 已經結束，才能釋放緩衝
     rec.stop = true;
     while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));

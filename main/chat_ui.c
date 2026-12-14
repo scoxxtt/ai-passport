@@ -151,19 +151,27 @@ static lv_obj_t *s_mouth;
 static lv_obj_t *s_status;
 static lv_obj_t *s_answer;
 static lv_obj_t *s_card;
-static lv_obj_t *s_arrow;          // 對話框右下角的 ▼
-static lv_obj_t *s_dlg;            // 對話框整組（狀態字、框、名字、▼），閒置時整組藏起來
+static lv_obj_t *s_glyph;          // 打字效果：下一個字還在「解碼」時閃的亂碼
+static lv_obj_t *s_cursor;         // 打字效果：方塊游標
+static lv_obj_t *s_scan;           // 打字效果：掃過對話框的一條淡掃描線
+static lv_obj_t *s_dlg;            // 對話框整組（狀態字、框、名字），閒置時整組藏起來
 #define DLG_IDLE_TICKS (5000 / 60)   // 回答完閒置 5 秒（face_tick 每 60ms 一次）
 static int s_idle_ticks;
 static volatile bool s_poke;      // 有按鍵：叫回對話框（按鍵 task 寫，畫面 timer 讀）
-static bool s_page_done;           // 最後一頁已經顯示了
-static lv_timer_t *s_page_timer;   // 長回答分頁：時間到翻下一頁
-static int32_t s_page_y, s_page_max;
-static uint32_t s_page_ms;
+// 字幕打字機：回答文字先收進 s_type_buf，再一個字一個字（大約跟念的速度一樣）打到對話框上，
+// 打到新的一行就往上捲一行，不用等整頁念完
+static char *s_type_buf;
+static size_t s_type_len, s_type_cap;
+static size_t s_type_pos;          // 已經打出來的 byte 數
+static uint32_t s_type_chars;      // 已經打出來的字數
+static size_t s_type_q_end;        // 「你問：…」那一行的結尾（這一行快速打出來）
+static int s_type_acc;             // 累積的毫秒數
+static int s_type_tick;
+static int32_t s_type_scroll;
+static bool s_type_done = true;    // 全部打完了
 typedef struct { int8_t frame; uint8_t ticks; } sway_step_t;
 static const sway_step_t *s_sway;  // 正在做的待機動作（NULL = 沒在做）
 static lv_obj_t *s_head;           // 待機動作的頭部圖（疊在人物上面）
-static int s_arrow_tick;
 static lv_timer_t *s_face_timer;
 static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
 static int s_blink_left;          // 還要閉眼幾格
@@ -257,12 +265,11 @@ static void screen_frame(lv_obj_t *parent, int top, uint32_t c)
 static lv_obj_t *detach_screen(void)
 {
     if (s_face_timer) { lv_timer_delete(s_face_timer); s_face_timer = NULL; }
-    if (s_page_timer) { lv_timer_delete(s_page_timer); s_page_timer = NULL; }
     lv_obj_t *old = s_scr;
     s_scr = NULL;
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
-    s_arrow = s_dlg = s_head = NULL;
+    s_glyph = s_cursor = s_scan = s_dlg = s_head = NULL;
     s_sway = NULL;
     s_batt_icon = s_batt_fill = NULL;
     for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
@@ -362,6 +369,7 @@ static void sway_show(int frame)
 }
 
 static bool dlg_hidden(void);
+static void type_tick(void);
 
 // 回傳 true 表示這格由待機動作接手（不做眨眼、對嘴）
 static bool sway_tick(void)
@@ -443,25 +451,12 @@ static void glitch_tick(void)
     }
 }
 
-// 對話框右下角的 ▼：這一頁字顯示完了才出現，一閃一閃（錄音、思考時不顯示）
-static void arrow_tick(void)
-{
-    if (!s_arrow) return;
-    bool want = s_state != CHAT_UI_RECORDING && s_state != CHAT_UI_THINKING &&
-                s_answer && lv_label_get_text(s_answer)[0];
-    bool on = want && (s_arrow_tick++ / 8) % 2 == 0;
-    if (on == lv_obj_has_flag(s_arrow, LV_OBJ_FLAG_HIDDEN)) {
-        if (on) lv_obj_remove_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
 // 待機一段時間沒對話：把對話框藏起來，只剩滿版人物；有按鍵、新狀態或新回答就叫回來
 static void dlg_tick(void)
 {
     if (!s_dlg) return;
     if (s_poke) { s_poke = false; s_idle_ticks = 0; }
-    bool idle = (s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && s_page_done;
+    bool idle = (s_state == CHAT_UI_IDLE || s_state == CHAT_UI_OFFLINE) && s_type_done;
     if (!idle) s_idle_ticks = 0;
     else if (s_idle_ticks < DLG_IDLE_TICKS) s_idle_ticks++;
     bool hide = s_idle_ticks >= DLG_IDLE_TICKS;
@@ -492,7 +487,7 @@ static void face_tick(lv_timer_t *t)
     (void)t;
     if (!s_eyes || !s_mouth || !s_face) return;
     glitch_tick();
-    arrow_tick();
+    type_tick();
     dlg_tick();
     if (sway_tick()) return;
 
@@ -515,45 +510,132 @@ static void face_tick(lv_timer_t *t)
     if (lv_image_get_src(s_mouth) != m) lv_image_set_src(s_mouth, m);
 }
 
-// 回答太長時分頁：一頁 PAGE_LINES 行，照念的速度一頁一頁翻（整行對齊，不會切到半行字）
-static void page_next(lv_timer_t *t)
+// ---- 字幕打字機（駭客風）----
+// 已經確定的字放在 s_answer；正在「解碼」的下一個字用 s_glyph 閃亂碼，後面跟一個方塊游標。
+// 每 60ms 只改一個小亂碼字和游標的位置；s_answer 只有真的多一個字時才重排，對話框外的畫面不會重畫。
+#define TYPE_FAST_MS   30          // 問題那一行、錯誤訊息、念完後剩下的字：很快打完
+static const char TYPE_NOISE[] = "#$%&*+/<=>?@0123456789ABCDEFXZ";
+
+static void type_commit(void)
 {
-    if (!s_card) return;
-    s_page_y += PAGE_PX;
-    if (s_page_y >= s_page_max) {
-        s_page_y = s_page_max;
-        s_page_done = true;
-        lv_timer_pause(t);
-    } else {
-        lv_timer_set_period(t, s_page_ms);
-    }
-    lv_obj_scroll_to_y(s_card, s_page_y, LV_ANIM_OFF);
-    s_arrow_tick = 0;
+    char keep = s_type_buf[s_type_pos];
+    s_type_buf[s_type_pos] = '\0';
+    lv_label_set_text(s_answer, s_type_buf);
+    s_type_buf[s_type_pos] = keep;
 }
 
-static void start_card_scroll(void)
+// 現在一個字要多少毫秒；0 = 先停著等（還在思考、聲音還沒出來）
+static int type_pace(void)
 {
-    if (!s_card || !s_answer) return;
-    if (s_page_timer) lv_timer_pause(s_page_timer);
-    s_page_y = 0;
-    lv_obj_scroll_to_y(s_card, 0, LV_ANIM_OFF);
-    lv_obj_update_layout(s_card);
-    int32_t text_h = lv_obj_get_height(s_answer) - PAGE_PX;   // 標籤底下墊了一頁高的空白，方便最後一頁整頁對齊
-    int32_t pages = (text_h + PAGE_PX - 1) / PAGE_PX;
-    if (pages < 1) pages = 1;
-    s_page_max = (pages - 1) * PAGE_PX;
-    s_page_done = pages <= 1;
-    s_arrow_tick = 0;
-    if (pages <= 1) return;
-    uint32_t chars = 0;   // UTF-8 字數（不算後續位元組）
-    for (const char *q = lv_label_get_text(s_answer); *q; q++)
-        if (((unsigned char)*q & 0xC0) != 0x80) chars++;
-    s_page_ms = chars * MS_PER_CHAR / (uint32_t)pages;
-    if (s_page_ms < 2500) s_page_ms = 2500;
-    if (!s_page_timer) s_page_timer = lv_timer_create(page_next, s_page_ms, NULL);
-    lv_timer_set_period(s_page_timer, s_page_ms + 1500);   // 第一頁多停一下（聲音晚一點才開始）
-    lv_timer_reset(s_page_timer);
-    lv_timer_resume(s_page_timer);
+    if (s_type_pos < s_type_q_end) return TYPE_FAST_MS;
+    if (s_state == CHAT_UI_SPEAKING) return MS_PER_CHAR;
+    if (s_state == CHAT_UI_THINKING) return 0;
+    return TYPE_FAST_MS;
+}
+
+static void type_place(lv_obj_t *o, int32_t x, int32_t y, bool show)
+{
+    if (show) {
+        lv_obj_set_pos(o, x, y);
+        if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    } else if (!lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void type_tick(void)
+{
+    if (!s_answer || !s_card || !s_type_buf) return;
+    s_type_tick++;
+    bool typing = s_type_pos < s_type_len;
+    int pace = typing ? type_pace() : 0;
+    if (pace > 0) {
+        s_type_acc += 60;
+        bool moved = false;
+        while (s_type_acc >= pace && s_type_pos < s_type_len) {
+            s_type_acc -= pace;
+            s_type_pos++;
+            while (s_type_pos < s_type_len && ((uint8_t)s_type_buf[s_type_pos] & 0xC0) == 0x80) s_type_pos++;
+            s_type_chars++;
+            moved = true;
+        }
+        if (moved) type_commit();
+        typing = s_type_pos < s_type_len;
+        if (!typing) { s_type_done = true; s_idle_ticks = 0; }
+    }
+
+    // 游標位置：已經打出來的字後面（字數變了才重算）
+    static lv_point_t pos;
+    static uint32_t pos_chars = UINT32_MAX;
+    if (pos_chars != s_type_chars || s_type_scroll < 0) {
+        lv_label_get_letter_pos(s_answer, s_type_chars, &pos);
+        pos_chars = s_type_chars;
+    }
+    lv_point_t p = pos;
+    int32_t w = lv_obj_get_width(s_answer);
+    bool decoding = typing && pace > 0 && s_type_buf[s_type_pos] != '\n';
+    if (decoding && p.x + 16 > w) { p.x = 0; p.y += LINE_PX; }   // 下一個字會換行：亂碼直接放下一行開頭
+    if (decoding) {
+        char g[2] = { TYPE_NOISE[lv_rand(0, sizeof(TYPE_NOISE) - 2)], 0 };
+        lv_label_set_text(s_glyph, g);
+    }
+    type_place(s_glyph, p.x, p.y, decoding);
+    bool blink_on = typing || (s_type_tick / 8) % 2 == 0;   // 打字中常亮，打完一閃一閃
+    type_place(s_cursor, p.x + (decoding ? 8 : 1), p.y + 1, blink_on && s_state != CHAT_UI_RECORDING);
+
+    // 打到新的一行：整段往上捲一行（只捲對話框裡面）
+    int32_t line = p.y / LINE_PX;
+    int32_t want = line >= PAGE_LINES ? (line - (PAGE_LINES - 1)) * LINE_PX : 0;
+    if (want != s_type_scroll) {
+        s_type_scroll = want;
+        lv_obj_update_layout(s_card);
+        lv_obj_scroll_to_y(s_card, want, LV_ANIM_OFF);
+    }
+
+    // 掃描線：打字時從上往下慢慢掃過對話框
+    if (s_scan) {
+        int32_t sy = BOX_Y + 2 + (s_type_tick * 2) % (BOX_H - 4);
+        type_place(s_scan, BOX_X + 1, sy, typing);
+    }
+}
+
+// 換一段字幕。新文字接在原本後面（一句一句收到）就從目前打到的地方繼續；不然從頭打。
+// now = true：直接全部顯示（開機說明文字）
+static void type_set(const char *text, bool now)
+{
+    if (!s_answer) return;
+    size_t n = strlen(text);
+    bool cont = s_type_buf && s_type_pos <= n && memcmp(text, s_type_buf, s_type_pos) == 0;
+    if (n + 1 > s_type_cap) {
+        char *nb = realloc(s_type_buf, n + 1);
+        if (!nb) { lv_label_set_text(s_answer, text); return; }
+        s_type_buf = nb;
+        s_type_cap = n + 1;
+    }
+    memcpy(s_type_buf, text, n + 1);
+    s_type_len = n;
+    if (!cont) {
+        s_type_pos = 0;
+        s_type_chars = 0;
+        s_type_acc = 0;
+    }
+    s_type_q_end = 0;
+    if (strncmp(text, "你問：", strlen("你問：")) == 0) {
+        const char *nl = strchr(text, '\n');
+        s_type_q_end = nl ? (size_t)(nl - text) + 1 : n;
+    }
+    if (now) {
+        s_type_scroll = -1;
+        s_type_pos = n;
+        s_type_chars = 0;
+        for (const char *q = text; *q; q++)
+            if (((unsigned char)*q & 0xC0) != 0x80) s_type_chars++;
+    }
+    s_type_done = s_type_pos >= s_type_len;
+    type_commit();
+    if (!cont) {
+        s_type_scroll = -1;   // 下一格重新算捲動位置
+    }
 }
 
 // 狀態字：空字串就藏起來
@@ -777,7 +859,15 @@ void chat_ui_show_main(void)
     lv_label_set_long_mode(s_answer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_answer, LINE_PX - 14, 0);
     lv_obj_set_style_pad_bottom(s_answer, PAGE_PX, 0);   // 墊一頁空白，最後一頁才能整頁對齊
-    lv_label_set_text_fmt(s_answer, "想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。");
+    s_glyph = label(card, &s_font, COL_SPEAK);
+    lv_obj_add_flag(s_glyph, LV_OBJ_FLAG_HIDDEN);
+    s_cursor = lv_obj_create(card);
+    lv_obj_remove_style_all(s_cursor);
+    lv_obj_set_size(s_cursor, 6, 12);
+    lv_obj_set_style_bg_color(s_cursor, lv_color_hex(COL_SPEAK), 0);
+    lv_obj_set_style_bg_opa(s_cursor, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_cursor, LV_OBJ_FLAG_HIDDEN);
+    type_set("想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。", true);
     {   // 對話框外框：右上、左下切角，右側外加一條細線，底下一排短斜線
         static const lv_point_precise_t B[] = {
             {BOX_X, BOX_Y}, {BOX_X + BOX_W - 9, BOX_Y}, {BOX_X + BOX_W - 1, BOX_Y + 8},
@@ -813,13 +903,13 @@ void chat_ui_show_main(void)
     lv_obj_set_style_pad_ver(s_status, 1, 0);
     lv_obj_align(s_status, LV_ALIGN_TOP_RIGHT, -(SCR_W - BOX_X - BOX_W) - 8, BOX_Y - 9);
 
-    // 右下角 ▼（一頁顯示完才閃）
-    s_arrow = label(dlg, &s_font, s_th->cyber ? s_th->accent : s_th->title);
-    lv_label_set_text(s_arrow, "\xE2\x96\xBC");   // ▼
-    lv_obj_set_pos(s_arrow, BOX_X + BOX_W - 18, BOX_Y + BOX_H - 18);
-    lv_obj_add_flag(s_arrow, LV_OBJ_FLAG_HIDDEN);
-    s_page_done = true;
-    s_arrow_tick = 0;
+    // 打字時掃過對話框的淡掃描線（壓在字上面）
+    s_scan = lv_obj_create(dlg);
+    lv_obj_remove_style_all(s_scan);
+    lv_obj_set_size(s_scan, BOX_W - 2, 1);
+    lv_obj_set_style_bg_color(s_scan, lv_color_hex(COL_SPEAK), 0);
+    lv_obj_set_style_bg_opa(s_scan, LV_OPA_30, 0);
+    lv_obj_add_flag(s_scan, LV_OBJ_FLAG_HIDDEN);
 
     s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
@@ -836,8 +926,7 @@ void chat_ui_set_state(chat_ui_state_t state, const char *status)
     s_state = state;
     if (s_answer && status && (state == CHAT_UI_ERROR || state == CHAT_UI_OFFLINE)) {
         // 錯誤、斷線的說明可能很長：放進對話框內文，右上角只標「錯誤」「離線」
-        lv_label_set_text(s_answer, status);
-        start_card_scroll();
+        type_set(status, false);
         status_set(state == CHAT_UI_ERROR ? "錯誤" : "離線");
     } else if (s_answer && status) {
         status_set(status);
@@ -856,10 +945,9 @@ void chat_ui_set_answer(const char *text)
         size_t n = text ? strlen(text) : 0;
         char *fixed = n ? malloc(n * 2 + 1) : NULL;
         if (fixed) text_fix(text, fixed, n * 2 + 1);
-        lv_label_set_text(s_answer, fixed ? fixed : (text ? text : ""));
+        type_set(fixed ? fixed : (text ? text : ""), false);
         free(fixed);
         s_idle_ticks = 0;
-        start_card_scroll();
     }
     bsp_lvgl_unlock();
 }
