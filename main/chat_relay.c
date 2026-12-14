@@ -45,8 +45,7 @@ static const char *TAG = "chat_relay";
 // 用久了記憶體被切得很碎：總共還有 50KB，最大一塊卻不到 9KB，解碼器要不到就「記憶體不足」，
 // Wi-Fi 也要不到收資料的空間而斷線。現在改成：
 //   s_arena  錄音時當錄音緩衝（1.5 秒）；錄完、等回答時改當 MP3 的輸入／輸出緩衝（兩個時間不重疊）
-//   s_dec    MP3 解碼器（約 25KB）：每輪一開始、還沒錄音前先拿（那時記憶體最完整），這輪結束就還
-//            （v0.0.29 開機就一直留著，結果平常剩的記憶體太少，畫面破圖、連不上伺服器）
+//   s_dec    MP3 解碼器開機就建好，一直留著
 #define ARENA_BYTES      PREBUF_MIN
 _Static_assert(ARENA_BYTES >= 4096 + 2304 * 2, "arena too small for mp3 buffers");
 static uint8_t s_arena[ARENA_BYTES + 1] __attribute__((aligned(4)));
@@ -338,7 +337,8 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
     static resampler_t s_rs;
     resampler_t *rs = &s_rs;
     memset(rs, 0, sizeof(*rs));
-    HMP3Decoder dec = s_dec;   // chat_relay_talk 一開始就拿好了
+    if (!s_dec) s_dec = MP3InitDecoder();   // 開機時沒建成功才在這裡補
+    HMP3Decoder dec = s_dec;
     log_heap("mp3");
     if (!dec) {
         ESP_LOGE(TAG, "mp3: out of memory");
@@ -466,6 +466,9 @@ static void client_destroy(void)
 
 void chat_relay_init(void)
 {
+    // 開機時記憶體還完整：先把解碼器建好，之後一直沿用
+    if (!s_dec) s_dec = MP3InitDecoder();
+    if (!s_dec) ESP_LOGE(TAG, "mp3 decoder init failed");
     log_heap("init");
 }
 
@@ -593,8 +596,6 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     _Static_assert(sizeof(s_text) >= TEXT_CAP, "s_text");
     buf = s_buf;
     text = s_text;
-    s_dec = MP3InitDecoder();   // 錄音、連線之前先拿：這時大塊的記憶體還在
-    if (!s_dec) { log_heap("oom: mp3 decoder"); set_error(io, "記憶體不足"); goto done; }
 
     if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
     radio_fast(true);
@@ -769,7 +770,6 @@ done:
     s_last_talk_us = esp_timer_get_time();
     if (locked) xSemaphoreGive(s_lock);
     radio_fast(false);
-    if (s_dec) { MP3FreeDecoder(s_dec); s_dec = NULL; }
     log_heap("end");
     return result;
 }
