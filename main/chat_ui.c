@@ -366,7 +366,7 @@ static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情替�
 static int s_egg_i = -1;          // 使用者彩蛋圖播到第幾步（-1 = 沒在播）
 static int s_egg_left;            // 這一步還要停幾格
 static volatile bool s_any_key;   // 有按任何鍵：停掉一直循環的彩蛋
-static volatile bool s_egg;       // 按了上下鍵組合（按鍵 task 寫，畫面 timer 讀）
+static volatile bool s_egg;       // 按了上下上下（按鍵 task 寫，畫面 timer 讀）
 static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
 static int s_sway_wait = 40;      // 距離下次動作幾格

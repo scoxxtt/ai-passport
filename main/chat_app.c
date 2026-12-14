@@ -6,6 +6,8 @@
 //   上 / 下 調整音量
 //   上（按住 2 秒）  關螢幕待命（按任意鍵叫醒）
 //   下（按住 2 秒）  打開設定選單（選單裡：上下移動、確認鍵切換）
+//   上下上下（2 秒內快按）  待機時播隱藏表情（音量一加一減，最後不變）
+//     三個鍵共用一個類比腳位，上鍵是 0Ω，同時按上下只讀得到上鍵，所以不能用「一起按」。
 // 電源鍵是硬體開關（按住約 2 秒關機），程式讀不到。
 //
 // 省電：沒動作一段時間先把螢幕調暗、再關掉；再久一點就進入深度睡眠（按任意鍵喚醒＝重新開機）。
@@ -39,7 +41,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.25"
+#define FW_VERSION        "0.0.26"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -55,7 +57,7 @@ typedef enum {
     EV_MENU_OK,
     EV_SCREEN_OFF,
     EV_WARM,          // 螢幕剛被叫醒：馬上預熱連線（app task 收到就會跑 bg_check）
-    EV_EGG,           // 上下鍵一起按：隱藏表情
+    EV_EGG,           // 上下上下快按：隱藏表情
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -73,7 +75,10 @@ static volatile bool s_busy;
 static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
 static volatile bool s_down_held;
 static volatile bool s_up_held;
-static volatile bool s_combo;        // 上下鍵一起按住中（隱藏表情）：取消音量、長按功能
+static volatile bool s_combo;        // 舊的「上下一起按」旗標：硬體讀不到同時按，現在不會變 true
+#define EGG_SEQ_US 2000000           // 上下上下要在 2 秒內按完
+static uint8_t s_egg_k[4];           // 最近四下音量鍵（1=上 2=下）
+static int64_t s_egg_t[4];
 static volatile bool s_menu_open;
 static volatile bool s_in_setup_ui;
 static volatile bool s_going_to_sleep;
@@ -173,9 +178,16 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         return;
     }
     if (ev == BSP_BTN_PRESS && !s_in_setup_ui) {
-        if (s_up_held && s_down_held) {   // 第二個鍵按下時另一個還按著：隱藏表情，這一下不調音量
-            if (!s_combo) { s_combo = true; send_ev(EV_EGG); }
-            return;
+        // 記住最近四下：上下上下、2 秒內按完 → 隱藏表情
+        memmove(s_egg_k, s_egg_k + 1, 3);
+        memmove(s_egg_t, s_egg_t + 1, 3 * sizeof(s_egg_t[0]));
+        s_egg_k[3] = btn == BSP_BTN_UP ? 1 : 2;
+        s_egg_t[3] = esp_timer_get_time();
+        bool egg = s_egg_k[0] == 1 && s_egg_k[1] == 2 && s_egg_k[2] == 1 && s_egg_k[3] == 2 &&
+                   s_egg_t[3] - s_egg_t[0] < EGG_SEQ_US;
+        if (egg) {   // 這一下照樣減音量：上下上下一加一減，最後音量不變
+            memset(s_egg_k, 0, sizeof(s_egg_k));
+            send_ev(EV_EGG);
         }
         vol_event_t v = btn == BSP_BTN_UP ? VOL_UP : VOL_DOWN;
         if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
@@ -225,7 +237,6 @@ static void volume_task(void *arg)
         int delta = s_volume - before;
 
         // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 關螢幕待命（剛剛調的音量還原）
-        // 按著的時候另一個鍵也按下去（隱藏表情）→ 音量還原、不做長按功能
         if (!s_busy) {
             volatile bool *held = e == VOL_DOWN ? &s_down_held : &s_up_held;
             int ms = 0;

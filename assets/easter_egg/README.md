@@ -1,9 +1,11 @@
-# Easter-egg expression (press up and down together)
+# Easter-egg expression (quick up, down, up, down)
 
 [简体中文](README.zh_CN.md)
 
-While the badge is idle (dialogue box hidden, not recording or answering), pressing up and
-down together plays the images in this folder. With no `order.txt` they play once in
+While the badge is idle (dialogue box hidden, not recording or answering), pressing up,
+down, up, down within 2 seconds plays the images in this folder. The volume ends where it
+started. Pressing both keys at once can't work: all three keys share one analog pin, and a
+held up key hides the down key. With no `order.txt` they play once in
 filename order, 0.3 s each. With no images here the badge uses the built-in placeholder.
 
 `order.txt` (optional): image numbers in play order; the part after `|` repeats until any
