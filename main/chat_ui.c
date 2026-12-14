@@ -162,6 +162,9 @@ static lv_obj_t *s_card;
 static lv_obj_t *s_glyph;          // 打字效果：下一個字還在「解碼」時閃的亂碼
 static lv_obj_t *s_cursor;         // 打字效果：方塊游標
 static lv_obj_t *s_scan;           // 打字效果：掃過對話框的一條淡掃描線
+static lv_obj_t *s_egg_fx;        // 彩蛋掃描線特效（疊在人物上面的淡青色橫線，不動到人物圖）
+static lv_obj_t *s_egg_bar;       // 特效裡往下掃的那條亮線
+static int s_egg_bar_y;
 static lv_obj_t *s_dlg;            // 對話框整組（狀態字、框、名字），閒置時整組藏起來
 #define DLG_IDLE_TICKS (5000 / 60)   // 回答完閒置 5 秒（face_tick 每 60ms 一次）
 static int s_idle_ticks;
@@ -353,9 +356,6 @@ static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情替�
 static int s_egg_i = -1;          // 使用者彩蛋圖播到第幾步（-1 = 沒在播）
 static int s_egg_left;            // 這一步還要停幾格
 static volatile bool s_any_key;   // 有按任何鍵：停掉一直循環的彩蛋
-static lv_obj_t *s_egg_fx;        // 彩蛋掃描線特效（疊在人物上面的淡青色橫線，不動到人物圖）
-static lv_obj_t *s_egg_bar;       // 特效裡往下掃的那條亮線
-static int s_egg_bar_y;
 static volatile bool s_egg;       // 按了上下鍵組合（按鍵 task 寫，畫面 timer 讀）
 static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
