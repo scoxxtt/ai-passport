@@ -79,7 +79,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v5\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v6\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
     if (request.method === "GET" && url.pathname === "/tts") {
@@ -278,10 +278,18 @@ function b64(bytes) {
 
 function shortErr(e) {
   const m = String(e.message || e);
-  if (m.startsWith("429")) return "免費額度暫時用完，等一下再試。";
-  if (m.startsWith("400") || m.startsWith("403") || m.startsWith("404")) return "金鑰或模型設定有問題。";
-  if (/timeout|abort/i.test(m)) return "等太久了，請再試一次。";
-  return m.slice(0, 40);
+  const who = e.service || "";   // 哪一關出錯：語音辨識 / 回答
+  if (/^429|RESOURCE_EXHAUSTED|rate.?limit/i.test(m)) return `${who}免費額度暫時用完，等一下再試。`;
+  if (m.startsWith("400") || m.startsWith("403") || m.startsWith("404")) return `${who}金鑰或模型設定有問題。`;
+  if (/timeout|abort/i.test(m)) return `${who}等太久了，請再試一次。`;
+  return (who ? who + "：" : "") + m.slice(0, 40);
+}
+
+// 幫錯誤標上是哪一關（語音辨識、回答），工牌上的錯誤訊息才看得出是誰的額度用完
+function svcErr(service, e) {
+  const err = new Error(String(e.message || e));
+  err.service = service;
+  return err;
 }
 
 async function gemini(env, model, body, timeoutMs) {
@@ -340,7 +348,7 @@ async function saveHistory(env, id, hist, heard, answer) {
 
 async function answerFast(env, wavBytes, id) {
   const t0 = Date.now();
-  const [heard, hist] = await Promise.all([groqTranscribe(env, wavBytes), loadHistory(env, id)]);
+  const [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
   console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
   if (!heard) return "沒聽清楚，可以再說一次嗎？";
   const answer = await raceAnswer(env, heard, hist);
@@ -354,7 +362,11 @@ async function raceAnswer(env, heard, hist) {
     return await groqChat(env, heard, hist);
   } catch (e) {
     console.log("groq failed:", String(e.message || e).slice(0, 120));
-    return await geminiText(env, heard, hist);
+    try {
+      return await geminiText(env, heard, hist);
+    } catch (e2) {
+      throw svcErr("回答", e2);
+    }
   }
 }
 
@@ -388,7 +400,7 @@ function streamAnswer(env, ctx, wavBytes, id) {
     };
     try {
       await w.write(enc.encode("PPT2"));
-      const [heard, hist] = await Promise.all([groqTranscribe(env, wavBytes), loadHistory(env, id)]);
+      const [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
       console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
       if (!heard) {
         await say("沒聽清楚，可以再說一次嗎？");
@@ -407,7 +419,11 @@ function streamAnswer(env, ctx, wavBytes, id) {
         } catch (e) {
           console.log("groq stream failed:", String(e.message || e).slice(0, 120));
           if (said === 0) {
-            answer = await geminiText(env, heard, hist);
+            try {
+              answer = await geminiText(env, heard, hist);
+            } catch (e2) {
+              throw svcErr("回答", e2);
+            }
             await say(answer);
           }
         }
@@ -631,6 +647,40 @@ async function groqTranscribe(env, wavBytes) {
   if (!res.ok) throw new Error(`${res.status} stt ${(await res.text()).slice(0, 160)}`);
   const j = await res.json();
   return String(j.text || "").trim();
+}
+
+// 語音辨識：先用 Groq（快）；Groq 額度用完或出錯，改請 Gemini 聽錄音、逐字寫下來
+async function transcribe(env, wavBytes) {
+  try {
+    return await groqTranscribe(env, wavBytes);
+  } catch (e) {
+    console.log("groq stt failed, trying gemini:", String(e.message || e).slice(0, 120));
+    try {
+      const heard = await geminiTranscribe(env, wavBytes);
+      console.log("gemini stt ok:", heard.slice(0, 60));
+      return heard;
+    } catch (e2) {
+      console.log("gemini stt failed:", String(e2.message || e2).slice(0, 120));
+      throw svcErr("語音辨識", e2);
+    }
+  }
+}
+
+async function geminiTranscribe(env, wavBytes) {
+  const model = env.STT_GEMINI_MODEL || env.CHAT_MODEL || "gemini-flash-lite-latest";
+  const body = {
+    contents: [{
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+        { text: "把錄音裡的人說的話逐字寫成繁體中文（台灣用語）。只輸出聽到的話，不要回答、不要加說明或標點以外的符號。完全聽不到人說話就什麼都不輸出。" },
+      ],
+    }],
+    generationConfig: { maxOutputTokens: 200, temperature: 0 },
+  };
+  const data = await gemini(env, model, body, 8000);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts.map((p) => p.text || "").join("").trim();
 }
 
 async function groqChat(env, heard, hist = []) {
