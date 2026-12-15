@@ -15,12 +15,16 @@ while IFS= read -r line || [ -n "$line" ]; do
   ffmpeg -nostdin -loglevel error -y -f mulaw -ar 16000 -ac 1 -i "out/q$n.ulaw" "out/q$n.check.wav"
 done < "$here/questions.txt"
 python3 - <<'PY'
-import glob
+import glob, wave
+import numpy as np
 from faster_whisper import WhisperModel
+def load(p):  # 自己讀 WAV，不經過 PyAV
+    with wave.open(p) as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
 m = WhisperModel("small", device="cpu", compute_type="int8")
 with open("out/transcripts.txt", "w", encoding="utf-8") as f:
     for p in sorted(glob.glob("out/q*.check.wav")):
-        segs, _ = m.transcribe(p, language="zh", beam_size=5)
+        segs, _ = m.transcribe(load(p), language="zh", beam_size=5)
         f.write(p.split("/")[-1][:3] + " " + "".join(s.text for s in segs).strip() + "\n")
 print(open("out/transcripts.txt", encoding="utf-8").read())
 PY

@@ -22,7 +22,8 @@ jobs:
       - name: Make clips
         id: make
         continue-on-error: true
-        run: ./tools/testclips/make_clips.sh 2>&1 | tee clips.log
+        shell: bash
+        run: set -o pipefail; ./tools/testclips/make_clips.sh 2>&1 | tee clips.log
       - name: Publish to clips-out
         if: always()
         run: |
