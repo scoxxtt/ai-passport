@@ -158,6 +158,10 @@ run_firmware_checks() (
         -D "SDKCONFIG=${validation_build_dir}/sdkconfig" build
     idf.py -B "${validation_build_dir}" merge-bin \
         -o "${validation_build_dir}/FoloToy-AI-Passport-full.bin"
+    # 記憶體用量（給省記憶體比對用）：靜態 DRAM/IRAM 用了多少，和幾個相關設定的實際值
+    idf.py -B "${validation_build_dir}" size || true
+    grep -E "WIFI_.*IRAM|LWIP_IRAM|KEEP_PEER|WIFI_STATIC_RX_BUFFER_NUM|PLACE_FUNCTIONS?_INTO_FLASH" \
+        "${validation_build_dir}/sdkconfig" || true
     python3 tools/verify_firmware.py "${validation_build_dir}"
     PYTHONDONTWRITEBYTECODE=1 python3 tools/archive_firmware.py create \
         "${validation_build_dir}" --archive-root "${repo_root}/build/firmware"
