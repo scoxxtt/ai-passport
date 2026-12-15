@@ -79,7 +79,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v6\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v7\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
     if (request.method === "GET" && url.pathname === "/tts") {
@@ -114,6 +114,7 @@ export default {
     }
     // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
     if (url.pathname === "/log") return handleLog(request, env, url);
+    if (url.pathname === "/ws") return handleWs(request, env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
     }
@@ -191,17 +192,22 @@ async function handleLog(request, env, url) {
   if (request.method === "POST") {
     const id = (request.headers.get("x-device-id") || "").toLowerCase();
     if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
-    const text = (await request.text()).slice(-8000);
-    const prev = (await env.MEM.get("log:" + id)) || "";
-    const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
-    const next = (prev + `\n---- 上傳 ${stamp}（台灣時間）----\n` + text).slice(-24000);
-    await env.MEM.put("log:" + id, next, { expirationTtl: 7 * 86400 });
+    await appendLog(env, id, await request.text());
     return new Response("ok\n");
   }
   const id = (url.searchParams.get("id") || "").toLowerCase();
   if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
   const log = (await env.MEM.get("log:" + id)) || "（還沒有紀錄）";
   return new Response(log, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+}
+
+async function appendLog(env, id, text) {
+  if (!env.MEM) return;
+  text = text.slice(-8000);
+  const prev = (await env.MEM.get("log:" + id)) || "";
+  const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
+  const next = (prev + `\n---- 上傳 ${stamp}（台灣時間）----\n` + text).slice(-24000);
+  await env.MEM.put("log:" + id, next, { expirationTtl: 7 * 86400 });
 }
 
 function deviceAllowed(env, id) {
@@ -371,52 +377,50 @@ async function raceAnswer(env, heard, hist) {
 }
 
 // ---- 串流：AI 一邊產生文字，一邊切成句子送去合成語音，第一句好了就先播 ----
-function streamAnswer(env, ctx, wavBytes, id) {
-  const { readable, writable } = new TransformStream();
-  const w = writable.getWriter();
+// frame(type, bytes)：送一格給工牌（T 文字、A 語音、I 除錯、E 結束）
+// cancelled()：工牌打斷了這一輪（常開連線才會有）：馬上停止產生、不再合成語音，
+//              對話紀錄只記已經送出語音的句子。
+const CANCELLED = "cancelled";
+async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
   const enc = new TextEncoder();
-  const frame = (type, data) => {
-    const out = new Uint8Array(5 + data.length);
-    out[0] = type.charCodeAt(0);
-    new DataView(out.buffer).setUint32(1, data.length, true);
-    out.set(data, 5);
-    return w.write(out);
+  const t0 = Date.now();
+  let firstAudio = 0;
+  const spoken = [];   // 已經開始送出語音的句子（被打斷時只記這些）
+  const speaker = makeSpeaker(env, (d) => {
+    if (!firstAudio) firstAudio = Date.now() - t0;
+    return frame("A", d);
+  }, cancelled);
+  let said = 0;
+  const say = async (sentence, remember = true) => {
+    if (cancelled()) throw new Error(CANCELLED);
+    sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
+    if (!sentence) return;
+    if (said === 0) console.log("first sentence", Date.now() - t0, "ms");
+    said++;
+    await frame("T", enc.encode(sentence));
+    speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
   };
-  const pump = (async () => {
-    const t0 = Date.now();
-    let firstAudio = 0;
-    const speaker = makeSpeaker(env, (d) => {
-      if (!firstAudio) firstAudio = Date.now() - t0;
-      return frame("A", d);
-    });
-    let said = 0;
-    const say = async (sentence) => {
-      sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
-      if (!sentence) return;
-      if (said === 0) console.log("first sentence", Date.now() - t0, "ms");
-      said++;
-      await frame("T", enc.encode(sentence));
-      speaker.add(sentence);
-    };
-    try {
-      await w.write(enc.encode("PPT2"));
-      const [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
-      console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
-      if (!heard) {
-        await say("沒聽清楚，可以再說一次嗎？");
-      } else {
-        let answer = "";
-        // AI 超過 FILLER_MS 還沒說出第一句（通常是在上網查）：先念一句「我查一下喔」，不要讓人乾等。
-        // 只念不顯示，也不記進對話紀錄。設 FILLER=0 可關掉。
-        const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
-        const filler = env.FILLER === "0" ? null : setTimeout(() => {
-          if (said === 0) { speaker.add(env.FILLER_TEXT || "我查一下喔。"); console.log("filler", Date.now() - t0, "ms"); }
-        }, fillerMs);
+  let heard = "", hist = [], answer = "";
+  try {
+    [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
+    console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+    if (cancelled()) throw new Error(CANCELLED);
+    if (!heard) {
+      await say("沒聽清楚，可以再說一次嗎？", false);
+    } else {
+      // AI 超過 FILLER_MS 還沒說出第一句（通常是在上網查）：先念一句「我查一下喔」，不要讓人乾等。
+      // 只念不顯示，也不記進對話紀錄。設 FILLER=0 可關掉。
+      const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
+      const filler = env.FILLER === "0" ? null : setTimeout(() => {
+        if (said === 0 && !cancelled()) { speaker.add(env.FILLER_TEXT || "我查一下喔。"); console.log("filler", Date.now() - t0, "ms"); }
+      }, fillerMs);
+      try {
         // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來
         await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
           answer = await groqStream(env, heard, hist, say);
         } catch (e) {
+          if (cancelled()) throw e;
           console.log("groq stream failed:", String(e.message || e).slice(0, 120));
           if (said === 0) {
             try {
@@ -427,28 +431,168 @@ function streamAnswer(env, ctx, wavBytes, id) {
             await say(answer);
           }
         }
+      } finally {
         if (filler) clearTimeout(filler);
-        console.log("answer ok", Date.now() - t0, "ms");
-        if (answer) await saveHistory(env, id, hist, heard, answer);
       }
-    } catch (e) {
-      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
-      if (said === 0) await say("AI 沒有回應：" + shortErr(e));
+      console.log("answer ok", Date.now() - t0, "ms");
+      if (answer && !cancelled()) await saveHistory(env, id, hist, heard, answer);
     }
+  } catch (e) {
+    if (!cancelled()) {
+      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      if (said === 0) await say("AI 沒有回應：" + shortErr(e), false);
+    }
+  }
+  if (cancelled()) {
+    // 被打斷：只記工牌真的有收到語音的句子，下一題才接得上「講到哪」（馬上記，下一題讀得到）
+    console.log("turn cancelled after", spoken.length, "sentences,", Date.now() - t0, "ms");
+    if (heard && spoken.length) await saveHistory(env, id, hist, heard, spoken.join("") + "（被打斷）");
     await speaker.finish();
-    console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
+    return;
+  }
+  await speaker.finish();
+  if (cancelled()) return;
+  console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
+  if (env.DEV_INFO === "1") {
+    const info = `tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}${env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : ""}` +
+      ` first_audio=${firstAudio}ms total=${Date.now() - t0}ms`;
+    await frame("I", enc.encode(info));
+  }
+  await frame("E", new Uint8Array(0));
+}
+
+// 舊入口（/chat）：一題一個 HTTP 請求，回應是 "PPT2" 加上一格一格的 frame
+function streamAnswer(env, ctx, wavBytes, id) {
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const frame = (type, data) => {
+    const out = new Uint8Array(5 + data.length);
+    out[0] = type.charCodeAt(0);
+    new DataView(out.buffer).setUint32(1, data.length, true);
+    out.set(data, 5);
+    return w.write(out);
+  };
+  const pump = (async () => {
     try {
-      if (env.DEV_INFO === "1") {
-        const info = `tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}${env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : ""}` +
-          ` first_audio=${firstAudio}ms total=${Date.now() - t0}ms`;
-        await frame("I", enc.encode(info));
-      }
-      await frame("E", new Uint8Array(0));
-      await w.close();
-    } catch (e) {}
+      await w.write(new TextEncoder().encode("PPT2"));
+      await runAnswer(env, wavBytes, id, frame);
+    } catch (e) {
+      console.log("stream failed:", String(e.message || e));
+    }
+    try { await w.close(); } catch (e) {}
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
   return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
+}
+
+// ---- 常開對話入口（/ws）：對話期間一條 WebSocket 一直開著 ----
+// 工牌 → 伺服器：
+//   文字 {"t":"start","n":輪號,"v":聲音,"p":音調,"r":語速,"dev":0/1,"edge":0/1}  開始新的一輪（上一輪沒講完就當作打斷）
+//   二進位：這一輪的錄音（16kHz μ-law）
+//   文字 {"t":"end","n":輪號}      錄完了，開始想答案
+//   文字 {"t":"cancel","n":輪號}   打斷：停止這一輪
+//   文字 {"t":"log","n":長度}      下一個二進位訊息是系統紀錄
+//   文字 {"t":"p"}                 保持連線（伺服器回 [0][P]）
+// 伺服器 → 工牌：二進位 [輪號 & 255][種類 T/A/I/E][內容]，語音切成 1KB 以下
+// 有綁 Durable Object（TALK）就交給它（每則訊息各自計 CPU，免費方案也撐得住），沒有就在這裡直接處理。
+async function handleWs(request, env, url) {
+  if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket\n", { status: 426 });
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  if (env.TALK) return env.TALK.get(env.TALK.idFromName(id)).fetch(request);
+  return wsSession(env, id);
+}
+
+export class TalkRoom {
+  constructor(state, env) { this.env = env; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    return wsSession(this.env, (url.searchParams.get("id") || "").toLowerCase());
+  }
+}
+
+function wsSession(env, id) {
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  server.accept();
+  let cur = null;        // 正在收錄音的這一輪
+  let running = null;    // 正在回答的那一輪
+  let logNext = 0;       // 下一個二進位訊息是系統紀錄
+  const send = (turn, type, data) => {
+    if (turn.cancelled) return;
+    const MAX = 1024;
+    for (let off = 0; off === 0 || off < data.length; off += MAX) {
+      const piece = data.subarray(off, off + MAX);
+      const out = new Uint8Array(2 + piece.length);
+      out[0] = turn.n & 255;
+      out[1] = type.charCodeAt(0);
+      out.set(piece, 2);
+      try { server.send(out); } catch (e) { turn.cancelled = true; return; }
+      if (data.length === 0) break;
+    }
+  };
+  const cancel = (t) => { if (t && !t.cancelled) { t.cancelled = true; console.log("ws cancel turn", t.n); } };
+  server.addEventListener("message", (ev) => {
+    if (typeof ev.data !== "string") {
+      const u8 = new Uint8Array(ev.data);
+      if (logNext) {
+        logNext = 0;
+        appendLog(env, id, new TextDecoder().decode(u8)).catch((e) => console.log("log save failed:", String(e.message || e)));
+        return;
+      }
+      if (cur && !cur.ended && cur.bytes + u8.length <= MAX_UPLOAD / 2) { cur.chunks.push(u8); cur.bytes += u8.length; }
+      return;
+    }
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.t === "start") {
+      cancel(cur); cancel(running);
+      cur = { n: m.n | 0, chunks: [], bytes: 0, ended: false, cancelled: false, opts: m };
+    } else if (m.t === "end" && cur && cur.n === (m.n | 0) && !cur.ended) {
+      const turn = cur;
+      turn.ended = true;
+      running = turn;
+      const ulaw = new Uint8Array(turn.bytes);
+      let off = 0;
+      for (const c of turn.chunks) { ulaw.set(c, off); off += c.length; }
+      turn.chunks = null;
+      const pcm = ulawToPcm(ulaw);
+      const tenv = voiceFrom(env, turn.opts);
+      const frame = async (type, data) => send(turn, type, data);
+      (async () => {
+        if (pcm.length < 16000 * 2 * 0.3) {
+          send(turn, "T", new TextEncoder().encode("太短了，按一下再說一次。"));
+          send(turn, "E", new Uint8Array(0));
+          return;
+        }
+        await runAnswer(tenv, wav(pcm, 16000), id, frame, () => turn.cancelled);
+      })().catch((e) => console.log("ws turn failed:", String(e.message || e)));
+    } else if (m.t === "cancel") {
+      if (running && running.n === (m.n | 0)) cancel(running);
+      if (cur && cur.n === (m.n | 0)) cancel(cur);
+    } else if (m.t === "log") {
+      logNext = 1;
+    } else if (m.t === "p") {
+      // 回一聲讓工牌知道連線還活著（輪號 0、種類 P）
+      try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }
+    }
+  });
+  const closeAll = () => { cancel(cur); cancel(running); };
+  server.addEventListener("close", closeAll);
+  server.addEventListener("error", closeAll);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+// 常開連線送來的語音設定（跟 x-voice 等標頭同樣的檢查）
+function voiceFrom(env, o) {
+  const ok = (v, re) => (typeof v === "string" && re.test(v) ? v : null);
+  const e = Object.create(env);
+  e.TTS_VOICE = ok(o.v, /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
+  e.TTS_PITCH = ok(o.p, /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
+  e.TTS_RATE = ok(o.r, /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  if (o.edge) e.TTS_FORCE_EDGE = "1";
+  e.DEV_INFO = o.dev ? "1" : "";
+  return lazyProsody(e);
 }
 
 // 工牌設定選單選的聲音／音調／語速（x-voice、x-pitch、x-rate），格式不對就用預設
@@ -481,7 +625,7 @@ function lazyProsody(env) {
 }
 
 // 語音合成排隊：最多同時合成 2 句（先把下一句準備好），但一定照順序送出
-function makeSpeaker(env, write) {
+function makeSpeaker(env, write, cancelled = () => false) {
   let chain = Promise.resolve();
   let active = 0;
   // 有設 Azure：先把這個月用了多少字讀出來（跟聽寫同時進行，不拖慢）
@@ -498,12 +642,19 @@ function makeSpeaker(env, write) {
   };
   return {
     stats,
-    add(text) {
+    add(text, onStart = null) {
       const job = { buf: [], live: false };
+      // 第一段語音真的送出去時通知（被打斷時用來知道講到哪一句）
+      const out = (c) => {
+        if (cancelled()) return;
+        if (onStart) { onStart(); onStart = null; }
+        return write(c);
+      };
       job.done = acquire()
         .then(async () => {
+          if (cancelled()) return;   // 被打斷了：後面的句子不用再合成
           let got = 0;
-          const onChunk = (c) => { got++; return job.live ? write(c) : void job.buf.push(c); };
+          const onChunk = (c) => { got++; return job.live ? out(c) : void job.buf.push(c); };
           if (budget) {
             const b = await budget;
             try {
@@ -532,7 +683,7 @@ function makeSpeaker(env, write) {
         .catch((e) => console.log("tts failed:", String(e.message || e).slice(0, 80)))
         .finally(release);
       chain = chain.then(async () => {
-        for (const c of job.buf) await write(c);   // 先送已經合成好的部分
+        for (const c of job.buf) await out(c);     // 先送已經合成好的部分
         job.buf = [];
         job.live = true;                            // 之後收到的直接送
         await job.done;

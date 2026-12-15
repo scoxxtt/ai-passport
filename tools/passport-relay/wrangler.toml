@@ -2,3 +2,12 @@ name = "passport-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
+
+# 常開對話入口（/ws）用的 Durable Object：免費方案也能讓一條連線一直開著
+[[durable_objects.bindings]]
+name = "TALK"
+class_name = "TalkRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TalkRoom"]
