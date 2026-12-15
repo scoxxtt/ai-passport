@@ -38,6 +38,9 @@ extern const int avatar_idle_count;
 extern const lv_image_dsc_t *const avatar_head[];   // 待機動作（只換頭部那塊）：轉頭A、轉頭B、噘嘴、小泡泡、大泡泡、泡泡破
 extern const int avatar_head_xy[][2];
 extern const int avatar_head_count;
+LV_IMAGE_DECLARE(avatar_wink);                        // 泡泡最大那格眨單邊眼的小圖（見 tools/avatar/make_wink.py）
+extern const int avatar_wink_head;
+extern const int avatar_wink_xy[2];
 extern const int avatar_egg_head;                   // 隱藏表情的替身：用哪一張頭部圖（-1 = 沒有）
 extern const lv_image_dsc_t *const avatar_egg[];    // 隱藏表情：使用者放進 assets/easter_egg/ 的圖（整張）
 extern const int avatar_egg_count;
@@ -192,6 +195,7 @@ static bool s_type_done = true;    // 全部打完了
 typedef struct { int8_t frame; uint8_t ticks; } sway_step_t;
 static const sway_step_t *s_sway;  // 正在做的待機動作（NULL = 沒在做）
 static lv_obj_t *s_head;           // 待機動作的頭部圖（疊在人物上面）
+static lv_obj_t *s_wink;           // 疊在頭部圖上的單眼眨眼小圖
 static lv_timer_t *s_face_timer;
 static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
 static int s_blink_left;          // 還要閉眼幾格
@@ -289,7 +293,7 @@ static lv_obj_t *detach_screen(void)
     s_scr = NULL;
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
-    s_glyph = s_cursor = s_scan = s_dlg = s_head = NULL;
+    s_glyph = s_cursor = s_scan = s_dlg = s_head = s_wink = NULL;
     s_egg_fx = s_egg_bar = NULL;
     s_dev = NULL;
     s_sway = NULL;
@@ -351,7 +355,8 @@ static void apply_state(void)
 //   歪頭：瞇眼笑 → 往左歪 → 回正 → 往右歪 → 回正（整張圖）
 //   左右看：轉頭看一邊 → 正面 → 看另一邊 → 正面（只換頭部那塊）
 //   泡泡糖：噘嘴 → 小泡泡 → 大泡泡 → 破掉 → 正面（只換頭部那塊）
-// 每一步是（第幾張圖, 停幾格），一格 60ms。-1 = 原本的臉，0～4 = 整張待機圖，10 以上 = 頭部圖。
+// 每一步是（第幾張圖, 停幾格），一格 60ms。-1 = 原本的臉，0～4 = 整張待機圖，10 以上 = 頭部圖，
+// 19 = 泡泡最大那張再眨單邊眼。
 // 開始錄音／說話、按確認鍵叫出對話框會立刻中斷。
 static const sway_step_t SWAY_TILT[] = {
     {0, 3}, {2, 2}, {1, 6}, {2, 2}, {0, 2}, {3, 2}, {4, 6}, {3, 2}, {0, 4}, {-1, 0},
@@ -360,7 +365,7 @@ static const sway_step_t SWAY_LOOK[] = {
     {10, 25}, {-1, 4}, {11, 25}, {-1, 0},
 };
 static const sway_step_t SWAY_BUBBLE[] = {
-    {12, 12}, {13, 12}, {14, 22}, {15, 18}, {-1, 0},
+    {12, 12}, {13, 12}, {14, 7}, {19, 9}, {14, 6}, {15, 18}, {-1, 0},
 };
 static sway_step_t s_egg_steps[] = { {-1, 50}, {-1, 0} };   // 隱藏表情替身：停約 3 秒（第一格按下去時填入）
 static int s_egg_i = -1;          // 使用者彩蛋圖播到第幾步（-1 = 沒在播）
@@ -375,8 +380,14 @@ static void sway_show(int frame)
 {
     bool egg = frame >= 20 && frame - 20 < avatar_egg_count;   // 20 以上：使用者的彩蛋圖（整張）
     bool full = (frame >= 0 && frame < 10) || egg;
+    bool wink = frame == 19 && s_wink;
+    if (frame == 19) frame = 10 + avatar_wink_head;   // 沒有眨眼小圖時就停在原本那張
     bool head = frame >= 10 && frame < 20 && s_head;
     lv_image_set_src(s_face, egg ? avatar_egg[frame - 20] : full ? avatar_idle[frame] : &avatar_base);
+    if (s_wink) {
+        if (wink) lv_obj_remove_flag(s_wink, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_wink, LV_OBJ_FLAG_HIDDEN);
+    }
     if (head) {
         int i = frame - 10;
         lv_image_set_src(s_head, avatar_head[i]);
@@ -841,6 +852,12 @@ void chat_ui_show_main(void)
         s_head = lv_image_create(face);
         lv_image_set_src(s_head, avatar_head[0]);
         lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+        if (avatar_wink_head >= 0 && avatar_wink_head < avatar_head_count) {
+            s_wink = lv_image_create(s_head);   // 跟著頭部圖移動
+            lv_image_set_src(s_wink, &avatar_wink);
+            lv_obj_set_pos(s_wink, avatar_wink_xy[0], avatar_wink_xy[1]);
+            lv_obj_add_flag(s_wink, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (avatar_egg_count > 0 && avatar_egg_fx) {   // 彩蛋掃描線：每 12px 一條很淡的青線＋一條往下掃的亮線，平常藏著
         s_egg_fx = lv_obj_create(s_scr);

@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.41"
+#define FW_VERSION        "0.0.42"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -75,6 +75,14 @@ static int64_t s_last_log_us;
 static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
 static volatile bool s_answering;           // 錄完了、正在等回答或播回答
 static volatile bool s_interrupt;           // 回答中按了確認鍵：停掉這次回答
+static volatile int64_t s_intr_us;          // 打斷的時間（量「打斷後多久開始錄音、多久聽到下一句」）
+static volatile bool s_intr_rec_logged;
+static void interrupt_now(void)
+{
+    s_intr_us = esp_timer_get_time();
+    s_intr_rec_logged = false;
+    s_interrupt = true;
+}
 static volatile bool s_warm_force;          // 剛開機／螢幕剛被叫醒：不等 20 秒，馬上預熱連線
 static volatile bool s_busy;
 static volatile bool s_wake_guard;   // 剛從休眠醒來，叫醒的按鍵還沒放開        // 正在對話 / 設定 Wi-Fi
@@ -208,7 +216,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         if (settings_tap_mode()) {
             if (ev != BSP_BTN_PRESS) return;
             if (s_busy && s_answering) {
-                s_interrupt = true;    // 回答中按一下＝打斷，馬上接著聽下一句
+                interrupt_now();       // 回答中按一下＝打斷，馬上接著聽下一句
             } else if (s_busy) {
                 s_holding = false;     // 聆聽中再按一下＝結束
             } else {
@@ -221,7 +229,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
                 if (!s_busy) send_ev(EV_TALK);
                 else {
                     s_talk_pending = true;    // 上一輪還沒結束：結束後馬上接著錄
-                    if (s_answering) s_interrupt = true;   // 正在等或播回答：打斷它
+                    if (s_answering) interrupt_now();   // 正在等或播回答：打斷它
                 }
             } else if (ev == BSP_BTN_RELEASE) {
                 s_holding = false;
@@ -330,6 +338,10 @@ static void audio_idle_check(void)
 // ---- 對講 ----
 static void cb_seconds(int sec)
 {
+    if (s_intr_us && !s_intr_rec_logged) {
+        s_intr_rec_logged = true;
+        ESP_LOGI(TAG, "dev: interrupt -> recording %d ms", (int)((esp_timer_get_time() - s_intr_us) / 1000));
+    }
     char buf[64];
     if (settings_tap_mode()) snprintf(buf, sizeof(buf), "聆聽中 %d 秒", sec);
     else snprintf(buf, sizeof(buf), "錄音中 %d 秒", sec);
@@ -343,7 +355,26 @@ static void cb_text(const char *t)
     chat_ui_set_answer(t);
     if (s_test_ans) snprintf(s_test_ans, 1024, "%s", t);
 }
-static void cb_speaking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
+static volatile bool s_test_intr;       // ppt test <n> interrupt：每題回答開始 1.2 秒後自動打斷，馬上問下一題
+static esp_timer_handle_t s_test_intr_timer;
+static void test_intr_fire(void *arg) { (void)arg; if (s_answering) interrupt_now(); }
+static void cb_speaking(void)
+{
+    s_answering = true;
+    if (s_intr_us) {   // 上一句被打斷：從按下確認鍵到聽到這一句（中間包含你講話的時間）
+        ESP_LOGI(TAG, "dev: interrupt -> first audio %d ms (includes speaking)",
+                 (int)((esp_timer_get_time() - s_intr_us) / 1000));
+        s_intr_us = 0;
+    }
+    if (s_test_intr && s_test_clip >= 0) {
+        if (!s_test_intr_timer) {
+            const esp_timer_create_args_t a = { .callback = test_intr_fire, .name = "testintr" };
+            esp_timer_create(&a, &s_test_intr_timer);
+        }
+        if (s_test_intr_timer) esp_timer_start_once(s_test_intr_timer, 1200 * 1000);
+    }
+    chat_ui_set_state(CHAT_UI_SPEAKING, "回答中");
+}
 static void cb_level(int lv) { chat_ui_set_level(lv); }
 
 static void show_idle(void)
@@ -756,8 +787,8 @@ static void do_test(int n)
     int ok = 0, fail = 0;
     s_test_stop = false;
     bool quiet = !s_test_loud;
-    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s", n, FW_VERSION, settings_get(SET_DEV),
-             quiet ? "muted" : "loud");
+    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s%s", n, FW_VERSION, settings_get(SET_DEV),
+             quiet ? "muted" : "loud", s_test_intr ? " interrupt" : "");
     test_heap("TEST idle");
     s_test_ans = malloc(1024);
     for (int i = 1; i <= n && !s_test_stop; i++) {
@@ -781,6 +812,8 @@ static void do_test(int n)
         int64_t t0 = esp_timer_get_time();
         esp_err_t r = talk_once(false);
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
+        bool intr = s_interrupt;
+        if (s_test_intr_timer) esp_timer_stop(s_test_intr_timer);
         s_test_clip = -1;
         s_holding = false;
         if (r == ESP_OK) { ok++; show_idle(); } else fail++;
@@ -797,15 +830,16 @@ static void do_test(int n)
             for (char *p = ans; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
             ESP_LOGI("ppt", "ANS q=%d %s", q + 1, ans);
         }
-        ESP_LOGI("ppt", "TEST %d/%d q=%d %s %d ms free=%u largest=%u min=%u%s%s", i, n, q + 1, r == ESP_OK ? "ok" : "FAIL", ms,
+        ESP_LOGI("ppt", "TEST %d/%d q=%d %s %d ms free=%u largest=%u min=%u%s%s%s", i, n, q + 1, r == ESP_OK ? "ok" : "FAIL", ms,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), intr ? " intr" : "",
                  r == ESP_OK ? "" : " err=", r == ESP_OK ? "" : s_last_err);
         s_audio_used_us = s_last_input_us = esp_timer_get_time();
         xQueueReset(s_queue);
         s_busy = false;
-        for (int w = 0; w < 5 && !s_test_stop; w++) {   // 停 5 秒，背景工作照常
+        // 打斷模式：像真人一樣打斷後馬上問下一題（不停）；平常停 5 秒，背景工作照常
+        for (int w = 0; w < (intr ? 0 : 5) && !s_test_stop; w++) {
             vTaskDelay(pdMS_TO_TICKS(1000));
             bg_check();
         }
@@ -814,6 +848,7 @@ static void do_test(int n)
     s_test_ans = NULL;
     if (quiet) test_mute(false);
     s_test_loud = false;
+    s_test_intr = false;
     ESP_LOGI("ppt", "TEST end ok=%d fail=%d%s", ok, fail, s_test_stop ? " (stopped)" : "");
     test_heap("TEST after");
 }
@@ -844,7 +879,7 @@ static bool hex_decode(const char *in, char *out, size_t cap)
 //   ppt info                       版本、ID、Wi-Fi、記憶體
 //   ppt wifi <名稱hex> <密碼hex>    記住這組 Wi-Fi，然後重開機去連（沒密碼就只給名稱）
 //   ppt dev <0|1|2>                開發者模式：關閉／開啟／開+Edge
-//   ppt test <輪數> [loud]          自動測試（預設靜音；加 loud 照常出聲）
+//   ppt test <輪數> [loud] [interrupt]  自動測試（預設靜音；加 loud 照常出聲；加 interrupt 每題回答 1.2 秒後自動打斷、馬上問下一題）
 //   ppt stop                       停止自動測試（這一輪跑完就停）
 static void serial_cmd(char *line)
 {
@@ -877,6 +912,7 @@ static void serial_cmd(char *line)
         int n = atoi(cmd + 5);
         if (n < 1 || n > 50) { ESP_LOGW("ppt", "ERR test: 1..50 rounds"); return; }
         s_test_loud = strstr(cmd + 5, "loud") != NULL;
+        s_test_intr = strstr(cmd + 5, "interrupt") != NULL;
         if (s_busy || s_menu_open || s_test_rounds) { ESP_LOGW("ppt", "BUSY"); return; }
         s_test_rounds = n;
         send_ev(EV_TEST);

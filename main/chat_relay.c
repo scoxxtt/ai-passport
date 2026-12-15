@@ -205,6 +205,13 @@ static void log_heap(const char *where)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
+// 開發者模式：檢查記憶體的帳本有沒有被寫壞（壞了就記下是在哪一步之前發生的）
+static bool s_heap_check;
+static void heap_check(const char *where)
+{
+    if (s_heap_check && !heap_caps_check_integrity_all(true)) ESP_LOGE(TAG, "dev: HEAP CORRUPT at %s", where);
+}
+
 // ---- 播放：把任意取樣率的單聲道 PCM 轉成 16kHz 送出（線性內插）----
 typedef struct {
     uint32_t pos;      // 下一個輸出樣本在輸入中的位置（Q16，可以是 -1 表示上一段的最後一個）
@@ -536,6 +543,7 @@ void chat_relay_keep_warm(int idle_limit_s, bool force)
         return;
     }
     if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;   // 正在對話
+    heap_check("warm");
     esp_http_client_handle_t c = client_get();
     if (c) {
         // 背景小請求：卡住就快點放棄，別讓對話等（強制預熱多給一點時間，開機那次要完整握手）
@@ -559,6 +567,7 @@ void chat_relay_keep_warm(int idle_limit_s, bool force)
         }
         if (!s_last_talk_us) s_last_talk_us = now;
     }
+    heap_check("warm end");
     xSemaphoreGive(s_lock);
 }
 
@@ -638,7 +647,10 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     uint8_t *buf = NULL;
     char *text = NULL;
     bool keep_conn = false;
+    bool aborted = false;   // 被打斷：連線上還有沒讀完的資料
+    s_heap_check = io->dev;
     log_heap("start");
+    heap_check("start");
 
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     esp_http_client_handle_t c = NULL;
@@ -699,6 +711,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     }
     ESP_LOGI(TAG, "open %d ms (%s)", (int)((esp_timer_get_time() - t_open) / 1000), fresh ? "new" : "reused");
     log_heap("tls");
+    heap_check("tls");
 
     // 3. 把緩衝裡的聲音送出去，直到錄音結束而且緩衝清空
     int sent_chunks = 0;
@@ -739,14 +752,23 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (rec.sb) { vStreamBufferDelete(rec.sb); rec.sb = NULL; }
     mp3_reserve();
     log_heap("reserve");
+    heap_check("reserve");
 
-    // 4. 等回答
-    int64_t len = esp_http_client_fetch_headers(c);
+    // 4. 等回答。每 0.2 秒看一次有沒有被打斷，「思考中」按確認鍵也能馬上放棄，不用等伺服器
+    esp_http_client_set_timeout_ms(c, READ_POLL_MS);
+    esp_log_level_set("HTTP_CLIENT", ESP_LOG_ERROR);   // 每次等不到都會印一行警告，會把紀錄洗掉
+    int64_t len;
+    for (int waited = 0;; waited += READ_POLL_MS) {
+        len = esp_http_client_fetch_headers(c);
+        if (len != -ESP_ERR_HTTP_EAGAIN || stopped(io) || waited >= TALK_TIMEOUT_MS) break;
+    }
+    esp_log_level_set("HTTP_CLIENT", ESP_LOG_WARN);
     int status = esp_http_client_get_status_code(c);
     ESP_LOGI(TAG, "status=%d len=%lld", status, (long long)len);
     if (io->dev) ESP_LOGI(TAG, "dev: answer headers %d ms after upload", (int)((esp_timer_get_time() - s_t_sent) / 1000));
     if (stopped(io)) {   // 等回答的時候就被打斷了：不聽了，連線丟掉（還有沒讀完的資料）
         ESP_LOGI(TAG, "interrupted before answer");
+        aborted = true;
         result = ESP_OK;
         goto done;
     }
@@ -796,6 +818,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
     if (stopped(io)) {   // 播到一半被打斷：連線上還有沒讀完的回答，不能再用，丟掉
         ESP_LOGI(TAG, "interrupted while speaking");
         keep_conn = false;
+        aborted = true;
         result = ESP_OK;
         goto done;
     }
@@ -811,6 +834,10 @@ done:
     if (rec.sb) vStreamBufferDelete(rec.sb);
     if (!locked || !c) {
         // 還沒開始用連線就出錯：不動連線
+    } else if (aborted) {
+        // 被打斷（讀到一半丟下）：整個連線連快速重連的憑證一起丟掉，下一句重新完整連線。
+        // 沿用被打斷那條連線留下的東西，曾經把記憶體寫壞、接著當機（v0.0.39）。
+        client_destroy();
     } else if (keep_conn && c) {
         drain(c);
         s_last_ok_us = esp_timer_get_time();
@@ -826,5 +853,6 @@ done:
     free(text);
     mp3_unreserve();   // 沒用到（出錯或舊格式）就還回去
     log_heap("end");
+    heap_check(aborted ? "end (interrupted)" : "end");
     return result;
 }

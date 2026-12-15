@@ -9,6 +9,8 @@
   3. --dev：設定開發者模式（0 關閉、1 開啟、2 開+Edge）
   4. --rounds：讓工牌用 10 題預錄問題輪流自己問（預設靜音，--loud 才出聲），
      摘要會逐題列出答對沒、花多久、剩多少記憶體
+     加 --interrupt：每題回答開始 1.2 秒後自動打斷、馬上問下一題（要 v0.0.42 以後），
+     摘要會列出打斷後多久開始錄音、多久聽到下一句
 全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
 
 例：
@@ -201,21 +203,24 @@ def question_table(lines):
         if m:
             ans[int(m.group(1))] = m.group(2).strip()
             continue
-        m = re.search(r"ppt: TEST (\d+)/\d+ q=(\d+) (ok|FAIL) (\d+) ms.*?min=(\d+)(?: err=(.*))?", l)
+        m = re.search(r"ppt: TEST (\d+)/\d+ q=(\d+) (ok|FAIL) (\d+) ms.*?min=(\d+)( intr)?(?: err=(.*))?", l)
         if m:
             q = int(m.group(2))
             text = ans.pop(q, "")
-            rows.append((int(m.group(1)), q, m.group(3), int(m.group(4)), int(m.group(5)), m.group(6) or "", text,
-                         heard.pop(q, None)))
+            rows.append((int(m.group(1)), q, m.group(3), int(m.group(4)), int(m.group(5)), m.group(7) or "", text,
+                         heard.pop(q, None), bool(m.group(6))))
     if not rows:
         return
     print("\n----- 逐題結果 -----")
     print("  輪  題   結果   秒數   最低記憶體  聽到的題目 → 回答開頭")
-    right = misheard = 0
-    for rnd, q, st, ms, mn, err, text, h in rows:
+    right = misheard = intr_n = 0
+    for rnd, q, st, ms, mn, err, text, h, intr in rows:
         heard_ok = h is None or _has(h, *HEARD_KEYS[q - 1])
         if st != "ok":
             verdict = "失敗"
+        elif intr:
+            verdict = "打斷"      # 回答被故意打斷：只看有沒有出錯，不判斷對錯
+            intr_n += 1
         elif not text:
             verdict = "沒回答"
         elif QUESTIONS[q - 1][1](text):
@@ -228,7 +233,8 @@ def question_table(lines):
             verdict = "答錯"
         tail = err if st != "ok" else (f"{h[:20]} → " if h is not None else "") + text[:30]
         print(f"  {rnd:>2}  Q{q:<2}  {verdict:<4} {ms / 1000:>6.1f}  {mn:>9}  {tail}")
-    print(f"  答對 {right}/{len(rows)}，聽錯 {misheard}（題目被語音辨識聽錯，不算 AI 答錯）")
+    print(f"  答對 {right}/{len(rows) - intr_n}，聽錯 {misheard}（題目被語音辨識聽錯，不算 AI 答錯）"
+          + (f"，打斷 {intr_n} 題（不判斷對錯）" if intr_n else ""))
     print("  題目：" + "；".join(f"Q{i + 1} {q[0]}" for i, q in enumerate(QUESTIONS)))
 
 
@@ -240,13 +246,24 @@ def summary(lines):
     def count(word):
         return sum(1 for l in lines if word in l)
     for word in ["rst:", "alloc failed", "out of memory", "open failed", "talk error", "-0x",
-                 "Guru", "Backtrace", "abort", "overflow", "opening Wi-Fi setup hotspot"]:
+                 "Guru", "Backtrace", "abort", "overflow", "HEAP CORRUPT", "opening Wi-Fi setup hotspot"]:
         n = count(word)
         if n:
             print(f"  {word}: {n} 次")
     mins = [int(m.group(1)) for l in lines for m in [re.search(r"min=(\d+)", l)] if m]
     if mins:
         print(f"  開機以來最少剩下的記憶體：{min(mins)} bytes")
+    def ms_list(pat):
+        return [int(m.group(1)) for l in lines for m in [re.search(pat, l)] if m]
+    rec = ms_list(r"interrupt -> recording (\d+) ms")
+    aud = ms_list(r"interrupt -> first audio (\d+) ms")
+    up = ms_list(r"first audio (\d+) ms after upload")
+    if rec:
+        print(f"  打斷後開始錄音：平均 {sum(rec) / len(rec):.0f} ms（最慢 {max(rec)} ms，{len(rec)} 次）")
+    if aud:
+        print(f"  打斷後聽到下一句（含講話時間）：平均 {sum(aud) / len(aud) / 1000:.1f} 秒（最慢 {max(aud) / 1000:.1f} 秒）")
+    if up:
+        print(f"  講完到聽到回答：平均 {sum(up) / len(up) / 1000:.1f} 秒（最慢 {max(up) / 1000:.1f} 秒）")
     question_table(lines)
     for i, l in enumerate(lines):
         if "rst:" in l and i > 5:
@@ -263,6 +280,7 @@ def main():
     ap.add_argument("--dev", type=int, choices=[0, 1, 2], help="開發者模式 0/1/2")
     ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
     ap.add_argument("--loud", action="store_true", help="測試時照常出聲（預設靜音：照常解碼播放，只是音量 0）")
+    ap.add_argument("--interrupt", action="store_true", help="每題回答 1.2 秒後自動打斷、馬上問下一題（v0.0.42 以後）")
     ap.add_argument("--log", default="badge-test.txt")
     a = ap.parse_args()
 
@@ -314,13 +332,13 @@ def main():
 
     if a.rounds > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
-        b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else ""))
+        b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
         if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
             print("工牌沒有開始測試")
         else:
-            print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}）…")
+            print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}{'，每題打斷' if a.interrupt else ''}）…")
             done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
-                                echo=r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort")
+                                echo=r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort|CORRUPT|interrupt ->")
             if not done:
                 print("等太久沒結束（可能卡住了）")
             b.read_until(r"$^", 5)  # 多收 5 秒紀錄
