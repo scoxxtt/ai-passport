@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.36"
+#define FW_VERSION        "0.0.37"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -140,10 +140,14 @@ static char s_last_err[96];             // 上一輪失敗原因（測試紀錄�
 typedef enum { SCR_ON, SCR_DIM, SCR_OFF } screen_t;
 static volatile screen_t s_screen = SCR_ON;
 
+static bool on_cable_now(void);
+
 static void screen_set(screen_t st)
 {
     s_screen = st;
     bsp_display_backlight(st == SCR_ON ? settings_brightness_pct() : st == SCR_DIM ? DIM_PCT : 0);
+    // 用電池、螢幕變暗或關掉：Wi-Fi 改深度省電（插著線不省，讓電腦測試照常跑）
+    chat_net_power_save_deep(st != SCR_ON && !on_cable_now());
 }
 
 static void touch_activity(void)
@@ -554,6 +558,8 @@ static void enter_deep_sleep(void)
     esp_restart();   // 不會到這裡
 }
 
+static bool on_cable_now(void) { return s_charging || usb_serial_jtag_is_connected(); }
+
 // 每秒檢查一次：螢幕變暗／關閉、音訊晶片休息、深度睡眠、選單逾時
 static void power_check(void)
 {
@@ -564,7 +570,8 @@ static void power_check(void)
     if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) menu_close();
 
     // 插著線（充電中，或接著電腦 USB）：只變到最暗，不關螢幕、不休眠
-    bool on_cable = s_charging || usb_serial_jtag_is_connected();
+    bool on_cable = on_cable_now();
+    if (on_cable) chat_net_power_save_deep(false);   // 變暗後才插上線：回到輕度省電
     int off_s = settings_screen_off_s();
     int dim_s = DIM_AFTER_S;
     if (off_s > 0 && off_s - DIM_BEFORE_OFF_S < dim_s) dim_s = off_s - DIM_BEFORE_OFF_S;
@@ -774,8 +781,17 @@ static void do_test(int n)
         s_holding = false;
         if (r == ESP_OK) { ok++; show_idle(); } else fail++;
         if (s_test_ans) {
-            for (char *p = s_test_ans; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
-            ESP_LOGI("ppt", "ANS q=%d %s", q + 1, s_test_ans);
+            // 伺服器的回答開頭是「你問：<聽到的題目>」換行，再接回答：分成兩行記，方便分辨是聽錯還是答錯
+            char *ans = s_test_ans;
+            static const char HEARD[] = "你問：";
+            if (strncmp(ans, HEARD, sizeof(HEARD) - 1) == 0) {
+                char *nl = strchr(ans, '\n');
+                if (nl) *nl = '\0';
+                ESP_LOGI("ppt", "HEARD q=%d %s", q + 1, ans + sizeof(HEARD) - 1);
+                ans = nl ? nl + 1 : ans + strlen(ans);
+            }
+            for (char *p = ans; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+            ESP_LOGI("ppt", "ANS q=%d %s", q + 1, ans);
         }
         ESP_LOGI("ppt", "TEST %d/%d q=%d %s %d ms free=%u largest=%u min=%u%s%s", i, n, q + 1, r == ESP_OK ? "ok" : "FAIL", ms,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),

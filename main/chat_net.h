@@ -28,6 +28,11 @@ esp_err_t chat_net_connect(int timeout_ms);
 bool chat_net_connected(void);
 int chat_net_rssi(void);   // 目前連線的訊號強度（dBm）；沒連上回傳 -127
 
+// Wi-Fi 省電：deep = true 時改成深度省電（連線保持，喚醒不用重連）；false 回到平常的輕度省電。
+void chat_net_power_save_deep(bool deep);
+// 跟伺服器來回時關掉省電（on = true），做完再打開（回到上面設定的深度或輕度）。
+void chat_net_radio_fast(bool on);
+
 // 開熱點 + 設定網頁，直到使用者選好網路並成功連上才返回（成功的網路會被記住）。
 // ap_name 輸出熱點名稱（給畫面顯示），status 回報進度。
 esp_err_t chat_net_run_setup(char *ap_name, size_t ap_cap,

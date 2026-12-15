@@ -6,6 +6,7 @@
 // 回傳格式（見 passport-relay/src/index.js）：
 //   "PPT1" | text_len u32 | text | rate u32 | 語音…（小端序）
 //   rate = 0：沒有語音；rate = RATE_MP3：後面是 MP3（在這裡解碼）；其他：16-bit 單聲道 PCM 的取樣率
+#include "chat_net.h"
 #include "chat_relay.h"
 
 #include "bsp_audio.h"
@@ -497,7 +498,7 @@ void chat_relay_release(void)
 // 多等 0.1～0.3 秒（加密握手要來回好幾次）。做完再打開省電。
 static void radio_fast(bool on)
 {
-    esp_wifi_set_ps(on ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+    chat_net_radio_fast(on);
 }
 
 // 同一個 client 重複使用時，上一個請求設的標頭會一直留著。上傳紀錄設的

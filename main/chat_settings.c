@@ -8,13 +8,14 @@ typedef struct {
     const char *key;            // NVS key
     uint8_t def;                // 預設選項
     uint8_t count;
-    const char *labels[5];
+    const char *labels[8];
 } setting_def_t;
 
 static const setting_def_t DEFS[SET_COUNT] = {
     [SET_BRIGHT] = { "亮度", "bri", 3, 5, { "20%", "40%", "60%", "80%", "100%" } },
-    [SET_SCREEN] = { "螢幕關閉", "scr", 1, 4, { "30 秒", "1 分鐘", "3 分鐘", "永不" } },
-    [SET_SLEEP]  = { "自動休眠", "slp", 1, 4, { "5 分鐘", "15 分鐘", "30 分鐘", "永不" } },
+    // v0.0.37 換了選項：改用新的 NVS key，舊版存的索引不再讀（一律從新預設開始）
+    [SET_SCREEN] = { "螢幕關閉", "scr2", 2, 8, { "1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不" } },
+    [SET_SLEEP]  = { "自動休眠", "slp2", 4, 8, { "1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不" } },
     [SET_MODE]   = { "對話模式", "mode", 0, 2, { "按住說話", "按一下開始" } },
     [SET_VOICE]  = { "聲音", "voice", 0, 2, { "曉臻", "曉雨" } },
     [SET_PITCH]  = { "音調", "pitch", 2, 4, { "原聲", "稍高", "高", "更高" } },
@@ -23,8 +24,8 @@ static const setting_def_t DEFS[SET_COUNT] = {
 };
 
 static const int BRIGHT_PCT[] = { 20, 40, 60, 80, 100 };
-static const int SCREEN_S[] = { 30, 60, 180, 0 };
-static const int SLEEP_S[] = { 300, 900, 1800, 0 };
+static const int SCREEN_S[] = { 60, 180, 300, 600, 1800, 3600, 7200, 0 };
+static const int SLEEP_S[] = { 60, 180, 300, 600, 1800, 3600, 7200, 0 };
 static const char *const VOICES[] = { "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural" };
 static const char *const PITCHES[] = { "+0Hz", "+15Hz", "+25Hz", "+35Hz" };
 static const char *const RATES[] = { "-5%", "+10%", "+25%" };

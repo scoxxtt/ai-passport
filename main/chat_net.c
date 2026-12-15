@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define PS_LISTEN_INTERVAL 5   // 約 0.5 秒醒一次（一般路由器 beacon 間隔 102 ms）
+
 static const char *TAG = "chat_net";
 
 #define BIT_GOT_IP   BIT0
@@ -222,6 +224,7 @@ static bool try_connect_ch(const char *ssid, const char *pass, int timeout_ms, u
     memcpy(sta.sta.password, pass, strnlen(pass, sizeof(sta.sta.password)));
     sta.sta.channel = channel;
     sta.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    sta.sta.listen_interval = PS_LISTEN_INTERVAL;   // 深度省電時每幾個 beacon 醒一次（連線時就要告訴路由器）
     bool prev_auto = s_auto;
     s_auto = false;                       // 這段自己控制重試次數
     esp_wifi_disconnect();
@@ -387,6 +390,32 @@ int chat_net_rssi(void)
     return ap.rssi;
 }
 
+// ---- Wi-Fi 省電 ----
+// 平常：輕度省電（MIN_MODEM，每個 DTIM 醒來收資料）。
+// 用電池而且螢幕變暗／關掉時：深度省電（MAX_MODEM，每 PS_LISTEN_INTERVAL 個 beacon 才醒一次），連線保持。
+// 跟伺服器來回時：完全不省電（回應比較快），做完回到上面兩種之一。
+static volatile bool s_ps_deep;
+static volatile bool s_ps_fast;
+
+static void ps_apply(void)
+{
+    esp_wifi_set_ps(s_ps_fast ? WIFI_PS_NONE : s_ps_deep ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+}
+
+void chat_net_power_save_deep(bool deep)
+{
+    if (s_ps_deep == deep) return;
+    s_ps_deep = deep;
+    ESP_LOGI(TAG, "wifi power save %s", deep ? "deep" : "normal");
+    if (!s_ps_fast) ps_apply();
+}
+
+void chat_net_radio_fast(bool on)
+{
+    s_ps_fast = on;
+    ps_apply();
+}
+
 esp_err_t chat_net_connect(int timeout_ms)
 {
     xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
@@ -396,7 +425,7 @@ esp_err_t chat_net_connect(int timeout_ms)
         xSemaphoreGive(s_wifi_lock);
         return err;
     }
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    ps_apply();
     bool ok = connect_last_fast() || connect_best_known(timeout_ms);
     s_auto = true;
     xSemaphoreGive(s_wifi_lock);

@@ -124,25 +124,36 @@ def _has(t, *alts):
 QUESTIONS = [
     ("1 加 1 等於多少？", lambda t: _has(t, "2", "二", "兩", "两")),
     ("台灣最高的山是哪一座？", lambda t: "玉山" in t),
-    ("12 乘以 8 是多少？", lambda t: _has(t, "96", "九十六")),
+    ("12 乘以 8，等於多少？", lambda t: _has(t, "96", "九十六")),
     ("水的化學式是什麼？", lambda t: _has(t.upper().replace("₂", "2"), "H2O")),
     ("彩虹有哪七種顏色？", lambda t: all(_has(t, *c) for c in
                                   [("紅", "红"), ("橙",), ("黃", "黄"), ("綠", "绿"), ("藍", "蓝"), ("靛",), ("紫",)])),
     ("一個星期有哪幾天？", lambda t: "一" in t and _has(t, "日", "天")
                                  and (all(c in t for c in "二三四五六") or _has(t, "到", "至"))),
-    ("用英文說早安、午安、晚安。", lambda t: all(w in t.lower() for w in ["morning", "afternoon"])
+    ("請用英文說早安、午安、晚安。", lambda t: all(w in t.lower() for w in ["morning", "afternoon"])
                                         and _has(t.lower(), "night", "evening")),
-    ("用三句話介紹台北 101。", lambda t: _has(t, "台北", "臺北", "101") and "高" in t),
+    ("用三句話介紹台北 101。", lambda t: _has(t, "101", "一零一")
+                                     and _has(t, "大樓", "大楼", "樓", "楼", "摩天", "層", "层", "公尺", "米")),
     ("從 1 數到 30。", lambda t: _has(t, "30", "三十")),
-    ("講一個大約一分鐘的龜兔賽跑故事。", lambda t: _has(t, "龜", "龟") and _has(t, "贏", "赢", "勝", "胜", "先")),
+    ("講一個大約一分鐘、烏龜和兔子賽跑的故事。", lambda t: _has(t, "龜", "龟") and _has(t, "贏", "赢", "勝", "胜", "先")),
 ]
+
+
+# 聽到的題目裡應該有的字（沒有就算「聽錯」：問題出在錄音或語音辨識，不是 AI 回答）
+HEARD_KEYS = [("加",), ("山",), ("乘",), ("化學", "化学"), ("彩虹",), ("星期", "禮拜", "礼拜"), ("英文", "英語", "英语"),
+              ("101", "一零一"), ("數到", "数到", "30", "三十"), ("龜", "龟", "兔")]
 
 
 def question_table(lines):
     """把 ppt: ANS / ppt: TEST i/n q=K 兩種紀錄配起來，逐題列出結果。"""
     ans = {}
+    heard = {}
     rows = []
     for l in lines:
+        m = re.search(r"ppt: HEARD q=(\d+) ?(.*)$", l)
+        if m:
+            heard[int(m.group(1))] = m.group(2).strip()
+            continue
         m = re.search(r"ppt: ANS q=(\d+) ?(.*)$", l)
         if m:
             ans[int(m.group(1))] = m.group(2).strip()
@@ -151,13 +162,15 @@ def question_table(lines):
         if m:
             q = int(m.group(2))
             text = ans.pop(q, "")
-            rows.append((int(m.group(1)), q, m.group(3), int(m.group(4)), int(m.group(5)), m.group(6) or "", text))
+            rows.append((int(m.group(1)), q, m.group(3), int(m.group(4)), int(m.group(5)), m.group(6) or "", text,
+                         heard.pop(q, None)))
     if not rows:
         return
     print("\n----- 逐題結果 -----")
-    print("  輪  題   結果   秒數   最低記憶體  回答開頭")
-    right = 0
-    for rnd, q, st, ms, mn, err, text in rows:
+    print("  輪  題   結果   秒數   最低記憶體  聽到的題目 → 回答開頭")
+    right = misheard = 0
+    for rnd, q, st, ms, mn, err, text, h in rows:
+        heard_ok = h is None or _has(h, *HEARD_KEYS[q - 1])
         if st != "ok":
             verdict = "失敗"
         elif not text:
@@ -165,11 +178,14 @@ def question_table(lines):
         elif QUESTIONS[q - 1][1](text):
             verdict = "答對"
             right += 1
+        elif not heard_ok:
+            verdict = "聽錯"
+            misheard += 1
         else:
             verdict = "答錯"
-        tail = err if st != "ok" else text[:30]
+        tail = err if st != "ok" else (f"{h[:20]} → " if h is not None else "") + text[:30]
         print(f"  {rnd:>2}  Q{q:<2}  {verdict:<4} {ms / 1000:>6.1f}  {mn:>9}  {tail}")
-    print(f"  答對 {right}/{len(rows)}")
+    print(f"  答對 {right}/{len(rows)}，聽錯 {misheard}（題目被語音辨識聽錯，不算 AI 答錯）")
     print("  題目：" + "；".join(f"Q{i + 1} {q[0]}" for i, q in enumerate(QUESTIONS)))
 
 
@@ -256,7 +272,7 @@ def main():
         else:
             print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}）…")
             done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
-                                echo=r"ppt: TEST|ppt: ANS|rst:|alloc failed|talk error|Guru|abort")
+                                echo=r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort")
             if not done:
                 print("等太久沒結束（可能卡住了）")
             b.read_until(r"$^", 5)  # 多收 5 秒紀錄
