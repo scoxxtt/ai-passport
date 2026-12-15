@@ -66,3 +66,6 @@ CONFIG_ESP_WIFI_RX_BA_WIN=6
 # 連線完成後不再把伺服器的整份憑證留在記憶體裡（續連用的 ticket 只留它的摘要）。
 # 省幾 KB，也避免「存著的連線資料裡的憑證壞掉 → mbedtls_ssl_conf_session -0x2180 一直連不上」。
 CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n
+
+# 常開連線（WebSocket）：握手用的緩衝連上後就還回去
+CONFIG_WS_DYNAMIC_BUFFER=y

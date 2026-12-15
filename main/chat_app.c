@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.42"
+#define FW_VERSION        "0.0.43"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -157,6 +157,7 @@ static void screen_set(screen_t st)
     bsp_display_backlight(st == SCR_ON ? settings_brightness_pct() : st == SCR_DIM ? DIM_PCT : 0);
     // 用電池、螢幕變暗或關掉：Wi-Fi 改深度省電（插著線不省，讓電腦測試照常跑）
     chat_net_power_save_deep(st != SCR_ON && !on_cable_now());
+    if (st == SCR_OFF) chat_relay_idle_close();   // 螢幕關了：常開連線先關掉省電，按鍵叫醒再連
 }
 
 static void touch_activity(void)
@@ -347,6 +348,7 @@ static void cb_seconds(int sec)
     else snprintf(buf, sizeof(buf), "錄音中 %d 秒", sec);
     chat_ui_set_state(CHAT_UI_RECORDING, buf);
 }
+static void cb_connecting(void) { chat_ui_set_state(CHAT_UI_THINKING, "連線中…"); }
 static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
 static void cb_thinking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static char *s_test_ans;                // 自動測試時記下最後的回答文字（測試期間才配置）
@@ -403,6 +405,7 @@ static esp_err_t talk_once(bool tap)
         .rate = settings_rate(),
         .dev = settings_dev_mode(),
         .force_edge = settings_force_edge(),
+        .on_connecting = cb_connecting,
         .on_seconds = cb_seconds,
         .on_recorded = cb_recorded,
         .on_thinking = cb_thinking,
@@ -574,6 +577,7 @@ static void enter_deep_sleep(void)
     for (int i = 0; i < 40 && s_down_held; i++) vTaskDelay(pdMS_TO_TICKS(50));
 
     s_soc_before_sleep = s_battery_soc;
+    chat_relay_idle_close();
     esp_wifi_stop();
     int level = 0;
     if (bsp_button_prepare_deep_sleep(&level) != ESP_OK) esp_restart();

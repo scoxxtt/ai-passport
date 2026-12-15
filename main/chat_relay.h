@@ -14,6 +14,7 @@ typedef struct {
     const char *voice, *pitch, *rate;  // 語音設定（傳給伺服器），可為 NULL
     bool dev;                        // 開發者模式：記連線時間、請伺服器回傳除錯資訊
     bool force_edge;                 // 開發者模式：請伺服器只用 Edge 語音（比較用）
+    void (*on_connecting)(void);     // 要先連線才能開始錄（閒置後第一句、連線斷過）：畫面顯示「連線中」，可為 NULL
     void (*on_seconds)(int sec);     // 錄音秒數更新
     void (*on_recorded)(void);       // 錄音結束（放開按鍵／說完），還在上傳，可為 NULL
     void (*on_thinking)(void);       // 錄完、等回答
@@ -33,6 +34,9 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io);
 // 超過 idle_limit_s 秒沒對話就放掉連線省電。正在對話時會直接略過。
 // force = true：剛開機或螢幕剛被叫醒，不管閒置多久都先把連線建好（使用者可能馬上要講話）。
 void chat_relay_keep_warm(int idle_limit_s, bool force);
+
+// 螢幕關掉時呼叫：常開連線馬上關掉省電（下次按鍵再連）。
+void chat_relay_idle_close(void);
 
 // 整個釋放連線用的記憶體（設定 Wi-Fi 前呼叫，那時記憶體最吃緊）。
 void chat_relay_release(void);

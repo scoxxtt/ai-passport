@@ -13,6 +13,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_transport.h"
+#include "esp_transport_ssl.h"
+#include "esp_transport_ws.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -22,6 +25,7 @@
 #include "freertos/task.h"
 #include "mp3dec.h"
 #include "sdkconfig.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,14 +54,19 @@ typedef struct {
     volatile bool stop;        // 主流程要求停止（例如連線失敗）
     volatile bool done;        // 錄音 task 已結束
     volatile bool overflow;    // 緩衝滿過（連線太慢，掉了一些聲音）
+    volatile uint32_t dropped; // 因為緩衝滿而丟掉的聲音（bytes，16000 = 1 秒）
+    volatile int rec_ms;       // 錄了多久
     volatile bool no_speech;   // 自動模式：一直沒聽到人聲
+    volatile char end;         // 錄音怎麼結束的：r 放開／q 安靜下來／m 到上限／s 被停／t 測試聲音放完
+    volatile int vad_thr;      // 自動模式用的音量門檻（查「被切」用）
 } recorder_t;
 
 // ---- 自動模式的「說完了沒」判斷（很簡單的音量門檻）----
 // 每 20ms 一格：音量超過門檻連續 3 格 = 開始說話；開始後安靜 0.8 秒 = 說完。
 // 門檻 = 開頭 0.3 秒的背景音量 × 3（最低 VAD_MIN_LEVEL），太吵的環境會比較難判斷。
 #define VAD_MIN_LEVEL     700
-#define VAD_END_QUIET     40     // 40 × 20ms = 0.8 秒
+#define VAD_END_QUIET     60     // 60 × 20ms = 1.2 秒（以前 0.8 秒，講話中間換氣停一下就被當成說完）
+#define VAD_FLOOR_MAX     500    // 背景音量最多算到這麼大（以前 1200：一按就開口講，會把自己的聲音當背景，門檻變超高）
 #define VAD_NO_SPEECH_MS  6000
 
 static int mean_abs(const int16_t *s, int n)
@@ -89,26 +98,32 @@ static void recorder_task(void *arg)
     for (int i = 0; i < 2; i++) bsp_audio_read(chunk, CHUNK_BYTES);   // 丟掉殘留的舊資料
     int64_t t0 = esp_timer_get_time();
     int last_sec = -1;
-    int64_t noise_sum = 0;
-    int noise_n = 0, loud = 0, quiet = 0;
+    int noise_min = 1 << 30;
+    int loud = 0, quiet = 0;
     bool started = false;
     size_t clip_pos = 0;
     for (;;) {
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
-        if (r->stop || !*r->io->holding || ms >= MAX_RECORD_MS) break;
-        if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;   // 照樣讀麥克風：速度跟真的錄音一樣
+        if (r->stop) { r->end = 's'; break; }
+        if (!*r->io->holding) { r->end = 'r'; break; }
+        if (ms >= MAX_RECORD_MS) { r->end = 'm'; break; }
+        if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) { r->end = 'e'; break; }   // 照樣讀麥克風：速度跟真的錄音一樣
         if (r->io->test_clip) {
             // 自動測試：把麥克風的聲音換成預錄的問題，放完就結束（像放開按鍵）
-            if (clip_pos >= r->io->test_clip_len) break;
+            if (clip_pos >= r->io->test_clip_len) { r->end = 't'; break; }
             size_t n = sizeof(law), left = r->io->test_clip_len - clip_pos;
             if (left < n) { memcpy(law, r->io->test_clip + clip_pos, left); memset(law + left, 0xFF, n - left); }
             else memcpy(law, r->io->test_clip + clip_pos, n);
             clip_pos += n;
         } else if (r->io->vad) {
             int lv = mean_abs(chunk, CHUNK_BYTES / 2);
-            if (ms < 300) { noise_sum += lv < 1200 ? lv : 1200; noise_n++; }
-            int floor = noise_n ? (int)(noise_sum / noise_n) : 300;
+            // 背景音量取開頭 0.3 秒裡「最安靜的一格」：就算一按就開口，字跟字中間也會有安靜的一瞬間
+            if (ms < 300 && lv < noise_min) noise_min = lv;
+            int floor = noise_min < VAD_FLOOR_MAX ? noise_min : VAD_FLOOR_MAX;
             int thr = floor * 3 > VAD_MIN_LEVEL ? floor * 3 : VAD_MIN_LEVEL;
+            // 開始講之後門檻降一點：句尾比較小聲的字不要被當成安靜
+            if (started) thr = thr * 2 / 3 > VAD_MIN_LEVEL * 2 / 3 ? thr * 2 / 3 : VAD_MIN_LEVEL * 2 / 3;
+            r->vad_thr = thr;
             if (lv > thr) {
                 quiet = 0;
                 if (++loud >= 3) started = true;
@@ -116,13 +131,15 @@ static void recorder_task(void *arg)
                 loud = 0;
                 if (started) quiet++;
             }
-            if (started && quiet >= VAD_END_QUIET) break;
-            if (!started && ms >= VAD_NO_SPEECH_MS) { r->no_speech = true; break; }
+            if (started && quiet >= VAD_END_QUIET) { r->end = 'q'; break; }
+            if (!started && ms >= VAD_NO_SPEECH_MS) { r->no_speech = true; r->end = 'n'; break; }
         }
         if (!r->io->test_clip) {
             for (int i = 0; i < CHUNK_BYTES / 2; i++) law[i] = ulaw_encode(chunk[i]);
         }
-        if (xStreamBufferSend(r->sb, law, sizeof(law), 0) != sizeof(law)) r->overflow = true;
+        size_t put = xStreamBufferSend(r->sb, law, sizeof(law), 0);
+        if (put != sizeof(law)) { r->overflow = true; r->dropped += sizeof(law) - put; }
+        r->rec_ms = ms;
         int sec = ms / 1000;
         if (sec != last_sec) {
             last_sec = sec;
@@ -268,16 +285,139 @@ static int pcm_level(const int16_t *s, int n)
 
 static bool stopped(const chat_relay_io_t *io) { return io->stop && *io->stop; }
 
+// ---- 常開連線（WebSocket）：對話期間一條線一直開著 ----
+// 打斷時送「取消」給伺服器、不斷線，下一句馬上可以講；每一輪有編號，舊的一輪晚到的資料直接丟掉。
+// 伺服器送來的每則訊息：[輪號][種類 T/A/I/E][內容]（內容最多 1KB）。
+static esp_transport_handle_t s_ws_tls, s_ws;
+static bool s_ws_open;
+static bool s_ws_unsupported;   // 伺服器還是舊版（沒有 /ws）：改用一題一個請求的舊方式
+static bool s_ws_ticket_saved;  // 存過快速重連憑證（之後要確認還能用，見 ws_connect）
+static int64_t s_ws_used_us;    // 連線上次有收送的時間
+static int64_t s_ws_rx_us;      // 上次收到伺服器東西的時間（太久沒收到＝連線可能已經死了）
+static unsigned s_ws_drops;     // 連上時 Wi-Fi 掉過幾次（之後又掉過，這條連線就不能信）
+static char s_dev_id[24];       // 工牌 ID（背景連線用）
+static uint8_t s_turn;          // 這一輪的編號
+static int s_rx_left;           // 目前這則訊息還沒讀的 bytes
+static char s_ws_host[64];
+
+static void ws_keep_warm(int idle_limit_s, bool force);
+static esp_err_t ws_upload_log(const char *text, int len);
+static void ws_destroy(void);
+static esp_err_t talk_http(const chat_relay_io_t *io);
+
+static void ws_close(void)
+{
+    if (s_ws && s_ws_open) esp_transport_close(s_ws);
+    s_ws_open = false;
+    s_rx_left = 0;
+}
+
+// 讀滿 n bytes（都在目前這則訊息裡）。失敗就把連線關掉，回傳 -1
+static int ws_read_exact(void *buf, int n)
+{
+    int got = 0;
+    while (got < n) {
+        int r = esp_transport_read(s_ws, (char *)buf + got, n - got, 3000);
+        if (r <= 0) { ESP_LOGW(TAG, "ws read failed (%d)", r); ws_close(); return -1; }
+        got += r;
+    }
+    s_rx_left -= n;
+    return got;
+}
+
+static int ws_skip(int n)
+{
+    char tmp[64];
+    while (n > 0) {
+        int k = n > (int)sizeof(tmp) ? (int)sizeof(tmp) : n;
+        if (ws_read_exact(tmp, k) < 0) return -1;
+        n -= k;
+    }
+    return 0;
+}
+
+// 讀下一則訊息的開頭。回傳 1 = 拿到（輪號、種類、內容長度），0 = 這段時間沒有資料，-1 = 連線壞了
+static int ws_msg_begin(int timeout_ms, uint8_t *turn, uint8_t *type, int *len)
+{
+    if (!s_ws_open) return -1;
+    if (s_rx_left > 0 && ws_skip(s_rx_left) < 0) return -1;
+    uint8_t h[2];
+    int r = esp_transport_read(s_ws, (char *)h, 2, timeout_ms);
+    if (r < 0) { ESP_LOGW(TAG, "ws closed (%d)", r); ws_close(); return -1; }
+    if (r == 0) return 0;   // 沒資料（或是伺服器的 ping，已經自動回了）
+    int op = esp_transport_ws_get_read_opcode(s_ws) & 0x0F;
+    int plen = esp_transport_ws_get_read_payload_len(s_ws);
+    if (op == WS_TRANSPORT_OPCODES_CLOSE) { ESP_LOGW(TAG, "ws closed by server"); ws_close(); return -1; }
+    int got = r;
+    while (got < 2 && got < plen) {
+        int k = esp_transport_read(s_ws, (char *)h + got, 2 - got, 3000);
+        if (k <= 0) { ws_close(); return -1; }
+        got += k;
+    }
+    s_rx_left = plen - got;
+    s_ws_used_us = s_ws_rx_us = esp_timer_get_time();
+    if (op != WS_TRANSPORT_OPCODES_BINARY || got < 2) {   // 看不懂的訊息：略過
+        if (s_rx_left > 0 && ws_skip(s_rx_left) < 0) return -1;
+        return 0;
+    }
+    *turn = h[0];
+    *type = h[1];
+    *len = s_rx_left;
+    return 1;
+}
+
+// 把連線上已經到的資料讀掉丟掉（上一輪被打斷後還在路上的語音），不等待。最多處理 max 則
+static void ws_drain(int max)
+{
+    while (s_ws_open && max-- > 0 && esp_transport_poll_read(s_ws, 0) > 0) {
+        uint8_t turn, type;
+        int len;
+        int r = ws_msg_begin(200, &turn, &type, &len);
+        if (r <= 0) break;
+        if (ws_skip(len) < 0) break;
+    }
+}
+
+// 等這一輪的下一格（別輪的丟掉）。每 0.2 秒看一次有沒有被打斷；回傳 false = 被打斷、等太久或連線壞了
+static bool ws_next_frame(const chat_relay_io_t *io, uint8_t *type, uint32_t *len)
+{
+    for (int waited = 0; waited < READ_GIVEUP_MS; ) {
+        if (stopped(io)) return false;
+        uint8_t turn;
+        int n;
+        int r = ws_msg_begin(READ_POLL_MS, &turn, type, &n);
+        if (r < 0) return false;
+        if (r == 0) { waited += READ_POLL_MS; continue; }
+        if (turn != s_turn || *type == 'P') {   // 上一輪（被打斷）的殘留，或背景保持連線的回音
+            if (ws_skip(n) < 0) return false;
+            continue;
+        }
+        *len = (uint32_t)n;
+        return true;
+    }
+    ESP_LOGW(TAG, "ws: no answer for %d s", READ_GIVEUP_MS / 1000);
+    return false;
+}
+
 // ---- 讀回應：PPT1 直接讀；PPT2 是一格一格的 frame（文字、語音穿插）----
 typedef struct {
     esp_http_client_handle_t c;
     const chat_relay_io_t *io;
+    bool ws;              // 常開連線（WebSocket）
+    bool got_end;         // 收到這一輪的結束記號
     bool framed;          // PPT2
     uint32_t left;        // 目前這格語音還剩幾 byte
     bool ended;
     char *text;           // 累積的回答文字
     size_t text_len, text_cap;
 } reader_t;
+
+// 讀這一格的內容（HTTP 或常開連線）
+static int frame_read(reader_t *rd, void *buf, int n)
+{
+    if (rd->ws) return ws_read_exact(buf, n);
+    return read_full(rd->c, buf, n);
+}
 
 // 讀出下一段 MP3 資料；回傳 0 表示結束
 static int read_audio(reader_t *rd, uint8_t *buf, int len)
@@ -286,15 +426,20 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
     while (rd->left == 0) {
         if (rd->ended) return 0;
         uint8_t h[5];
-        if (read_full(rd->c, h, 5) != 5) { rd->ended = true; return 0; }
-        uint32_t n = le32(h + 1);
+        uint32_t n;
+        if (rd->ws) {
+            if (!ws_next_frame(rd->io, &h[0], &n)) { rd->ended = true; return 0; }
+        } else {
+            if (read_full(rd->c, h, 5) != 5) { rd->ended = true; return 0; }
+            n = le32(h + 1);
+        }
         if (h[0] == 'A') {
             rd->left = n;
         } else if (h[0] == 'T') {
             // 新的一句：接在原本的文字後面（放不下的部分丟掉）
             while (n > 0) {
                 char tmp[64];
-                int k = read_full(rd->c, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
+                int k = frame_read(rd, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
                 if (k <= 0) { rd->ended = true; return 0; }
                 size_t room = rd->text_cap - 1 - rd->text_len;
                 size_t cp = (size_t)k < room ? (size_t)k : room;
@@ -317,7 +462,7 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
             uint32_t k = 0;
             while (n > 0) {
                 char tmp[32];
-                int r = read_full(rd->c, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
+                int r = frame_read(rd, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
                 if (r <= 0) { rd->ended = true; return 0; }
                 for (int i = 0; i < r && k < sizeof(info) - 1; i++) info[k++] = tmp[i];
                 n -= r;
@@ -325,12 +470,14 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
             info[k] = '\0';
             ESP_LOGI(TAG, "dev: relay %s", info);
         } else {   // 'E' 或看不懂的：結束
+            if (h[0] == 'E') rd->got_end = true;
+            if (rd->ws && n > 0) ws_skip((int)n);
             rd->ended = true;
             return 0;
         }
     }
     int want = len < (int)rd->left ? len : (int)rd->left;
-    int r = read_some(rd->c, (char *)buf, want);
+    int r = rd->ws ? ws_read_exact(buf, want) : read_some(rd->c, (char *)buf, want);
     if (r <= 0) { rd->ended = true; return 0; }
     rd->left -= r;
     return r;
@@ -500,6 +647,7 @@ void chat_relay_release(void)
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     client_destroy();
+    ws_destroy();
     xSemaphoreGive(s_lock);
 }
 
@@ -531,6 +679,7 @@ static void drain(esp_http_client_handle_t c)
 
 void chat_relay_keep_warm(int idle_limit_s, bool force)
 {
+    if (!s_ws_unsupported) { ws_keep_warm(idle_limit_s, force); return; }
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     int64_t now = esp_timer_get_time();
     // 剛開機、螢幕剛被叫醒：使用者可能馬上要講話，先把連線建好
@@ -577,6 +726,14 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t r = ESP_FAIL;
+    snprintf(s_dev_id, sizeof(s_dev_id), "%s", device_id);
+    if (!s_ws_unsupported && s_ws_open) {
+        radio_fast(true);
+        r = ws_upload_log(text, len);
+        radio_fast(false);
+        xSemaphoreGive(s_lock);
+        return r;
+    }
     esp_http_client_handle_t c = client_get();
     if (c) {
         esp_http_client_set_timeout_ms(c, BG_TIMEOUT_MS);
@@ -599,6 +756,7 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
         }
         radio_fast(false);
         if (s_client) esp_http_client_set_url(s_client, CONFIG_CHAT_RELAY_URL);
+        if (!s_ws_unsupported) client_destroy();   // 常開連線模式不留 HTTP 連線（省記憶體）
     }
     xSemaphoreGive(s_lock);
     return r;
@@ -640,7 +798,339 @@ static esp_http_client_handle_t talk_reconnect(const chat_relay_io_t *io)
     return c;
 }
 
+// ---- 常開連線：建立、送出、保持 ----
+#define WS_STALE_US      (70LL * 1000 * 1000)   // 開著但這麼久沒收到伺服器任何東西：當成已經斷了
+#define WS_IDLE_S        90     // 這麼久沒對話就把常開連線關掉（省電；下次按鍵再連）
+#define WS_PING_US       (25LL * 1000 * 1000)   // 開著時每 25 秒送一下，免得被中間的設備當成斷線
+#define WS_CONNECT_MS    10000
+
+static void ws_destroy(void)
+{
+    ws_close();
+    if (s_ws) esp_transport_destroy(s_ws);
+    if (s_ws_tls) esp_transport_destroy(s_ws_tls);   // 連快速重連的憑證一起丟掉
+    s_ws = s_ws_tls = NULL;
+    s_ws_ticket_saved = false;
+}
+
+static bool ws_init(void)
+{
+    if (s_ws) return true;
+    const char *u = CONFIG_CHAT_RELAY_URL;
+    const char *h = strstr(u, "://");
+    h = h ? h + 3 : u;
+    size_t n = strcspn(h, "/:");
+    if (n == 0 || n >= sizeof(s_ws_host)) return false;
+    memcpy(s_ws_host, h, n);
+    s_ws_host[n] = '\0';
+    s_ws_tls = esp_transport_ssl_init();
+    if (!s_ws_tls) return false;
+    esp_transport_ssl_crt_bundle_attach(s_ws_tls, esp_crt_bundle_attach);
+    s_ws = esp_transport_ws_init(s_ws_tls);
+    if (!s_ws) { esp_transport_destroy(s_ws_tls); s_ws_tls = NULL; return false; }
+    return true;
+}
+
+// 連上常開連線。有存快速重連的憑證就用（幾百毫秒），沒有就完整握手（2～4 秒）。
+// 回傳 ESP_ERR_NOT_SUPPORTED：伺服器還是舊版，沒有常開入口。
+static esp_err_t ws_connect(const char *device_id)
+{
+    if (s_ws_open) return ESP_OK;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!ws_init()) { log_heap("oom: ws"); return ESP_ERR_NO_MEM; }
+        char path[64];
+        snprintf(path, sizeof(path), "/ws?id=%s", device_id);
+        esp_transport_ws_set_path(s_ws, path);
+        bool ticket = false;
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        ticket = esp_transport_ssl_session_ticket_operation(s_ws_tls, ESP_TRANSPORT_SESSION_TICKET_USE) == ESP_OK;
+        if (!ticket && s_ws_ticket_saved) {
+            // 上次存的憑證已經不在（伺服器沒給新的）：舊指標不能再用，整個重建
+            ws_destroy();
+            if (!ws_init()) return ESP_ERR_NO_MEM;
+            esp_transport_ws_set_path(s_ws, path);
+        }
+#endif
+        radio_fast(true);
+        int64_t t0 = esp_timer_get_time();
+        int r = esp_transport_connect(s_ws, s_ws_host, 443, WS_CONNECT_MS);
+        int ms = (int)((esp_timer_get_time() - t0) / 1000);
+        if (r >= 0) {
+            s_ws_open = true;
+            s_rx_left = 0;
+            s_ws_used_us = s_ws_rx_us = esp_timer_get_time();
+            s_ws_drops = chat_net_drop_count();
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+            if (esp_transport_ssl_session_ticket_operation(s_ws_tls, ESP_TRANSPORT_SESSION_TICKET_SAVE) == ESP_OK)
+                s_ws_ticket_saved = true;
+#endif
+            ESP_LOGI(TAG, "ws connected %d ms (%s)", ms, ticket ? "resumed" : "full handshake");
+            return ESP_OK;
+        }
+        int st = esp_transport_ws_get_upgrade_request_status(s_ws);
+        esp_transport_close(s_ws);
+        ESP_LOGW(TAG, "ws connect failed %d ms, status %d (wifi=%d rssi=%d)", ms, st, chat_net_connected(),
+                 chat_net_rssi_last());
+        if (st == 404 || st == 426) {
+            ESP_LOGW(TAG, "server has no /ws yet, using one request per question");
+            s_ws_unsupported = true;
+            ws_destroy();
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        if (!chat_net_connected()) break;
+        // 可能是存著的憑證壞了（當機重開後常見）：連憑證一起丟掉，完整握手再試一次
+        ws_destroy();
+    }
+    return ESP_FAIL;
+}
+
+static esp_err_t ws_send(ws_transport_opcodes_t op, void *data, int len)
+{
+    if (!s_ws_open) return ESP_FAIL;
+    int r = esp_transport_ws_send_raw(s_ws, op | WS_TRANSPORT_OPCODES_FIN, (const char *)data, len, 5000);
+    if (r != len) { ESP_LOGW(TAG, "ws send failed (%d)", r); ws_close(); return ESP_FAIL; }
+    s_ws_used_us = esp_timer_get_time();
+    return ESP_OK;
+}
+
+static esp_err_t ws_send_text(const char *fmt, ...)
+{
+    char m[200];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(m, sizeof(m), fmt, ap);
+    va_end(ap);
+    if (n <= 0 || n >= (int)sizeof(m)) return ESP_FAIL;
+    return ws_send(WS_TRANSPORT_OPCODES_TEXT, m, n);
+}
+
+// 設定值只會是固定格式（聲音名稱、+20Hz、-5% 之類），保險起見把會弄壞 JSON 的字元拿掉
+static const char *json_safe(const char *v, char *out, size_t cap)
+{
+    size_t k = 0;
+    for (; v && *v && k + 1 < cap; v++)
+        if (*v != '"' && *v != '\\' && (unsigned char)*v >= 0x20) out[k++] = *v;
+    out[k] = '\0';
+    return out;
+}
+
+static esp_err_t ws_start_turn(const chat_relay_io_t *io)
+{
+    char v[48], p[16], r[16];
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d}",
+                        (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
+                        json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0);
+}
+
+// 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）
+static esp_err_t talk_ws(const chat_relay_io_t *io)
+{
+    esp_err_t result = ESP_FAIL;
+    recorder_t rec = { 0 };
+    uint8_t *buf = NULL;
+    char *text = NULL;
+    bool locked = false, started = false, reconnected = false;
+    const char *how = "open";
+    int conn_ms = 0;
+    uint32_t sent = 0;
+    s_heap_check = io->dev;
+    log_heap("start");
+    heap_check("start");
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+
+    buf = malloc(PLAY_BYTES > CHUNK_BYTES ? PLAY_BYTES : CHUNK_BYTES);
+    text = malloc(TEXT_CAP);
+    if (!buf || !text) { log_heap("oom: play/text buf"); set_error(io, "記憶體不足"); goto done; }
+    if (bsp_audio_set_format(SAMPLE_RATE, 16, 1) != ESP_OK) { set_error(io, "麥克風啟動失敗"); goto done; }
+    radio_fast(true);
+
+    // 1. 連線。常開連線還開著就直接用（打斷後也是同一條，不用等）；
+    //    沒開著（閒置被關掉、剛開機、背景正在連）就先連好才開始錄，句子不會被切掉。
+    int64_t t_conn = esp_timer_get_time();
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) {
+        if (io->on_connecting) io->on_connecting();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        how = "waited";
+    }
+    locked = true;
+    radio_fast(true);   // 背景工作做完時可能把省電模式打開了，再關一次
+    s_last_talk_us = esp_timer_get_time();
+    snprintf(s_dev_id, sizeof(s_dev_id), "%s", io->device_id);
+    ws_drain(64);       // 上一輪被打斷後還在路上的資料先丟掉；連線其實斷了也會在這裡發現
+    if (s_ws_open && (chat_net_drop_count() != s_ws_drops || esp_timer_get_time() - s_ws_rx_us > WS_STALE_US)) {
+        // Wi-Fi 掉過，或很久沒收到伺服器的回音：這條連線多半已經死了，送出去也沒人收。先重連再錄
+        ESP_LOGI(TAG, "ws stale (wifi drops %u->%u, quiet %d s), reconnecting", s_ws_drops, chat_net_drop_count(),
+                 (int)((esp_timer_get_time() - s_ws_rx_us) / 1000000));
+        ws_close();
+        how = "stale";
+    }
+    if (!s_ws_open) {
+        if (io->on_connecting) io->on_connecting();
+        if (strcmp(how, "stale") != 0) how = "new";
+        esp_err_t e = ws_connect(io->device_id);
+        if (e == ESP_ERR_NOT_SUPPORTED) { result = e; goto done; }
+        if (e != ESP_OK) { set_error(io, "連不上伺服器，請確認網路"); goto done; }
+    }
+    if (++s_turn == 0) s_turn = 1;   // 0 留給背景保持連線的回音
+    if (ws_start_turn(io) != ESP_OK) {
+        // 看起來開著其實已經斷了（例如 Wi-Fi 剛斷過）：重連一次。還沒開始錄，不會掉字
+        if (io->on_connecting) io->on_connecting();
+        reconnected = true;
+        if (ws_connect(io->device_id) != ESP_OK || ws_start_turn(io) != ESP_OK) {
+            set_error(io, "連不上伺服器，請確認網路");
+            goto done;
+        }
+    }
+    started = true;
+    conn_ms = (int)((esp_timer_get_time() - t_conn) / 1000);
+    log_heap("tls");
+    heap_check("tls");
+
+    // 2. 開始錄音（連線已經好了，緩衝只是讓上傳跟錄音錯開一點）
+    rec.io = io;
+    rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
+    if (!rec.sb) { log_heap("oom: record buffer"); set_error(io, "記憶體不足"); goto done; }
+    if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
+        rec.done = true;
+        log_heap("oom: record task");
+        set_error(io, "記憶體不足");
+        goto done;
+    }
+    if (io->on_seconds) io->on_seconds(1);
+    log_heap("rec");
+
+    // 3. 邊錄邊送；順便把上一輪的殘留讀掉，不讓它塞住連線
+    for (;;) {
+        size_t n = xStreamBufferReceive(rec.sb, buf, PLAY_BYTES, pdMS_TO_TICKS(40));
+        if (n > 0) {
+            if (ws_send(WS_TRANSPORT_OPCODES_BINARY, buf, (int)n) != ESP_OK) {
+                set_error(io, "上傳中斷，請再試一次");
+                goto done;
+            }
+            sent += n;
+        } else if (rec.done && xStreamBufferIsEmpty(rec.sb)) {
+            break;
+        }
+        ws_drain(4);
+        if (!s_ws_open) { set_error(io, "上傳中斷，請再試一次"); goto done; }
+    }
+    if (rec.overflow) ESP_LOGW(TAG, "prebuffer overflowed; some audio dropped");
+    if (rec.no_speech) {   // 自動模式一直沒人講話：這一輪取消，結束對話
+        ws_send_text("{\"t\":\"cancel\",\"n\":%u}", (unsigned)s_turn);
+        result = ESP_ERR_NOT_FOUND;
+        goto done;
+    }
+    if (ws_send_text("{\"t\":\"end\",\"n\":%u}", (unsigned)s_turn) != ESP_OK) {
+        set_error(io, "上傳中斷，請再試一次");
+        goto done;
+    }
+    s_t_sent = esp_timer_get_time();
+    if (io->on_thinking) io->on_thinking();
+
+    // 錄音已經結束：先把錄音緩衝還給系統，MP3 解碼需要記憶體
+    rec.stop = true;
+    while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
+    if (rec.sb) { vStreamBufferDelete(rec.sb); rec.sb = NULL; }
+    mp3_reserve();
+    log_heap("reserve");
+    heap_check("reserve");
+
+    // 4. 收回答（文字、語音一格一格來），邊收邊播。按確認鍵＝打斷：送「取消」，連線留著
+    reader_t rd = { .ws = true, .framed = true, .io = io, .text = text, .text_cap = TEXT_CAP };
+    text[0] = '\0';
+    play_mp3(&rd, io);
+    if (rd.text_len == 0 && io->on_text) io->on_text("");
+    if (stopped(io)) {
+        ESP_LOGI(TAG, "interrupted, cancel turn %u (connection kept)", (unsigned)s_turn);
+        ws_send_text("{\"t\":\"cancel\",\"n\":%u}", (unsigned)s_turn);
+        result = ESP_OK;
+    } else if (!rd.got_end && !s_ws_open) {
+        set_error(io, "回應中斷，請再試一次");
+    } else if (!rd.got_end) {
+        // 等太久沒回答：這一輪放棄
+        ws_send_text("{\"t\":\"cancel\",\"n\":%u}", (unsigned)s_turn);
+        set_error(io, "伺服器沒有回應，請再試一次");
+    } else {
+        result = ESP_OK;
+    }
+
+done:
+    rec.stop = true;
+    while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
+    if (rec.sb) vStreamBufferDelete(rec.sb);
+    if (started) {   // 每一輪一行：連線怎麼來的、花多久、錄了多久、送了多少、有沒有掉音（查「句子被切」用）
+        ESP_LOGI(TAG, "turn %u: conn %s%s %d ms, rec %d ms (end %c, vad thr %d), sent %u B, dropped %u B%s",
+                 (unsigned)s_turn, how, reconnected ? "+reconnect" : "", conn_ms, rec.rec_ms, rec.end ? rec.end : '-',
+                 rec.vad_thr, (unsigned)sent, (unsigned)rec.dropped, stopped(io) ? ", interrupted" : "");
+    }
+    s_last_talk_us = esp_timer_get_time();
+    if (locked) xSemaphoreGive(s_lock);
+    radio_fast(false);
+    free(buf);
+    free(text);
+    mp3_unreserve();
+    log_heap("end");
+    heap_check("end");
+    return result;
+}
+
+// 背景：常開連線開著就保持（丟掉殘留、定時送一下），太久沒對話就關掉；
+// 剛開機、剛叫醒螢幕（force）或剛對話過但連線斷了，先在背景連好。
+static void ws_keep_warm(int idle_limit_s, bool force)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (!chat_net_connected()) return;
+    int64_t now = esp_timer_get_time();
+    if (force) s_last_talk_us = now;
+    if (idle_limit_s > WS_IDLE_S) idle_limit_s = WS_IDLE_S;
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;   // 正在對話
+    if (!s_last_talk_us || now - s_last_talk_us > (int64_t)idle_limit_s * 1000000) {
+        if (s_ws_open) { ESP_LOGI(TAG, "ws idle, closing"); ws_close(); }
+    } else if (!s_ws_open) {
+        heap_check("warm");
+        if (!s_dev_id[0]) chat_net_device_id(s_dev_id, sizeof(s_dev_id));
+        ws_connect(s_dev_id);
+        heap_check("warm end");
+    } else {
+        ws_drain(64);
+        if (s_ws_open && now - s_ws_used_us > WS_PING_US) ws_send_text("{\"t\":\"p\"}");
+    }
+    radio_fast(false);
+    xSemaphoreGive(s_lock);
+}
+
+// 螢幕關掉（或要休眠）時呼叫：常開連線馬上關掉省電，下次按鍵再連
+void chat_relay_idle_close(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    if (s_ws_open) { ESP_LOGI(TAG, "ws closed (screen off)"); ws_close(); }
+    xSemaphoreGive(s_lock);
+}
+
+// 紀錄走常開連線送（連線開著時）。先送一行說明長度，再送內容
+static esp_err_t ws_upload_log(const char *text, int len)
+{
+    if (!s_ws_open || len <= 0) return ESP_FAIL;
+    char *copy = malloc(len);   // 送出時會在原地加密遮罩，不能直接用呼叫端的字串
+    if (!copy) return ESP_ERR_NO_MEM;
+    memcpy(copy, text, len);
+    esp_err_t r = ws_send_text("{\"t\":\"log\",\"n\":%d}", len);
+    if (r == ESP_OK) r = ws_send(WS_TRANSPORT_OPCODES_BINARY, copy, len);
+    free(copy);
+    return r;
+}
+
 esp_err_t chat_relay_talk(const chat_relay_io_t *io)
+{
+    if (!s_ws_unsupported) {
+        esp_err_t r = talk_ws(io);
+        if (r != ESP_ERR_NOT_SUPPORTED) return r;
+    }
+    return talk_http(io);
+}
+
+static esp_err_t talk_http(const chat_relay_io_t *io)
 {
     esp_err_t result = ESP_FAIL;
     recorder_t rec = { 0 };

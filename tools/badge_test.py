@@ -264,6 +264,23 @@ def summary(lines):
         print(f"  打斷後聽到下一句（含講話時間）：平均 {sum(aud) / len(aud) / 1000:.1f} 秒（最慢 {max(aud) / 1000:.1f} 秒）")
     if up:
         print(f"  講完到聽到回答：平均 {sum(up) / len(up) / 1000:.1f} 秒（最慢 {max(up) / 1000:.1f} 秒）")
+    # 常開連線版（v0.0.43 以後）每輪一行：turn N: conn open|new|stale|waited X ms, rec Y ms (end q, ...), dropped Z B
+    turns = [m for l in lines for m in [re.search(r"turn \d+: conn (\S+) (\d+) ms, rec (\d+) ms \(end (.)[^)]*\), sent \d+ B, dropped (\d+) B", l)] if m]
+    if turns:
+        kinds = {}
+        for m in turns:
+            kinds[m.group(1)] = kinds.get(m.group(1), 0) + 1
+        conn = [int(m.group(2)) for m in turns]
+        drop = sum(int(m.group(5)) for m in turns)
+        ends = {}
+        for m in turns:
+            ends[m.group(4)] = ends.get(m.group(4), 0) + 1
+        print(f"  每輪連線：{'、'.join(f'{k} {v} 次' for k, v in kinds.items())}；等連線平均 {sum(conn) / len(conn):.0f} ms（最慢 {max(conn)} ms）")
+        print(f"  錄音被丟掉的聲音：共 {drop} bytes（0 = 沒有被切）；錄音結束方式："
+              + "、".join(f"{k} {v} 次" for k, v in ends.items()) + "（r 放開、q 安靜、m 到上限、t 測試、s 被停）")
+    ws_fail = count("ws connect failed")
+    if ws_fail:
+        print(f"  常開連線連不上：{ws_fail} 次")
     question_table(lines)
     for i, l in enumerate(lines):
         if "rst:" in l and i > 5:
@@ -338,7 +355,7 @@ def main():
         else:
             print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}{'，每題打斷' if a.interrupt else ''}）…")
             done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
-                                echo=r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort|CORRUPT|interrupt ->")
+                                echo=r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws")
             if not done:
                 print("等太久沒結束（可能卡住了）")
             b.read_until(r"$^", 5)  # 多收 5 秒紀錄
