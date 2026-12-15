@@ -79,7 +79,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v7\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v8\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
     if (request.method === "GET" && url.pathname === "/tts") {
@@ -514,6 +514,9 @@ export class TalkRoom {
 function wsSession(env, id) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
+  // 2026-03-17 之後的相容日期，二進位訊息預設變成 Blob（new Uint8Array(Blob) 會是空的，錄音全部不見）。
+  // 一定要在 accept() 之前改回 ArrayBuffer。
+  server.binaryType = "arraybuffer";
   server.accept();
   let cur = null;        // 正在收錄音的這一輪
   let running = null;    // 正在回答的那一輪
@@ -534,6 +537,7 @@ function wsSession(env, id) {
   const cancel = (t) => { if (t && !t.cancelled) { t.cancelled = true; console.log("ws cancel turn", t.n); } };
   server.addEventListener("message", (ev) => {
     if (typeof ev.data !== "string") {
+      if (!(ev.data instanceof ArrayBuffer)) { console.log("ws: unexpected binary type", Object.prototype.toString.call(ev.data)); return; }
       const u8 = new Uint8Array(ev.data);
       if (logNext) {
         logNext = 0;
