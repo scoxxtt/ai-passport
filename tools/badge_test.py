@@ -7,7 +7,7 @@
   1. --flash 檔案：用 esptool 把整個韌體刷進去（會清掉工牌設定）
   2. --wifi-ssid：把 Wi-Fi 名稱和密碼從 USB 寫進工牌（密碼從環境變數 PPT_WIFI_PASS 讀，不出現在指令上）
   3. --dev：設定開發者模式（0 關閉、1 開啟、2 開+Edge）
-  4. --rounds：讓工牌用預錄的問題自己連問幾輪
+  4. --rounds：讓工牌用預錄的問題自己連問幾輪（預設靜音，--loud 才出聲）
 全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
 
 例：
@@ -144,6 +144,7 @@ def main():
     ap.add_argument("--wifi-ssid", help="Wi-Fi 名稱（密碼放在環境變數 PPT_WIFI_PASS）")
     ap.add_argument("--dev", type=int, choices=[0, 1, 2], help="開發者模式 0/1/2")
     ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
+    ap.add_argument("--loud", action="store_true", help="測試時照常出聲（預設靜音：照常解碼播放，只是音量 0）")
     ap.add_argument("--log", default="badge-test.txt")
     a = ap.parse_args()
 
@@ -190,11 +191,11 @@ def main():
 
     if a.rounds > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
-        b.send(f"ppt test {a.rounds}")
+        b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else ""))
         if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
             print("工牌沒有開始測試")
         else:
-            print(f"開始自動測試 {a.rounds} 輪（工牌會自己出聲回答）…")
+            print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}）…")
             done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
                                 echo=r"ppt: TEST|rst:|alloc failed|talk error|Guru|abort")
             if not done:

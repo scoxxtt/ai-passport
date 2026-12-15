@@ -42,7 +42,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.33"
+#define FW_VERSION        "0.0.34"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -96,6 +96,7 @@ extern const uint8_t test_question_start[] asm("_binary_test_question_ulaw_start
 extern const uint8_t test_question_end[] asm("_binary_test_question_ulaw_end");
 static volatile int s_test_rounds;      // 要跑幾輪
 static volatile bool s_test_stop;       // 收到 ppt stop
+static volatile bool s_test_loud;       // ppt test <n> loud：測試時照常出聲（預設靜音）
 static bool s_test_clip_on;             // 這一輪用預錄的聲音代替麥克風
 static char s_last_err[96];             // 上一輪失敗原因（測試紀錄用）
 
@@ -679,11 +680,21 @@ static void test_heap(const char *what)
 }
 
 // 自動測試：用預錄的問題連問 n 輪，每輪記結果、花多久、記憶體，輪和輪之間停 5 秒（照樣跑背景預熱/上傳紀錄）
+static void test_mute(bool mute)
+{
+    // 只把喇叭音量調到 0：MP3 解碼、播放的記憶體和流程都跟平常一模一樣，只是聽不到
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    bsp_audio_set_volume(mute ? 0 : (uint8_t)s_volume);
+    xSemaphoreGive(s_audio_lock);
+}
+
 static void do_test(int n)
 {
     int ok = 0, fail = 0;
     s_test_stop = false;
-    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d", n, FW_VERSION, settings_get(SET_DEV));
+    bool quiet = !s_test_loud;
+    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s", n, FW_VERSION, settings_get(SET_DEV),
+             quiet ? "muted" : "loud");
     test_heap("TEST idle");
     for (int i = 1; i <= n && !s_test_stop; i++) {
         touch_activity();
@@ -697,6 +708,7 @@ static void do_test(int n)
         snprintf(st, sizeof(st), "自動測試 %d/%d", i, n);
         s_busy = true;
         audio_wake();
+        if (quiet) test_mute(true);
         chat_ui_set_state(CHAT_UI_RECORDING, st);
         s_test_clip_on = true;
         s_holding = true;
@@ -719,6 +731,8 @@ static void do_test(int n)
             bg_check();
         }
     }
+    if (quiet) test_mute(false);
+    s_test_loud = false;
     ESP_LOGI("ppt", "TEST end ok=%d fail=%d%s", ok, fail, s_test_stop ? " (stopped)" : "");
     test_heap("TEST after");
 }
@@ -749,7 +763,7 @@ static bool hex_decode(const char *in, char *out, size_t cap)
 //   ppt info                       版本、ID、Wi-Fi、記憶體
 //   ppt wifi <名稱hex> <密碼hex>    記住這組 Wi-Fi，然後重開機去連（沒密碼就只給名稱）
 //   ppt dev <0|1|2>                開發者模式：關閉／開啟／開+Edge
-//   ppt test <輪數>                 自動測試
+//   ppt test <輪數> [loud]          自動測試（預設靜音；加 loud 照常出聲）
 //   ppt stop                       停止自動測試（這一輪跑完就停）
 static void serial_cmd(char *line)
 {
@@ -781,6 +795,7 @@ static void serial_cmd(char *line)
     } else if (strncmp(cmd, "test ", 5) == 0) {
         int n = atoi(cmd + 5);
         if (n < 1 || n > 50) { ESP_LOGW("ppt", "ERR test: 1..50 rounds"); return; }
+        s_test_loud = strstr(cmd + 5, "loud") != NULL;
         if (s_busy || s_menu_open || s_test_rounds) { ESP_LOGW("ppt", "BUSY"); return; }
         s_test_rounds = n;
         send_ev(EV_TEST);
