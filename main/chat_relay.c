@@ -614,6 +614,20 @@ static void talk_headers(esp_http_client_handle_t c, const chat_relay_io_t *io)
     else esp_http_client_delete_header(c, "x-tts");
 }
 
+// 整個 client 丟掉（連存著的加密 ticket 一起），重新建一個、設好標頭、完整握手。失敗回傳 NULL。
+static esp_http_client_handle_t talk_reconnect(const chat_relay_io_t *io)
+{
+    client_destroy();
+    esp_http_client_handle_t c = client_get();
+    if (!c) { log_heap("oom: http client"); return NULL; }
+    talk_headers(c, io);
+    if (esp_http_client_open(c, -1) != ESP_OK) {
+        client_destroy();
+        return NULL;
+    }
+    return c;
+}
+
 esp_err_t chat_relay_talk(const chat_relay_io_t *io)
 {
     esp_err_t result = ESP_FAIL;
@@ -676,26 +690,32 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         // 所以整個 client 丟掉、連 ticket 一起清掉，重新建一個再完整握手一次。
         ESP_LOGW(TAG, "open failed, new client");
         log_heap("retry");
-        client_destroy();
         fresh = true;
-        c = client_get();
-        if (!c) { log_heap("oom: http client"); set_error(io, "記憶體不足"); goto done; }
-        talk_headers(c, io);
-        if (esp_http_client_open(c, -1) != ESP_OK) {
-            client_destroy();
-            c = NULL;
-            set_error(io, "連不上伺服器，請確認網路");
-            goto done;
-        }
+        c = talk_reconnect(io);
+        if (!c) { set_error(io, "連不上伺服器，請確認網路"); goto done; }
     }
     ESP_LOGI(TAG, "open %d ms (%s)", (int)((esp_timer_get_time() - t_open) / 1000), fresh ? "new" : "reused");
     log_heap("tls");
 
     // 3. 把緩衝裡的聲音送出去，直到錄音結束而且緩衝清空
+    int sent_chunks = 0;
     for (;;) {
         size_t n = xStreamBufferReceive(rec.sb, buf, CHUNK_BYTES, pdMS_TO_TICKS(40));
         if (n > 0) {
-            if (write_chunk(c, buf, (int)n) != ESP_OK) { set_error(io, "上傳中斷，請再試一次"); goto done; }
+            if (write_chunk(c, buf, (int)n) != ESP_OK) {
+                // 沿用的舊連線其實已經被伺服器關掉了（打開時看不出來，一寫就失敗）：
+                // 剛開始送就失敗的話，換一條新連線把這段重送，最多只少開頭不到一秒（通常是靜音）
+                if (!fresh && sent_chunks < 16) {
+                    ESP_LOGW(TAG, "reused connection was dead, reconnecting");
+                    log_heap("retry");
+                    fresh = true;
+                    c = talk_reconnect(io);
+                    if (c && write_chunk(c, buf, (int)n) == ESP_OK) { sent_chunks++; continue; }
+                }
+                set_error(io, "上傳中斷，請再試一次");
+                goto done;
+            }
+            sent_chunks++;
         } else if (rec.done && xStreamBufferIsEmpty(rec.sb)) {
             break;
         }

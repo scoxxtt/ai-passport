@@ -39,14 +39,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hal/usb_serial_jtag_ll.h"
+#include "driver/usb_serial_jtag.h"
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.34"
+#define FW_VERSION        "0.0.35"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
-#define DIM_PCT           8       // 快關螢幕前先變暗
-#define DIM_BEFORE_OFF_S  10      // 關螢幕前幾秒先變暗
+#define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
+#define DIM_AFTER_S       30      // 這麼久沒動作就先變暗
+#define DIM_BEFORE_OFF_S  10      // 螢幕關閉設成 30 秒時：關之前 10 秒先變暗
 #define AUDIO_IDLE_US     (15LL * 1000 * 1000)   // 這麼久沒用就讓音訊晶片休息
 #define OFFLINE_SETUP_MS  30000
 
@@ -90,6 +92,8 @@ static int s_volume = 70;
 static SemaphoreHandle_t s_audio_lock;     // 音訊晶片休眠／喚醒／音量要排隊
 static bool s_audio_asleep;
 static int64_t s_audio_used_us;
+static volatile bool s_charging;           // 電池電壓在上升（插著充電線）
+static volatile bool s_manual_off;         // 使用者自己按掉螢幕（插著線也不自動點亮）
 
 // ---- USB 自動測試（電腦上的 Claude Code 從 USB 下指令）----
 extern const uint8_t test_question_start[] asm("_binary_test_question_ulaw_start");
@@ -113,6 +117,7 @@ static void screen_set(screen_t st)
 static void touch_activity(void)
 {
     s_last_input_us = esp_timer_get_time();
+    s_manual_off = false;
     if (s_screen != SCR_ON) screen_set(SCR_ON);
 }
 
@@ -521,16 +526,25 @@ static void power_check(void)
 
     if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) menu_close();
 
+    // 插著線（充電中，或接著電腦 USB）：只變到最暗，不關螢幕、不休眠
+    bool on_cable = s_charging || usb_serial_jtag_is_connected();
     int off_s = settings_screen_off_s();
-    if (off_s > 0 && !s_in_setup_ui) {
-        if (idle_s >= off_s && s_screen != SCR_OFF) screen_set(SCR_OFF);
-        else if (idle_s >= off_s - DIM_BEFORE_OFF_S && idle_s < off_s && s_screen == SCR_ON) screen_set(SCR_DIM);
+    int dim_s = DIM_AFTER_S;
+    if (off_s > 0 && off_s - DIM_BEFORE_OFF_S < dim_s) dim_s = off_s - DIM_BEFORE_OFF_S;
+    if (!s_in_setup_ui) {
+        if (on_cable) {
+            if (idle_s >= dim_s && s_screen != SCR_DIM && !s_manual_off) screen_set(SCR_DIM);   // 自動關掉的螢幕也點回最暗
+        } else if (off_s > 0 && idle_s >= off_s) {
+            if (s_screen != SCR_OFF) screen_set(SCR_OFF);
+        } else if (idle_s >= dim_s && s_screen == SCR_ON) {
+            screen_set(SCR_DIM);
+        }
     }
 
     audio_idle_check();
 
     int sleep_s = settings_sleep_s();
-    if (sleep_s > 0 && idle_s >= sleep_s && !s_busy && !s_menu_open && !s_in_setup_ui) enter_deep_sleep();
+    if (!on_cable && sleep_s > 0 && idle_s >= sleep_s && !s_busy && !s_menu_open && !s_in_setup_ui) enter_deep_sleep();
 }
 
 // ---- 電量 ----
@@ -575,6 +589,7 @@ static void battery_task(void *arg)
         } else if (soc >= 0) {
             s_battery_soc = soc;
         }
+        s_charging = charging;
         chat_ui_set_battery(s_battery_soc, charging);
         vTaskDelay(pdMS_TO_TICKS(BATT_POLL_MS));
     }
@@ -861,7 +876,7 @@ static void app_task(void *arg)
                 if (!s_menu_open) do_talk();
                 break;
             case EV_SCREEN_OFF:
-                if (!s_busy) screen_set(SCR_OFF);   // 按任意鍵會叫醒
+                if (!s_busy) { screen_set(SCR_OFF); s_manual_off = true; }   // 按任意鍵會叫醒
                 break;
             case EV_MENU_OPEN:
                 if (!s_menu_open && !s_busy) menu_open();
