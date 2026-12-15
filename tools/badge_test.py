@@ -294,9 +294,9 @@ def summary(lines):
         fs = [int(m.group(3)) for m in rel]
         print(f"  伺服器開始講第一句：平均 {sum(fs) / len(fs) / 1000:.1f} 秒（最慢 {max(fs) / 1000:.1f} 秒，{len(fs)} 題）")
         print("  聽：" + "、".join(f"{k} {v} 次" for k, v in stt.items()) + "；答：" + "、".join(f"{k} {v} 次" for k, v in chat.items()))
-        errs = sum(1 for l in lines if "dev: relay v" in l and "groq_err=" in l)
+        errs = sum(1 for l in lines if "dev: relay v" in l and ("groq_err=" in l or " err=" in l))
         if errs:
-            print(f"  Groq 出錯或額度用完：{errs} 題（自動改用 Gemini）")
+            print(f"  有服務出錯或額度用完：{errs} 題（自動換下一個）")
     ws_fail = count("ws connect failed")
     if ws_fail:
         print(f"  常開連線連不上：{ws_fail} 次")
