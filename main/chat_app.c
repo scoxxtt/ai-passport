@@ -693,7 +693,7 @@ static void do_test(int n)
             ESP_LOGW("ppt", "TEST %d/%d FAIL no wifi", i, n);
             continue;
         }
-        char st[32];
+        char st[48];
         snprintf(st, sizeof(st), "自動測試 %d/%d", i, n);
         s_busy = true;
         audio_wake();
