@@ -27,6 +27,12 @@ bool chat_net_has_credentials(void);
 esp_err_t chat_net_connect(int timeout_ms);
 bool chat_net_connected(void);
 int chat_net_rssi(void);   // 目前連線的訊號強度（dBm）；沒連上回傳 -127
+int chat_net_rssi_last(void);   // 最近一次讀到的訊號（不再問驅動；掉線後仍是掉線前的值）
+unsigned chat_net_drop_count(void);   // 開機後連上又掉線的次數
+
+// 斷線紀錄要附上的畫面狀態：回傳 螢幕(0 亮、1 暗、2 關) | 插著線 << 2。
+typedef int (*chat_net_ctx_cb_t)(void);
+void chat_net_set_ctx_cb(chat_net_ctx_cb_t cb);
 
 // Wi-Fi 省電：deep = true 時改成深度省電（連線保持，喚醒不用重連）；false 回到平常的輕度省電。
 void chat_net_power_save_deep(bool deep);

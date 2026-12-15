@@ -14,6 +14,7 @@
 
 #include "esp_attr.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -155,6 +156,49 @@ static void saved_migrate_legacy(void)
 // ---------- 事件 ----------
 
 static volatile int s_last_reason;   // 最後一次斷線原因（設定畫面顯示用）
+static volatile bool s_ps_deep;      // Wi-Fi 深度省電中（下面「Wi-Fi 省電」）
+
+// ---- 斷線紀錄（一直開著，只多幾十 bytes 的變數）----
+// 連上之後掉線：記一行 DROP（原因、掉線前訊號、記憶體、省電、螢幕、插線、連了多久），
+// 重新連上時再記一行 BACK（斷了多久）並把上次 DROP 的內容重複一次，免得在紀錄緩衝裡被洗掉。
+static volatile int s_rssi_last = -127;      // 最近一次讀到的訊號（掉線後就讀不到了，所以先存起來）
+static chat_net_ctx_cb_t s_ctx_cb;
+static int64_t s_up_us, s_drop_us;           // 這次連上的時間、掉線的時間
+static struct {
+    unsigned n;                              // 開機後第幾次掉線
+    int reason, rssi, ctx;
+    unsigned free, largest, up_s;
+    bool deep;
+} s_drop;
+
+static const char *reason_name(int r)
+{
+    switch (r) {
+    case 2: return "auth expired";
+    case 3: return "AP sent deauth";
+    case 4: return "idle too long";
+    case 8: return "left";
+    case 15: return "4-way handshake timeout";
+    case 34: return "too many missed acks";
+    case 200: return "beacon timeout (lost AP)";
+    case 201: return "AP not found";
+    case 202: return "auth fail";
+    case 203: return "assoc fail";
+    case 204: return "handshake timeout";
+    case 205: return "connection fail";
+    case 206: return "AP TSF reset";
+    case 207: return "roaming";
+    default: return "other";
+    }
+}
+
+static const char *scr_name(int ctx)
+{
+    int s = ctx & 3;
+    return s == 0 ? "on" : s == 1 ? "dim" : s == 2 ? "off" : "?";
+}
+
+void chat_net_set_ctx_cb(chat_net_ctx_cb_t cb) { s_ctx_cb = cb; }
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -167,7 +211,25 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_rtc_channel = e->channel;
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_last_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
-        ESP_LOGW(TAG, "disconnected, reason %d", s_last_reason);
+        bool was_up = xEventGroupGetBits(s_events) & BIT_GOT_IP;
+        if (was_up) {
+            int64_t now = esp_timer_get_time();
+            s_drop_us = now;
+            s_drop.n++;
+            s_drop.reason = s_last_reason;
+            s_drop.rssi = s_rssi_last;
+            s_drop.ctx = s_ctx_cb ? s_ctx_cb() : 3;
+            s_drop.free = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+            s_drop.largest = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+            s_drop.up_s = (unsigned)((now - s_up_us) / 1000000);
+            s_drop.deep = s_ps_deep;
+            ESP_LOGW(TAG, "DROP #%u reason %d (%s) rssi=%d free=%u largest=%u ps=%s scr=%s cable=%d up=%us",
+                     s_drop.n, s_drop.reason, reason_name(s_drop.reason), s_drop.rssi, s_drop.free,
+                     s_drop.largest, s_drop.deep ? "deep" : "normal", scr_name(s_drop.ctx),
+                     (s_drop.ctx >> 2) & 1, s_drop.up_s);
+        } else {
+            ESP_LOGW(TAG, "disconnected, reason %d (%s)", s_last_reason, reason_name(s_last_reason));
+        }
         xEventGroupClearBits(s_events, BIT_GOT_IP);
         s_fail_count++;
         xEventGroupSetBits(s_events, BIT_FAILED);
@@ -176,6 +238,14 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&e->ip_info.ip));
+        s_up_us = esp_timer_get_time();
+        if (s_drop_us) {
+            ESP_LOGW(TAG, "BACK after %u ms, %d tries (was DROP #%u reason %d (%s) rssi=%d ps=%s scr=%s cable=%d)",
+                     (unsigned)((s_up_us - s_drop_us) / 1000), s_fail_count, s_drop.n, s_drop.reason,
+                     reason_name(s_drop.reason), s_drop.rssi, s_drop.deep ? "deep" : "normal",
+                     scr_name(s_drop.ctx), (s_drop.ctx >> 2) & 1);
+            s_drop_us = 0;
+        }
         s_fail_count = 0;
         xEventGroupClearBits(s_events, BIT_FAILED);
         xEventGroupSetBits(s_events, BIT_GOT_IP);
@@ -383,10 +453,15 @@ bool chat_net_connected(void)
     return s_events && (xEventGroupGetBits(s_events) & BIT_GOT_IP);
 }
 
+int chat_net_rssi_last(void) { return s_rssi_last; }
+
+unsigned chat_net_drop_count(void) { return s_drop.n; }
+
 int chat_net_rssi(void)
 {
     wifi_ap_record_t ap;
     if (!chat_net_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return -127;
+    s_rssi_last = ap.rssi;
     return ap.rssi;
 }
 
@@ -394,7 +469,6 @@ int chat_net_rssi(void)
 // 平常：輕度省電（MIN_MODEM，每個 DTIM 醒來收資料）。
 // 用電池而且螢幕變暗／關掉時：深度省電（MAX_MODEM，每 PS_LISTEN_INTERVAL 個 beacon 才醒一次），連線保持。
 // 跟伺服器來回時：完全不省電（回應比較快），做完回到上面兩種之一。
-static volatile bool s_ps_deep;
 static volatile bool s_ps_fast;
 
 static void ps_apply(void)

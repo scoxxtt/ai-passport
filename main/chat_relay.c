@@ -136,7 +136,9 @@ static void recorder_task(void *arg)
 
 static void set_error(const chat_relay_io_t *io, const char *msg)
 {
-    ESP_LOGE(TAG, "talk error: %s", msg);
+    ESP_LOGE(TAG, "talk error: %s (wifi=%d rssi=%d free=%u largest=%u)", msg, chat_net_connected(),
+             chat_net_rssi_last(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     if (io->error && io->error_cap) snprintf(io->error, io->error_cap, "%s", msg);
 }
 
@@ -689,7 +691,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         // 舊連線可能已經被伺服器關掉，或存著的加密 ticket 已經壞掉（當機重開後常見，
         // 會一直出現 mbedtls_ssl_conf_session -0x2180，永遠連不上）。
         // 所以整個 client 丟掉、連 ticket 一起清掉，重新建一個再完整握手一次。
-        ESP_LOGW(TAG, "open failed, new client");
+        ESP_LOGW(TAG, "open failed, new client (wifi=%d rssi=%d)", chat_net_connected(), chat_net_rssi_last());
         log_heap("retry");
         fresh = true;
         c = talk_reconnect(io);
@@ -707,7 +709,8 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
                 // 沿用的舊連線其實已經被伺服器關掉了（打開時看不出來，一寫就失敗）：
                 // 剛開始送就失敗的話，換一條新連線把這段重送，最多只少開頭不到一秒（通常是靜音）
                 if (!fresh && sent_chunks < 16) {
-                    ESP_LOGW(TAG, "reused connection was dead, reconnecting");
+                    ESP_LOGW(TAG, "reused connection was dead, reconnecting (wifi=%d rssi=%d)", chat_net_connected(),
+                             chat_net_rssi_last());
                     log_heap("retry");
                     fresh = true;
                     c = talk_reconnect(io);

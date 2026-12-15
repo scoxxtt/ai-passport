@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.40"
+#define FW_VERSION        "0.0.41"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -69,6 +69,7 @@ typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
 static QueueHandle_t s_queue;
 static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能調
 static volatile bool s_holding;     // 按住模式：OK 按著；自動模式：對話進行中
+static unsigned s_drops_sent;   // 已經叫紀錄快送的掉線次數
 static volatile bool s_log_urgent = true;   // 有新錯誤：紀錄盡快上傳
 static int64_t s_last_log_us;
 static volatile bool s_talk_pending;        // 對話收尾時又按了確認鍵
@@ -560,6 +561,9 @@ static void enter_deep_sleep(void)
 
 static bool on_cable_now(void) { return s_charging || usb_serial_jtag_is_connected(); }
 
+// 給斷線紀錄：螢幕狀態（0 亮、1 暗、2 關）| 插著線 << 2
+static int net_ctx(void) { return (int)s_screen | (on_cable_now() ? 4 : 0); }
+
 // 每秒檢查一次：螢幕變暗／關閉、音訊晶片休息、深度睡眠、選單逾時
 static void power_check(void)
 {
@@ -988,6 +992,8 @@ static void app_task(void *arg)
         if (net != last_net) {
             last_net = net;
             if (net) chat_ui_set_rssi(chat_net_rssi());
+            // 掉線後又接回來：紀錄馬上送上去（不等 10 分鐘，免得斷線那幾行被新紀錄洗掉）
+            if (net && chat_net_drop_count() != s_drops_sent) { s_drops_sent = chat_net_drop_count(); s_log_urgent = true; }
             chat_ui_set_wifi(net);
             if (!s_menu_open && !s_busy) show_idle();
         }
@@ -1000,11 +1006,16 @@ static void app_task(void *arg)
 static void heap_log_tick(void *arg)
 {
     (void)arg;
+    static int idle_tick;
     if (!settings_dev_mode()) return;
-    ESP_LOGI(TAG, "dev: heap%s free=%u largest=%u min=%u", s_busy ? " (talk)" : "",
+    // 待機（螢幕暗或關、沒在對話）改成每分鐘記一次：省電，也不會把斷線紀錄很快洗掉
+    if (!s_busy && s_screen != SCR_ON && ++idle_tick < 12) return;
+    idle_tick = 0;
+    ESP_LOGI(TAG, "dev: heap%s free=%u largest=%u min=%u rssi=%d scr=%d drops=%u", s_busy ? " (talk)" : "",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), chat_net_rssi_last(), (int)s_screen,
+             chat_net_drop_count());
 }
 
 static void heap_failed(size_t size, uint32_t caps, const char *function_name)
@@ -1041,6 +1052,7 @@ void app_main(void)
         return;
     }
     if (chat_net_init() != ESP_OK) ESP_LOGE(TAG, "network init failed");   // 也負責初始化 NVS
+    chat_net_set_ctx_cb(net_ctx);
     s_wake_guard = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
     settings_load();
     screen_set(SCR_ON);
