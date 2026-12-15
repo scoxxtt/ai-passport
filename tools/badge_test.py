@@ -11,6 +11,7 @@
      摘要會逐題列出答對沒、花多久、剩多少記憶體
      加 --interrupt：每題回答開始 1.2 秒後自動打斷、馬上問下一題（要 v0.0.42 以後），
      摘要會列出打斷後多久開始錄音、多久聽到下一句
+  5. --minutes：燒機測試，照時間跑（例如 --minutes 10 = 連續問 10 分鐘，時間到就問完那一題停下）
 全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
 
 例：
@@ -281,6 +282,21 @@ def summary(lines):
             print(f"  送聲音最慢一次卡住：{max(slow)} ms（卡超過緩衝的秒數才會掉音）")
         print(f"  錄音被丟掉的聲音：共 {drop} bytes（0 = 沒有被切）；錄音結束方式："
               + "、".join(f"{k} {v} 次" for k, v in ends.items()) + "（r 放開、q 安靜、m 到上限、t 測試、s 被停）")
+    # 伺服器 v10 以後（開發者模式）：每題用了哪個服務、多久開始講
+    rel = [m for l in lines for m in [re.search(r"dev: relay v\d+ stt=(\S+).*? chat=(\S+).*?first_sentence=(\d+)ms", l)] if m]
+    if rel:
+        def kind(x):
+            return "Groq" if x.startswith("groq") else "Gemini" if x.startswith("gemini") else x
+        stt, chat = {}, {}
+        for m in rel:
+            stt[kind(m.group(1))] = stt.get(kind(m.group(1)), 0) + 1
+            chat[kind(m.group(2))] = chat.get(kind(m.group(2)), 0) + 1
+        fs = [int(m.group(3)) for m in rel]
+        print(f"  伺服器開始講第一句：平均 {sum(fs) / len(fs) / 1000:.1f} 秒（最慢 {max(fs) / 1000:.1f} 秒，{len(fs)} 題）")
+        print("  聽：" + "、".join(f"{k} {v} 次" for k, v in stt.items()) + "；答：" + "、".join(f"{k} {v} 次" for k, v in chat.items()))
+        errs = sum(1 for l in lines if "dev: relay v" in l and "groq_err=" in l)
+        if errs:
+            print(f"  Groq 出錯或額度用完：{errs} 題（自動改用 Gemini）")
     ws_fail = count("ws connect failed")
     if ws_fail:
         print(f"  常開連線連不上：{ws_fail} 次")
@@ -301,6 +317,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
     ap.add_argument("--loud", action="store_true", help="測試時照常出聲（預設靜音：照常解碼播放，只是音量 0）")
     ap.add_argument("--interrupt", action="store_true", help="每題回答 1.2 秒後自動打斷、馬上問下一題（v0.0.42 以後）")
+    ap.add_argument("--minutes", type=float, default=0, help="燒機測試：連續問幾分鐘（有設就不看 --rounds）")
     ap.add_argument("--log", default="badge-test.txt")
     a = ap.parse_args()
 
@@ -350,7 +367,27 @@ def main():
         b.send(f"ppt dev {a.dev}")
         b.read_until(r"ppt: OK dev", 5, echo=r"ppt:")
 
-    if a.rounds > 0:
+    if a.minutes > 0:
+        time.sleep(3)  # 讓開機的連線預熱先做完
+        end = time.time() + a.minutes * 60
+        print(f"開始燒機測試 {a.minutes:g} 分鐘（{'會出聲' if a.loud else '靜音'}{'，每題打斷' if a.interrupt else ''}）…")
+        echo = r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws|dev: relay"
+        while time.time() < end:
+            b.send("ppt test 50" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
+            if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
+                print("工牌沒有開始測試（可能正在忙），10 秒後再試")
+                time.sleep(10)
+                continue
+            left = end - time.time()
+            if b.read_until(r"ppt: TEST end", max(1, left), echo=echo):
+                continue  # 50 題問完還沒到時間：再來一批
+            print("\n時間到，等這一題問完就停…")
+            b.send("ppt stop")
+            if not b.read_until(r"ppt: TEST end", 180, echo=echo):
+                print("等太久沒結束（可能卡住了）")
+            break
+        b.read_until(r"$^", 5)  # 多收 5 秒紀錄
+    elif a.rounds > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
         b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
         if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
