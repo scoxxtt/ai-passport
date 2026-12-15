@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""工牌 USB 自動測試（v0.0.33 以後的韌體）。
+"""工牌 USB 自動測試（v0.0.33 以後的韌體；逐題對錯要 v0.0.36 以後）。
 
 在接著工牌的電腦上跑。只需要 Python 3 + pyserial（刷機另外需要 esptool）。
 
@@ -7,12 +7,13 @@
   1. --flash 檔案：用 esptool 把整個韌體刷進去（會清掉工牌設定）
   2. --wifi-ssid：把 Wi-Fi 名稱和密碼從 USB 寫進工牌（密碼從環境變數 PPT_WIFI_PASS 讀，不出現在指令上）
   3. --dev：設定開發者模式（0 關閉、1 開啟、2 開+Edge）
-  4. --rounds：讓工牌用預錄的問題自己連問幾輪（預設靜音，--loud 才出聲）
+  4. --rounds：讓工牌用 10 題預錄問題輪流自己問（預設靜音，--loud 才出聲），
+     摘要會逐題列出答對沒、花多久、剩多少記憶體
 全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
 
 例：
   set PPT_WIFI_PASS=你的密碼
-  python badge_test.py --flash FoloToy-AI-Passport-v0.0.33-full.bin --wifi-ssid MyWifi --dev 1 --rounds 10
+  python badge_test.py --flash FoloToy-AI-Passport-v0.0.36-full.bin --wifi-ssid MyWifi --dev 1 --rounds 10
 """
 import argparse
 import os
@@ -115,9 +116,66 @@ def flash(port, path):
         sys.exit(5)
 
 
+# 10 題的題目和核對方式（回答可能是簡體或繁體，兩種都收）
+def _has(t, *alts):
+    return any(a in t for a in alts)
+
+
+QUESTIONS = [
+    ("1 加 1 等於多少？", lambda t: _has(t, "2", "二", "兩", "两")),
+    ("台灣最高的山是哪一座？", lambda t: "玉山" in t),
+    ("12 乘以 8 是多少？", lambda t: _has(t, "96", "九十六")),
+    ("水的化學式是什麼？", lambda t: _has(t.upper().replace("₂", "2"), "H2O")),
+    ("彩虹有哪七種顏色？", lambda t: all(_has(t, *c) for c in
+                                  [("紅", "红"), ("橙",), ("黃", "黄"), ("綠", "绿"), ("藍", "蓝"), ("靛",), ("紫",)])),
+    ("一個星期有哪幾天？", lambda t: "一" in t and _has(t, "日", "天")
+                                 and (all(c in t for c in "二三四五六") or _has(t, "到", "至"))),
+    ("用英文說早安、午安、晚安。", lambda t: all(w in t.lower() for w in ["morning", "afternoon"])
+                                        and _has(t.lower(), "night", "evening")),
+    ("用三句話介紹台北 101。", lambda t: _has(t, "台北", "臺北", "101") and "高" in t),
+    ("從 1 數到 30。", lambda t: _has(t, "30", "三十")),
+    ("講一個大約一分鐘的龜兔賽跑故事。", lambda t: _has(t, "龜", "龟") and _has(t, "贏", "赢", "勝", "胜", "先")),
+]
+
+
+def question_table(lines):
+    """把 ppt: ANS / ppt: TEST i/n q=K 兩種紀錄配起來，逐題列出結果。"""
+    ans = {}
+    rows = []
+    for l in lines:
+        m = re.search(r"ppt: ANS q=(\d+) ?(.*)$", l)
+        if m:
+            ans[int(m.group(1))] = m.group(2).strip()
+            continue
+        m = re.search(r"ppt: TEST (\d+)/\d+ q=(\d+) (ok|FAIL) (\d+) ms.*?min=(\d+)(?: err=(.*))?", l)
+        if m:
+            q = int(m.group(2))
+            text = ans.pop(q, "")
+            rows.append((int(m.group(1)), q, m.group(3), int(m.group(4)), int(m.group(5)), m.group(6) or "", text))
+    if not rows:
+        return
+    print("\n----- 逐題結果 -----")
+    print("  輪  題   結果   秒數   最低記憶體  回答開頭")
+    right = 0
+    for rnd, q, st, ms, mn, err, text in rows:
+        if st != "ok":
+            verdict = "失敗"
+        elif not text:
+            verdict = "沒回答"
+        elif QUESTIONS[q - 1][1](text):
+            verdict = "答對"
+            right += 1
+        else:
+            verdict = "答錯"
+        tail = err if st != "ok" else text[:30]
+        print(f"  {rnd:>2}  Q{q:<2}  {verdict:<4} {ms / 1000:>6.1f}  {mn:>9}  {tail}")
+    print(f"  答對 {right}/{len(rows)}")
+    print("  題目：" + "；".join(f"Q{i + 1} {q[0]}" for i, q in enumerate(QUESTIONS)))
+
+
 def summary(lines):
     print("\n===== 摘要 =====")
-    tests = [l for l in lines if "TEST " in l and "ppt:" in l]
+    tests = [l for l in lines if "TEST " in l and "ppt:" in l and "ANS q=" not in l]
     for l in tests:
         print("  " + l.split("ppt: ", 1)[-1])
     def count(word):
@@ -130,6 +188,7 @@ def summary(lines):
     mins = [int(m.group(1)) for l in lines for m in [re.search(r"min=(\d+)", l)] if m]
     if mins:
         print(f"  開機以來最少剩下的記憶體：{min(mins)} bytes")
+    question_table(lines)
     for i, l in enumerate(lines):
         if "rst:" in l and i > 5:
             print(f"\n--- 重開機前 40 行（第 {i} 行的 {l.strip()}）---")
@@ -197,7 +256,7 @@ def main():
         else:
             print(f"開始自動測試 {a.rounds} 輪（{'會出聲' if a.loud else '靜音'}）…")
             done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
-                                echo=r"ppt: TEST|rst:|alloc failed|talk error|Guru|abort")
+                                echo=r"ppt: TEST|ppt: ANS|rst:|alloc failed|talk error|Guru|abort")
             if not done:
                 print("等太久沒結束（可能卡住了）")
             b.read_until(r"$^", 5)  # 多收 5 秒紀錄

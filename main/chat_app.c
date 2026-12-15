@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.35"
+#define FW_VERSION        "0.0.36"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -96,12 +96,44 @@ static volatile bool s_charging;           // 電池電壓在上升（插著充�
 static volatile bool s_manual_off;         // 使用者自己按掉螢幕（插著線也不自動點亮）
 
 // ---- USB 自動測試（電腦上的 Claude Code 從 USB 下指令）----
-extern const uint8_t test_question_start[] asm("_binary_test_question_ulaw_start");
-extern const uint8_t test_question_end[] asm("_binary_test_question_ulaw_end");
+extern const uint8_t q01_s[] asm("_binary_q01_ulaw_start");
+extern const uint8_t q01_e[] asm("_binary_q01_ulaw_end");
+extern const uint8_t q02_s[] asm("_binary_q02_ulaw_start");
+extern const uint8_t q02_e[] asm("_binary_q02_ulaw_end");
+extern const uint8_t q03_s[] asm("_binary_q03_ulaw_start");
+extern const uint8_t q03_e[] asm("_binary_q03_ulaw_end");
+extern const uint8_t q04_s[] asm("_binary_q04_ulaw_start");
+extern const uint8_t q04_e[] asm("_binary_q04_ulaw_end");
+extern const uint8_t q05_s[] asm("_binary_q05_ulaw_start");
+extern const uint8_t q05_e[] asm("_binary_q05_ulaw_end");
+extern const uint8_t q06_s[] asm("_binary_q06_ulaw_start");
+extern const uint8_t q06_e[] asm("_binary_q06_ulaw_end");
+extern const uint8_t q07_s[] asm("_binary_q07_ulaw_start");
+extern const uint8_t q07_e[] asm("_binary_q07_ulaw_end");
+extern const uint8_t q08_s[] asm("_binary_q08_ulaw_start");
+extern const uint8_t q08_e[] asm("_binary_q08_ulaw_end");
+extern const uint8_t q09_s[] asm("_binary_q09_ulaw_start");
+extern const uint8_t q09_e[] asm("_binary_q09_ulaw_end");
+extern const uint8_t q10_s[] asm("_binary_q10_ulaw_start");
+extern const uint8_t q10_e[] asm("_binary_q10_ulaw_end");
+// 10 題預錄問題（assets/test/q01..q10.ulaw），每輪輪流問
+static const uint8_t *const s_test_q[10][2] = {
+    {q01_s, q01_e},
+    {q02_s, q02_e},
+    {q03_s, q03_e},
+    {q04_s, q04_e},
+    {q05_s, q05_e},
+    {q06_s, q06_e},
+    {q07_s, q07_e},
+    {q08_s, q08_e},
+    {q09_s, q09_e},
+    {q10_s, q10_e},
+};
+#define TEST_Q_COUNT 10
 static volatile int s_test_rounds;      // 要跑幾輪
 static volatile bool s_test_stop;       // 收到 ppt stop
 static volatile bool s_test_loud;       // ppt test <n> loud：測試時照常出聲（預設靜音）
-static bool s_test_clip_on;             // 這一輪用預錄的聲音代替麥克風
+static int s_test_clip = -1;            // 這一輪用第幾題預錄聲音代替麥克風（-1 = 用麥克風）
 static char s_last_err[96];             // 上一輪失敗原因（測試紀錄用）
 
 // ---- 螢幕亮度（esp_timer task 和 app task 都會呼叫，只動背光，不碰 LVGL）----
@@ -300,7 +332,12 @@ static void cb_seconds(int sec)
 }
 static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
 static void cb_thinking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
-static void cb_text(const char *t) { chat_ui_set_answer(t); }
+static char *s_test_ans;                // 自動測試時記下最後的回答文字（測試期間才配置）
+static void cb_text(const char *t)
+{
+    chat_ui_set_answer(t);
+    if (s_test_ans) snprintf(s_test_ans, 1024, "%s", t);
+}
 static void cb_speaking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_SPEAKING, "回答中"); }
 static void cb_level(int lv) { chat_ui_set_level(lv); }
 
@@ -338,8 +375,8 @@ static esp_err_t talk_once(bool tap)
         .on_level = cb_level,
         .error = err,
         .error_cap = sizeof(err),
-        .test_clip = s_test_clip_on ? test_question_start : NULL,
-        .test_clip_len = s_test_clip_on ? (size_t)(test_question_end - test_question_start) : 0,
+        .test_clip = s_test_clip >= 0 ? s_test_q[s_test_clip][0] : NULL,
+        .test_clip_len = s_test_clip >= 0 ? (size_t)(s_test_q[s_test_clip][1] - s_test_q[s_test_clip][0]) : 0,
     };
     s_answering = false;
     s_interrupt = false;
@@ -711,6 +748,7 @@ static void do_test(int n)
     ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s", n, FW_VERSION, settings_get(SET_DEV),
              quiet ? "muted" : "loud");
     test_heap("TEST idle");
+    s_test_ans = malloc(1024);
     for (int i = 1; i <= n && !s_test_stop; i++) {
         touch_activity();
         for (int w = 0; w < 30 && !chat_net_connected() && !s_test_stop; w++) vTaskDelay(pdMS_TO_TICKS(1000));
@@ -725,15 +763,21 @@ static void do_test(int n)
         audio_wake();
         if (quiet) test_mute(true);
         chat_ui_set_state(CHAT_UI_RECORDING, st);
-        s_test_clip_on = true;
+        int q = (i - 1) % TEST_Q_COUNT;
+        s_test_clip = q;
+        if (s_test_ans) s_test_ans[0] = '\0';
         s_holding = true;
         int64_t t0 = esp_timer_get_time();
         esp_err_t r = talk_once(false);
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
-        s_test_clip_on = false;
+        s_test_clip = -1;
         s_holding = false;
         if (r == ESP_OK) { ok++; show_idle(); } else fail++;
-        ESP_LOGI("ppt", "TEST %d/%d %s %d ms free=%u largest=%u min=%u%s%s", i, n, r == ESP_OK ? "ok" : "FAIL", ms,
+        if (s_test_ans) {
+            for (char *p = s_test_ans; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+            ESP_LOGI("ppt", "ANS q=%d %s", q + 1, s_test_ans);
+        }
+        ESP_LOGI("ppt", "TEST %d/%d q=%d %s %d ms free=%u largest=%u min=%u%s%s", i, n, q + 1, r == ESP_OK ? "ok" : "FAIL", ms,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
@@ -746,6 +790,8 @@ static void do_test(int n)
             bg_check();
         }
     }
+    free(s_test_ans);
+    s_test_ans = NULL;
     if (quiet) test_mute(false);
     s_test_loud = false;
     ESP_LOGI("ppt", "TEST end ok=%d fail=%d%s", ok, fail, s_test_stop ? " (stopped)" : "");
