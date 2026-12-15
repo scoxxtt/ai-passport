@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.37"
+#define FW_VERSION        "0.0.38"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
