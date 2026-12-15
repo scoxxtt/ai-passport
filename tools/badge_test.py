@@ -55,12 +55,55 @@ class Badge:
     def open(self):
         for _ in range(20):  # 剛刷完或剛重開，埠可能要等一下才出現
             try:
-                self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
+                # 打開埠時不要動 DTR/RTS：在 USB 序列埠上這兩條線會讓工牌重開，
+                # 搭配不對還可能卡在「下載模式」（畫面不亮、要拔插 USB 才恢復）
+                ser = serial.Serial()
+                ser.port = self.port
+                ser.baudrate = BAUD
+                ser.timeout = 0.2
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
+                self.ser = ser
                 return
             except serial.SerialException:
                 time.sleep(0.5)
         print(f"打不開 {self.port}（是不是被別的程式佔用了？）")
         sys.exit(4)
+
+    def reset(self):
+        """用 RTS 讓工牌正常重開一次（DTR 保持放開，所以不會進下載模式）。"""
+        self._record(">>> (reset)")
+        self.ser.dtr = False
+        self.ser.rts = True
+        time.sleep(0.1)
+        self.ser.rts = False
+
+    def wait_boot(self):
+        """等工牌開機並回應 ppt 指令；開不了機就先自動重開一次，再不行請人拔插 USB。"""
+        if self.read_until(r"AI Passport chat v", 15):
+            return True
+        self.send("ppt info")
+        if self.read_until(r"ppt: INFO", 5):
+            return True
+        print("工牌沒有開機，自動重開一次…")
+        self.reset()
+        if self.read_until(r"AI Passport chat v", 20):
+            return True
+        print("工牌還是沒開機：請把工牌的 USB 線拔掉再插回去（2 分鐘內），我會自己接著跑。")
+        self.close()
+        end = time.time() + 120
+        while time.time() < end:
+            time.sleep(2)
+            try:  # 拔掉的那段時間埠會消失，打不開就再等
+                self.open()
+                if self.read_until(r"AI Passport chat v", 15):
+                    print("工牌開機了，繼續。")
+                    return True
+            except SystemExit:
+                pass
+            self.close()
+        return False
 
     def close(self):
         if self.ser:
@@ -231,9 +274,14 @@ def main():
 
     b = Badge(port, a.log)
     b.open()
-    # 打開埠工牌會重開：等開機訊息
-    if not b.read_until(r"AI Passport chat v", 15):
-        b.send("ppt info")
+    if a.flash:
+        # 刷完機 esptool 會讓工牌重開，偶爾會卡住不開機：等開機，必要時自動重開或請人拔插
+        if not b.wait_boot():
+            print("等不到工牌開機")
+            summary(b.lines)
+            sys.exit(9)
+    else:
+        b.read_until(r"AI Passport chat v", 3)
     b.send("ppt info")
     info = b.read_until(r"ppt: INFO", 10, echo=r"ppt:")
     if not info:
