@@ -195,7 +195,7 @@ static lv_obj_t *s_head;           // 待機動作的頭部圖（疊在人物上
 static lv_timer_t *s_face_timer;
 static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
 static int s_blink_left;          // 還要閉眼幾格
-static int s_blink_wait = 40;     // 距離下次眨眼幾格
+static int s_blink_wait = 20;     // 距離下次眨眼幾格
 static int s_battery_soc = -1;
 static bool s_charging;
 static chat_ui_state_t s_state = CHAT_UI_OFFLINE;
@@ -572,12 +572,12 @@ static void face_tick(lv_timer_t *t)
     dlg_tick();
     if (sway_tick()) return;
 
-    // 眨眼：隨機 2.5～5 秒一次，閉 2 格（約 120ms）；思考中眨得比較慢
+    // 眨眼：隨機 1.2～3 秒一次（v0.0.40 起，原本 2.4～4.8 秒），閉 2 格（約 120ms）；思考中眨得比較慢
     if (s_blink_left > 0) {
         if (--s_blink_left == 0) lv_image_set_src(s_eyes, &avatar_eyes_open);
     } else if (--s_blink_wait <= 0) {
         s_blink_left = s_state == CHAT_UI_THINKING ? 5 : 2;
-        s_blink_wait = 40 + (int)(lv_rand(0, 40));
+        s_blink_wait = 20 + (int)(lv_rand(0, 30));
         lv_image_set_src(s_eyes, &avatar_eyes_closed);
     }
 
