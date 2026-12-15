@@ -44,6 +44,7 @@ static const char *TAG = "chat_relay";
 #define MP3_OUT_SAMPLES  2304           // 一個 MP3 frame 最多 1152 樣本 × 2 聲道
 #define MP3_FIRST_FILL   720            // 開頭先湊這麼多就開始解碼（24kHz 48kbps 約 5 個 frame、0.12 秒）
 #define PREBUF_MIN       (SAMPLE_RATE * 3 / 2)      // 1.5 秒
+#define PREBUF_WS_MAX    (SAMPLE_RATE * 3)          // 常開連線版記憶體夠時用 3 秒
 // 以前先試 4 秒、3 秒：剛開機時真的會拿到 64KB，接著加密握手只剩不到 1KB 可用而失敗。
 // 用久之後也從來拿不到，只是多試兩次。現在固定 1.5 秒（連線熱著時幾毫秒就開始上傳）。
 
@@ -931,7 +932,8 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     char *text = NULL;
     bool locked = false, started = false, reconnected = false;
     const char *how = "open";
-    int conn_ms = 0;
+    int conn_ms = 0, max_send_ms = 0;
+    size_t prebuf = 0;
     uint32_t sent = 0;
     s_heap_check = io->dev;
     log_heap("start");
@@ -987,8 +989,12 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     heap_check("tls");
 
     // 2. 開始錄音（連線已經好了，緩衝只是讓上傳跟錄音錯開一點）
+    //    Wi-Fi 偶爾會卡 2～3 秒送不出去：記憶體夠就把緩衝加大到 3 秒，卡住時聲音先存著不丟
     rec.io = io;
-    rec.sb = xStreamBufferCreate(PREBUF_MIN, 1);
+    size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    prebuf = big > PREBUF_WS_MAX + 40000 ? PREBUF_WS_MAX : PREBUF_MIN;
+    rec.sb = xStreamBufferCreate(prebuf, 1);
+    if (!rec.sb && prebuf != PREBUF_MIN) { prebuf = PREBUF_MIN; rec.sb = xStreamBufferCreate(prebuf, 1); }
     if (!rec.sb) { log_heap("oom: record buffer"); set_error(io, "記憶體不足"); goto done; }
     if (xTaskCreate(recorder_task, "chat_rec", 4096, &rec, 6, NULL) != pdPASS) {
         rec.done = true;
@@ -1003,10 +1009,13 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     for (;;) {
         size_t n = xStreamBufferReceive(rec.sb, buf, PLAY_BYTES, pdMS_TO_TICKS(40));
         if (n > 0) {
+            int64_t ts = esp_timer_get_time();
             if (ws_send(WS_TRANSPORT_OPCODES_BINARY, buf, (int)n) != ESP_OK) {
                 set_error(io, "上傳中斷，請再試一次");
                 goto done;
             }
+            int sm = (int)((esp_timer_get_time() - ts) / 1000);
+            if (sm > max_send_ms) max_send_ms = sm;
             sent += n;
         } else if (rec.done && xStreamBufferIsEmpty(rec.sb)) {
             break;
@@ -1059,9 +1068,10 @@ done:
     while (rec.sb && !rec.done) vTaskDelay(pdMS_TO_TICKS(10));
     if (rec.sb) vStreamBufferDelete(rec.sb);
     if (started) {   // 每一輪一行：連線怎麼來的、花多久、錄了多久、送了多少、有沒有掉音（查「句子被切」用）
-        ESP_LOGI(TAG, "turn %u: conn %s%s %d ms, rec %d ms (end %c, vad thr %d), sent %u B, dropped %u B%s",
+        ESP_LOGI(TAG, "turn %u: conn %s%s %d ms, rec %d ms (end %c, vad thr %d), sent %u B, dropped %u B, buf %u B, slowest send %d ms%s",
                  (unsigned)s_turn, how, reconnected ? "+reconnect" : "", conn_ms, rec.rec_ms, rec.end ? rec.end : '-',
-                 rec.vad_thr, (unsigned)sent, (unsigned)rec.dropped, stopped(io) ? ", interrupted" : "");
+                 rec.vad_thr, (unsigned)sent, (unsigned)rec.dropped, (unsigned)prebuf, max_send_ms,
+                 stopped(io) ? ", interrupted" : "");
     }
     s_last_talk_us = esp_timer_get_time();
     if (locked) xSemaphoreGive(s_lock);

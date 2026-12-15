@@ -265,7 +265,7 @@ def summary(lines):
     if up:
         print(f"  講完到聽到回答：平均 {sum(up) / len(up) / 1000:.1f} 秒（最慢 {max(up) / 1000:.1f} 秒）")
     # 常開連線版（v0.0.43 以後）每輪一行：turn N: conn open|new|stale|waited X ms, rec Y ms (end q, ...), dropped Z B
-    turns = [m for l in lines for m in [re.search(r"turn \d+: conn (\S+) (\d+) ms, rec (\d+) ms \(end (.)[^)]*\), sent \d+ B, dropped (\d+) B", l)] if m]
+    turns = [m for l in lines for m in [re.search(r"turn \d+: conn (\S+) (\d+) ms, rec (\d+) ms \(end (.)[^)]*\), sent \d+ B, dropped (\d+) B(?:, buf (\d+) B, slowest send (\d+) ms)?", l)] if m]
     if turns:
         kinds = {}
         for m in turns:
@@ -276,6 +276,9 @@ def summary(lines):
         for m in turns:
             ends[m.group(4)] = ends.get(m.group(4), 0) + 1
         print(f"  每輪連線：{'、'.join(f'{k} {v} 次' for k, v in kinds.items())}；等連線平均 {sum(conn) / len(conn):.0f} ms（最慢 {max(conn)} ms）")
+        slow = [int(m.group(7)) for m in turns if m.group(7)]
+        if slow:
+            print(f"  送聲音最慢一次卡住：{max(slow)} ms（卡超過緩衝的秒數才會掉音）")
         print(f"  錄音被丟掉的聲音：共 {drop} bytes（0 = 沒有被切）；錄音結束方式："
               + "、".join(f"{k} {v} 次" for k, v in ends.items()) + "（r 放開、q 安靜、m 到上限、t 測試、s 被停）")
     ws_fail = count("ws connect failed")
