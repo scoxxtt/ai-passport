@@ -54,7 +54,7 @@ jobs:
             cp build/FoloToy-AI-Passport-full.bin out/
             if [ -n "${VER}" ]; then cp build/FoloToy-AI-Passport-full.bin "out/FoloToy-AI-Passport-v${VER}-full.bin"; fi
           fi
-          cp build/FoloToy-AI-Passport.elf build/FoloToy-AI-Passport.map out/ 2>/dev/null || true
+          find build/firmware -name "*.elf" -exec cp {} out/ ; ; ls -la out
           if [ -f egg.log ]; then cp egg.log out/egg.log; fi
           printf 'outcome=%s\nsha=%s\ndate=%s\negg=%s\nversion=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" "${EGG_OUTCOME}" "${VER}" > out/STATUS
           cd out
