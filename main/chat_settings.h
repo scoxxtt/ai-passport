@@ -22,6 +22,7 @@ void settings_save(void);
 // 目前選項的索引；切到下一個選項（到底會繞回第一個）
 int settings_get(chat_setting_t s);
 void settings_next(chat_setting_t s);
+void settings_set(chat_setting_t s, int v);   // 超出範圍就不改
 
 const char *settings_name(chat_setting_t s);    // 「亮度」
 const char *settings_value(chat_setting_t s);   // 「80%」

@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""工牌 USB 自動測試（v0.0.33 以後的韌體）。
+
+在接著工牌的電腦上跑。只需要 Python 3 + pyserial（刷機另外需要 esptool）。
+
+做的事（每一步都可以單獨開關）：
+  1. --flash 檔案：用 esptool 把整個韌體刷進去（會清掉工牌設定）
+  2. --wifi-ssid：把 Wi-Fi 名稱和密碼從 USB 寫進工牌（密碼從環境變數 PPT_WIFI_PASS 讀，不出現在指令上）
+  3. --dev：設定開發者模式（0 關閉、1 開啟、2 開+Edge）
+  4. --rounds：讓工牌用預錄的問題自己連問幾輪
+全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
+
+例：
+  set PPT_WIFI_PASS=你的密碼
+  python badge_test.py --flash FoloToy-AI-Passport-v0.0.33-full.bin --wifi-ssid MyWifi --dev 1 --rounds 10
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    print("需要 pyserial：python -m pip install pyserial")
+    sys.exit(2)
+
+BAUD = 115200
+VID = 0x303A  # Espressif USB-Serial-JTAG
+
+
+def find_port():
+    ports = [p for p in list_ports.comports() if p.vid == VID]
+    if not ports:
+        print("找不到工牌（USB VID 303A）。請確認 USB 線有接好、是能傳資料的線。")
+        sys.exit(3)
+    if len(ports) > 1:
+        print("找到不只一個 ESP 裝置：" + ", ".join(p.device for p in ports) + "，請用 --port 指定")
+        sys.exit(3)
+    return ports[0].device
+
+
+class Badge:
+    def __init__(self, port, log_path):
+        self.port = port
+        self.log = open(log_path, "a", encoding="utf-8", errors="replace")
+        self.ser = None
+        self.buf = b""
+        self.lines = []
+
+    def open(self):
+        for _ in range(20):  # 剛刷完或剛重開，埠可能要等一下才出現
+            try:
+                self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
+                return
+            except serial.SerialException:
+                time.sleep(0.5)
+        print(f"打不開 {self.port}（是不是被別的程式佔用了？）")
+        sys.exit(4)
+
+    def close(self):
+        if self.ser:
+            self.ser.close()
+            self.ser = None
+
+    def send(self, line):
+        self.ser.write((line + "\n").encode())
+        self.ser.flush()
+        shown = line if not line.startswith("ppt wifi") else "ppt wifi <hidden>"
+        self._record(f">>> {shown}")
+
+    def _record(self, text):
+        stamp = time.strftime("%H:%M:%S")
+        self.log.write(f"{stamp} {text}\n")
+        self.log.flush()
+        self.lines.append(text)
+
+    def read_until(self, pattern, timeout, echo=None):
+        """讀紀錄直到某一行符合 pattern（regex），回傳那一行；逾時回傳 None。"""
+        rx = re.compile(pattern)
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data = self.ser.read(512)
+            except serial.SerialException:
+                # 工牌重開機時 USB 可能短暫消失：等它回來
+                self.close()
+                time.sleep(1)
+                self.open()
+                continue
+            if not data:
+                continue
+            self.buf += data
+            while b"\n" in self.buf:
+                raw, self.buf = self.buf.split(b"\n", 1)
+                text = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).rstrip("\r")
+                self._record(text)
+                if echo and re.search(echo, text):
+                    print("  " + text)
+                if rx.search(text):
+                    return text
+        return None
+
+
+def flash(port, path):
+    print(f"刷機：{path} → {port}")
+    cmd = [sys.executable, "-m", "esptool", "--chip", "esp32c3", "--port", port, "--baud", "460800",
+           "write_flash", "0x0", path]
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        print("刷機失敗")
+        sys.exit(5)
+
+
+def summary(lines):
+    print("\n===== 摘要 =====")
+    tests = [l for l in lines if "TEST " in l and "ppt:" in l]
+    for l in tests:
+        print("  " + l.split("ppt: ", 1)[-1])
+    def count(word):
+        return sum(1 for l in lines if word in l)
+    for word in ["rst:", "alloc failed", "out of memory", "open failed", "talk error", "-0x",
+                 "Guru", "Backtrace", "abort", "overflow", "opening Wi-Fi setup hotspot"]:
+        n = count(word)
+        if n:
+            print(f"  {word}: {n} 次")
+    mins = [int(m.group(1)) for l in lines for m in [re.search(r"min=(\d+)", l)] if m]
+    if mins:
+        print(f"  開機以來最少剩下的記憶體：{min(mins)} bytes")
+    for i, l in enumerate(lines):
+        if "rst:" in l and i > 5:
+            print(f"\n--- 重開機前 40 行（第 {i} 行的 {l.strip()}）---")
+            for x in lines[max(0, i - 40):i]:
+                print("  " + x)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="工牌 USB 自動測試")
+    ap.add_argument("--port")
+    ap.add_argument("--flash", help="要刷的 full.bin")
+    ap.add_argument("--wifi-ssid", help="Wi-Fi 名稱（密碼放在環境變數 PPT_WIFI_PASS）")
+    ap.add_argument("--dev", type=int, choices=[0, 1, 2], help="開發者模式 0/1/2")
+    ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
+    ap.add_argument("--log", default="badge-test.txt")
+    a = ap.parse_args()
+
+    port = a.port or find_port()
+    print(f"工牌在 {port}，紀錄存到 {os.path.abspath(a.log)}")
+    if a.flash:
+        flash(port, a.flash)
+        time.sleep(2)
+
+    b = Badge(port, a.log)
+    b.open()
+    # 打開埠工牌會重開：等開機訊息
+    if not b.read_until(r"AI Passport chat v", 15):
+        b.send("ppt info")
+    b.send("ppt info")
+    info = b.read_until(r"ppt: INFO", 10, echo=r"ppt:")
+    if not info:
+        print("工牌沒有回應 ppt 指令：韌體要 v0.0.33 以後")
+        summary(b.lines)
+        sys.exit(6)
+
+    if a.wifi_ssid:
+        pw = os.environ.get("PPT_WIFI_PASS", "")
+        b.send(f"ppt wifi {a.wifi_ssid.encode().hex()} {pw.encode().hex()}".rstrip())
+        if not b.read_until(r"ppt: OK wifi saved", 10, echo=r"ppt:"):
+            print("Wi-Fi 沒有寫進去")
+            summary(b.lines)
+            sys.exit(7)
+        b.read_until(r"AI Passport chat v", 20)
+        info = None
+
+    if not b.read_until(r"wifi up|ppt: INFO.*wifi=up", 1) and "wifi=up" not in (info or ""):
+        print("等工牌連上 Wi-Fi…")
+        if not b.read_until(r"wifi up at", 45, echo=r"wifi|ppt:"):
+            b.send("ppt info")
+            if not b.read_until(r"ppt: INFO.*wifi=up", 10, echo=r"ppt:"):
+                print("工牌連不上 Wi-Fi（公司網路如果要登入帳號，工牌連不上，可以改用手機熱點）")
+                summary(b.lines)
+                sys.exit(8)
+
+    if a.dev is not None:
+        b.send(f"ppt dev {a.dev}")
+        b.read_until(r"ppt: OK dev", 5, echo=r"ppt:")
+
+    if a.rounds > 0:
+        time.sleep(3)  # 讓開機的連線預熱先做完
+        b.send(f"ppt test {a.rounds}")
+        if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
+            print("工牌沒有開始測試")
+        else:
+            print(f"開始自動測試 {a.rounds} 輪（工牌會自己出聲回答）…")
+            done = b.read_until(r"ppt: TEST end", a.rounds * 120 + 60,
+                                echo=r"ppt: TEST|rst:|alloc failed|talk error|Guru|abort")
+            if not done:
+                print("等太久沒結束（可能卡住了）")
+            b.read_until(r"$^", 5)  # 多收 5 秒紀錄
+    b.close()
+    summary(b.lines)
+
+
+if __name__ == "__main__":
+    main()

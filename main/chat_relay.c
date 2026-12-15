@@ -91,11 +91,19 @@ static void recorder_task(void *arg)
     int64_t noise_sum = 0;
     int noise_n = 0, loud = 0, quiet = 0;
     bool started = false;
+    size_t clip_pos = 0;
     for (;;) {
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
         if (r->stop || !*r->io->holding || ms >= MAX_RECORD_MS) break;
-        if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;
-        if (r->io->vad) {
+        if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) break;   // 照樣讀麥克風：速度跟真的錄音一樣
+        if (r->io->test_clip) {
+            // 自動測試：把麥克風的聲音換成預錄的問題，放完就結束（像放開按鍵）
+            if (clip_pos >= r->io->test_clip_len) break;
+            size_t n = sizeof(law), left = r->io->test_clip_len - clip_pos;
+            if (left < n) { memcpy(law, r->io->test_clip + clip_pos, left); memset(law + left, 0xFF, n - left); }
+            else memcpy(law, r->io->test_clip + clip_pos, n);
+            clip_pos += n;
+        } else if (r->io->vad) {
             int lv = mean_abs(chunk, CHUNK_BYTES / 2);
             if (ms < 300) { noise_sum += lv < 1200 ? lv : 1200; noise_n++; }
             int floor = noise_n ? (int)(noise_sum / noise_n) : 300;
@@ -110,7 +118,9 @@ static void recorder_task(void *arg)
             if (started && quiet >= VAD_END_QUIET) break;
             if (!started && ms >= VAD_NO_SPEECH_MS) { r->no_speech = true; break; }
         }
-        for (int i = 0; i < CHUNK_BYTES / 2; i++) law[i] = ulaw_encode(chunk[i]);
+        if (!r->io->test_clip) {
+            for (int i = 0; i < CHUNK_BYTES / 2; i++) law[i] = ulaw_encode(chunk[i]);
+        }
         if (xStreamBufferSend(r->sb, law, sizeof(law), 0) != sizeof(law)) r->overflow = true;
         int sec = ms / 1000;
         if (sec != last_sec) {

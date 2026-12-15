@@ -365,6 +365,14 @@ void chat_net_device_id(char *out, size_t cap)
     snprintf(out, cap, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
+void chat_net_save_network(const char *ssid, const char *pass)
+{
+    // 設定熱點開著時鎖可能一直被拿著：最多等 2 秒，拿不到也照存（存完馬上重開機）
+    bool locked = s_wifi_lock && xSemaphoreTake(s_wifi_lock, pdMS_TO_TICKS(2000)) == pdTRUE;
+    saved_put_front(ssid, pass);
+    if (locked) xSemaphoreGive(s_wifi_lock);
+}
+
 bool chat_net_has_credentials(void) { return s_saved_count > 0; }
 
 bool chat_net_connected(void)

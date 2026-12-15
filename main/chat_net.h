@@ -16,6 +16,9 @@ void chat_net_device_id(char *out, size_t cap);
 // 自動連線時回報「連線到 XXX…」之類的進度（可為 NULL）。
 void chat_net_set_status_cb(chat_net_status_cb_t cb);
 
+// 記住一組 Wi-Fi（放到最前面，下次開機先連它）。給 USB 自動測試用。
+void chat_net_save_network(const char *ssid, const char *pass);
+
 // 是否至少記住一組 Wi-Fi。
 bool chat_net_has_credentials(void);
 

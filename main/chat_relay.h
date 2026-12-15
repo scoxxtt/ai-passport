@@ -4,6 +4,7 @@
 #include "esp_err.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     const char *device_id;
@@ -19,6 +20,8 @@ typedef struct {
     void (*on_text)(const char *t);  // 收到回答文字
     void (*on_speaking)(void);       // 開始播放語音
     void (*on_level)(int level);     // 播放中的音量 0～100（給嘴巴動畫），可為 NULL
+    const uint8_t *test_clip;        // 自動測試：用這段預錄的聲音（16kHz μ-law）代替麥克風，放完就當放開按鍵；平常是 NULL
+    size_t test_clip_len;
     char *error;                     // 失敗原因（給畫面顯示）
     size_t error_cap;
 } chat_relay_io_t;

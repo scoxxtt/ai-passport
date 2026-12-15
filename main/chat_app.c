@@ -38,10 +38,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hal/usb_serial_jtag_ll.h"
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.32"
+#define FW_VERSION        "0.0.33"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 快關螢幕前先變暗
@@ -58,6 +59,7 @@ typedef enum {
     EV_SCREEN_OFF,
     EV_WARM,          // 螢幕剛被叫醒：馬上預熱連線（app task 收到就會跑 bg_check）
     EV_EGG,           // 上下上下快按：隱藏表情
+    EV_TEST,          // USB 下指令：自動測試（用預錄的問題連問幾輪）
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -88,6 +90,14 @@ static int s_volume = 70;
 static SemaphoreHandle_t s_audio_lock;     // 音訊晶片休眠／喚醒／音量要排隊
 static bool s_audio_asleep;
 static int64_t s_audio_used_us;
+
+// ---- USB 自動測試（電腦上的 Claude Code 從 USB 下指令）----
+extern const uint8_t test_question_start[] asm("_binary_test_question_ulaw_start");
+extern const uint8_t test_question_end[] asm("_binary_test_question_ulaw_end");
+static volatile int s_test_rounds;      // 要跑幾輪
+static volatile bool s_test_stop;       // 收到 ppt stop
+static bool s_test_clip_on;             // 這一輪用預錄的聲音代替麥克風
+static char s_last_err[96];             // 上一輪失敗原因（測試紀錄用）
 
 // ---- 螢幕亮度（esp_timer task 和 app task 都會呼叫，只動背光，不碰 LVGL）----
 typedef enum { SCR_ON, SCR_DIM, SCR_OFF } screen_t;
@@ -322,10 +332,13 @@ static esp_err_t talk_once(bool tap)
         .on_level = cb_level,
         .error = err,
         .error_cap = sizeof(err),
+        .test_clip = s_test_clip_on ? test_question_start : NULL,
+        .test_clip_len = s_test_clip_on ? (size_t)(test_question_end - test_question_start) : 0,
     };
     s_answering = false;
     s_interrupt = false;
     esp_err_t r = chat_relay_talk(&io);
+    snprintf(s_last_err, sizeof(s_last_err), "%s", err);
     s_answering = false;
     if (s_interrupt) ESP_LOGI(TAG, "answer interrupted by OK key");
     if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) {
@@ -657,6 +670,150 @@ static void bg_check(void)
     if (xTaskCreate(bg_task, "chat_bg", 7168, NULL, 3, NULL) != pdPASS) s_bg_running = false;
 }
 
+// 一行記憶體狀況（自動測試用）
+static void test_heap(const char *what)
+{
+    ESP_LOGI("ppt", "%s free=%u largest=%u min=%u", what, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+}
+
+// 自動測試：用預錄的問題連問 n 輪，每輪記結果、花多久、記憶體，輪和輪之間停 5 秒（照樣跑背景預熱/上傳紀錄）
+static void do_test(int n)
+{
+    int ok = 0, fail = 0;
+    s_test_stop = false;
+    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d", n, FW_VERSION, settings_get(SET_DEV));
+    test_heap("TEST idle");
+    for (int i = 1; i <= n && !s_test_stop; i++) {
+        touch_activity();
+        for (int w = 0; w < 30 && !chat_net_connected() && !s_test_stop; w++) vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!chat_net_connected()) {
+            fail++;
+            ESP_LOGW("ppt", "TEST %d/%d FAIL no wifi", i, n);
+            continue;
+        }
+        char st[32];
+        snprintf(st, sizeof(st), "自動測試 %d/%d", i, n);
+        s_busy = true;
+        audio_wake();
+        chat_ui_set_state(CHAT_UI_RECORDING, st);
+        s_test_clip_on = true;
+        s_holding = true;
+        int64_t t0 = esp_timer_get_time();
+        esp_err_t r = talk_once(false);
+        int ms = (int)((esp_timer_get_time() - t0) / 1000);
+        s_test_clip_on = false;
+        s_holding = false;
+        if (r == ESP_OK) { ok++; show_idle(); } else fail++;
+        ESP_LOGI("ppt", "TEST %d/%d %s %d ms free=%u largest=%u min=%u%s%s", i, n, r == ESP_OK ? "ok" : "FAIL", ms,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+                 r == ESP_OK ? "" : " err=", r == ESP_OK ? "" : s_last_err);
+        s_audio_used_us = s_last_input_us = esp_timer_get_time();
+        xQueueReset(s_queue);
+        s_busy = false;
+        for (int w = 0; w < 5 && !s_test_stop; w++) {   // 停 5 秒，背景工作照常
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            bg_check();
+        }
+    }
+    ESP_LOGI("ppt", "TEST end ok=%d fail=%d%s", ok, fail, s_test_stop ? " (stopped)" : "");
+    test_heap("TEST after");
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// 十六進位字串 → 文字（Wi-Fi 名稱和密碼用十六進位傳，空白、中文都不會出問題）
+static bool hex_decode(const char *in, char *out, size_t cap)
+{
+    size_t n = 0;
+    while (in[0] && in[1]) {
+        int hi = hex_val(in[0]), lo = hex_val(in[1]);
+        if (hi < 0 || lo < 0 || n + 1 >= cap) return false;
+        out[n++] = (char)(hi << 4 | lo);
+        in += 2;
+    }
+    out[n] = 0;
+    return in[0] == 0;
+}
+
+// USB 指令（一行一個，開頭 "ppt "）：
+//   ppt info                       版本、ID、Wi-Fi、記憶體
+//   ppt wifi <名稱hex> <密碼hex>    記住這組 Wi-Fi，然後重開機去連（沒密碼就只給名稱）
+//   ppt dev <0|1|2>                開發者模式：關閉／開啟／開+Edge
+//   ppt test <輪數>                 自動測試
+//   ppt stop                       停止自動測試（這一輪跑完就停）
+static void serial_cmd(char *line)
+{
+    if (strncmp(line, "ppt ", 4) != 0) return;
+    char *cmd = line + 4;
+    if (strcmp(cmd, "info") == 0) {
+        ESP_LOGI("ppt", "INFO v%s id=%s wifi=%s rssi=%d dev=%d busy=%d", FW_VERSION, s_id,
+                 chat_net_connected() ? "up" : "down", chat_net_rssi(), settings_get(SET_DEV), (int)s_busy);
+        test_heap("INFO");
+    } else if (strncmp(cmd, "wifi ", 5) == 0) {
+        char ssid[33], pass[65] = "";
+        char *a = cmd + 5, *b = strchr(a, ' ');
+        if (b) *b++ = 0;
+        if (!hex_decode(a, ssid, sizeof(ssid)) || !ssid[0] || (b && !hex_decode(b, pass, sizeof(pass)))) {
+            ESP_LOGW("ppt", "ERR wifi: bad hex");
+            return;
+        }
+        chat_net_save_network(ssid, pass);
+        memset(pass, 0, sizeof(pass));
+        ESP_LOGI("ppt", "OK wifi saved, restarting");
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_restart();
+    } else if (strncmp(cmd, "dev ", 4) == 0) {
+        int v = atoi(cmd + 4);
+        if (v < 0 || v > 2) { ESP_LOGW("ppt", "ERR dev: 0, 1 or 2"); return; }
+        settings_set(SET_DEV, v);
+        settings_save();
+        ESP_LOGI("ppt", "OK dev=%d", settings_get(SET_DEV));
+    } else if (strncmp(cmd, "test ", 5) == 0) {
+        int n = atoi(cmd + 5);
+        if (n < 1 || n > 50) { ESP_LOGW("ppt", "ERR test: 1..50 rounds"); return; }
+        if (s_busy || s_menu_open || s_test_rounds) { ESP_LOGW("ppt", "BUSY"); return; }
+        s_test_rounds = n;
+        send_ev(EV_TEST);
+        ESP_LOGI("ppt", "OK test %d queued", n);
+    } else if (strcmp(cmd, "stop") == 0) {
+        s_test_stop = true;
+        ESP_LOGI("ppt", "OK stop");
+    } else {
+        ESP_LOGW("ppt", "ERR unknown command");
+    }
+}
+
+// 讀 USB 序列埠送來的指令（直接讀 USB 硬體的接收區，不另外裝驅動、不佔記憶體）
+static void serial_task(void *arg)
+{
+    (void)arg;
+    char line[200];
+    int n = 0;
+    for (;;) {
+        uint8_t b[32];
+        int got = usb_serial_jtag_ll_read_rxfifo(b, sizeof(b));
+        for (int i = 0; i < got; i++) {
+            char c = (char)b[i];
+            if (c == '\n' || c == '\r') {
+                if (n > 0) { line[n] = 0; serial_cmd(line); n = 0; }
+            } else if (n < (int)sizeof(line) - 1) {
+                line[n++] = c;
+            }
+        }
+        if (got == 0) vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
 static void app_task(void *arg)
 {
     (void)arg;
@@ -703,6 +860,11 @@ static void app_task(void *arg)
                 break;   // 下面的 bg_check 會處理
             case EV_EGG:
                 if (!s_menu_open && !s_busy) chat_ui_easter_egg();
+                break;
+            case EV_TEST:
+                if (!s_menu_open && !s_busy && s_test_rounds > 0) do_test(s_test_rounds);
+                else ESP_LOGW("ppt", "BUSY");
+                s_test_rounds = 0;
                 break;
             }
         }
@@ -809,4 +971,5 @@ void app_main(void)
     // 錄音迴圈 + HTTPS 需要較大的堆疊
     xTaskCreate(app_task, "chat_app", 8192, NULL, 4, NULL);
     xTaskCreate(battery_task, "chat_batt", 3072, NULL, 2, NULL);
+    xTaskCreate(serial_task, "ppt_cmd", 3072, NULL, 2, NULL);   // USB 指令（自動測試）
 }
