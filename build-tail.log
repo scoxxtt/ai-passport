@@ -1,0 +1,400 @@
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:392:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  392 |         lv_obj_remove_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:393:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  393 |         lv_obj_remove_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'egg_fx':
+/app/scoxxtt/ai-passport/main/chat_ui.c:406:9: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  406 |         if (!lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:406:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  406 |         if (!lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:409:5: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  409 |     if (lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+      |     ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:409:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  409 |     if (lv_obj_has_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+      |     ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'sway_tick':
+/app/scoxxtt/ai-passport/main/chat_ui.c:425:13: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  425 |             if (s_dlg) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+      |             ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'glitch_tick':
+/app/scoxxtt/ai-passport/main/chat_ui.c:516:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  516 |         for (int i = 0; i < GLITCH_BARS; i++) lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+      |         ^~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:521:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  521 |         if (lv_rand(0, 2) == 0) { lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN); continue; }
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:526:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  526 |         lv_obj_remove_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'dlg_tick':
+/app/scoxxtt/ai-passport/main/chat_ui.c:539:5: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  539 |     if (hide != lv_obj_has_flag(s_dlg, LV_OBJ_FLAG_HIDDEN)) {
+      |     ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:540:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  540 |         if (hide) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:541:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  541 |         else lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'dlg_hidden':
+/app/scoxxtt/ai-passport/main/chat_ui.c:547:5: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  547 |     return !s_dlg || lv_obj_has_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'type_place':
+/app/scoxxtt/ai-passport/main/chat_ui.c:622:9: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  622 |         if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:622:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  622 |         if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:623:5: warning: 'lv_obj_has_flag' is deprecated: Use the dedicated lv_obj_is_<flag>() functions instead, e.g. lv_obj_is_hidden(obj). [-Wdeprecated-declarations]
+  623 |     } else if (!lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+      |     ^
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:545:6: note: declared here
+  545 | bool lv_obj_has_flag(const lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:624:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  624 |         lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'status_set':
+/app/scoxxtt/ai-passport/main/chat_ui.c:728:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  728 |     if (text[0]) lv_obj_remove_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+      |     ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:729:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  729 |     else lv_obj_add_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'pix_group':
+/app/scoxxtt/ai-passport/main/chat_ui.c:739:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  739 |     lv_obj_remove_flag(g, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'bold_num':
+/app/scoxxtt/ai-passport/main/chat_ui.c:763:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  763 |     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'refresh_topbar':
+/app/scoxxtt/ai-passport/main/chat_ui.c:794:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  794 |         if (show) lv_obj_remove_flag(s_spk_wave[i], LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:795:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  795 |         else lv_obj_add_flag(s_spk_wave[i], LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'chat_ui_show_main':
+/app/scoxxtt/ai-passport/main/chat_ui.c:843:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  843 |         lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:850:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  850 |         lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:864:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  864 |         lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:870:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  870 |         lv_obj_remove_flag(s_glitch[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:871:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  871 |         lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:881:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  881 |     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:899:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  899 |     lv_obj_remove_flag(s_wifi, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:923:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  923 |     lv_obj_remove_flag(s_batt_icon, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:931:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  931 |         lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:943:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  943 |     if (!s_dev_txt[0]) lv_obj_add_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
+      |     ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:953:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+  953 |     lv_obj_remove_flag(dlg, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:954:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  954 |     lv_obj_add_flag(dlg, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:973:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  973 |     lv_obj_add_flag(s_glyph, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:979:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+  979 |     lv_obj_add_flag(s_cursor, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:1022:5: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+ 1022 |     lv_obj_add_flag(s_scan, LV_OBJ_FLAG_HIDDEN);
+      |     ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'chat_ui_set_dev':
+/app/scoxxtt/ai-passport/main/chat_ui.c:1082:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+ 1082 |         if (s_dev_txt[0]) lv_obj_remove_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
+      |         ^~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c:1083:9: warning: 'lv_obj_add_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, true). [-Wdeprecated-declarations]
+ 1083 |         else lv_obj_add_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
+      |         ^~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:239:6: note: declared here
+  239 | void lv_obj_add_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'chat_ui_show_setup':
+/app/scoxxtt/ai-passport/main/chat_ui.c:1136:5: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+ 1136 |     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+      |     ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: In function 'chat_ui_show_menu':
+/app/scoxxtt/ai-passport/main/chat_ui.c:1211:9: warning: 'lv_obj_remove_flag' is deprecated: Use the dedicated lv_obj_set_<flag>() setters instead, e.g. lv_obj_set_hidden(obj, false). [-Wdeprecated-declarations]
+ 1211 |         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+      |         ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/managed_components/lvgl__lvgl/include/lvgl/core/lv_obj.h:248:6: note: declared here
+  248 | void lv_obj_remove_flag(lv_obj_t * obj, lv_obj_flag_t f);
+      |      ^~~~~~~~~~~~~~~~~~
+/app/scoxxtt/ai-passport/main/chat_ui.c: At top level:
+/app/scoxxtt/ai-passport/main/chat_ui.c:330:20: warning: 'state_icon' defined but not used [-Wunused-function]
+  330 | static const char *state_icon(chat_ui_state_t st)
+      |                    ^~~~~~~~~~
+[1943/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q01.ulaw.S.obj
+[1944/1963] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/__/assets/fonts/app_font_chakra13.c.obj
+[1945/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q02.ulaw.S.obj
+[1946/1963] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/__/assets/fonts/app_font_cubic12.c.obj
+[1947/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q03.ulaw.S.obj
+[1948/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q04.ulaw.S.obj
+[1949/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q05.ulaw.S.obj
+[1950/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q06.ulaw.S.obj
+[1951/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q07.ulaw.S.obj
+[1952/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q08.ulaw.S.obj
+[1953/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q09.ulaw.S.obj
+[1954/1963] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/q10.ulaw.S.obj
+[1955/1963] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/__/assets/fonts/app_font_tc16.c.obj
+[1956/1963] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/__/assets/avatar/egg_img.c.obj
+[1957/1963] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/__/assets/avatar/avatar_img.c.obj
+[1958/1963] Linking C static library esp-idf/main/libmain.a
+[1959/1963] Generating esp-idf/esp_system/ld/sections.ld
+[1960/1963] Building C object CMakeFiles/FoloToy-AI-Passport.elf.dir/project_elf_src_esp32c3.c.obj
+[1961/1963] Linking CXX executable FoloToy-AI-Passport.elf
+[1962/1963] Generating binary image from built executable
+esptool.py v4.12.dev1
+Creating esp32c3 image...
+Merged 2 ELF sections
+Successfully created esp32c3 image.
+Generated /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+[1963/1963] cd /tmp/ai-passport-firmware.YfKFLp/esp-idf/esptool_py && /opt/esp/python_env/idf5.5_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /tmp/ai-passport-firmware.YfKFLp/partition_table/partition-table.bin /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+FoloToy-AI-Passport.bin binary size 0x50ddc0 bytes. Smallest app partition is 0x7f0000 bytes. 0x2e2240 bytes (36%) free.
+
+Project build complete. To flash, run:
+ idf.py flash
+or
+ idf.py -p PORT flash
+or
+ python -m esptool --chip esp32c3 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m 0x0 ../../../tmp/ai-passport-firmware.YfKFLp/bootloader/bootloader.bin 0x8000 ../../../tmp/ai-passport-firmware.YfKFLp/partition_table/partition-table.bin 0x10000 ../../../tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+or from the "/tmp/ai-passport-firmware.YfKFLp" directory
+ python -m esptool --chip esp32c3 -b 460800 --before default_reset --after hard_reset write_flash "@flash_args"
+Adding "merge-bin"'s dependency "all" to list of commands with default set of options.
+Executing action: all (aliases: build)
+Running ninja in directory /tmp/ai-passport-firmware.YfKFLp
+Executing "ninja all"...
+[1/4] cd /tmp/ai-passport-firmware.YfKFLp/esp-idf/esptool_py && /opt/esp/python_env/idf5.5_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /tmp/ai-passport-firmware.YfKFLp/partition_table/partition-table.bin /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+FoloToy-AI-Passport.bin binary size 0x50ddc0 bytes. Smallest app partition is 0x7f0000 bytes. 0x2e2240 bytes (36%) free.
+[2/4] Performing build step for 'bootloader'
+[1/1] cd /tmp/ai-passport-firmware.YfKFLp/bootloader/esp-idf/esptool_py && /opt/esp/python_env/idf5.5_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /tmp/ai-passport-firmware.YfKFLp/bootloader/bootloader.bin
+Bootloader binary size 0x5220 bytes. 0x2de0 bytes (36%) free.
+[3/4] No install step for 'bootloader'
+[4/4] Completed 'bootloader'
+Executing action: merge-bin
+Merged binary /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport-full.bin will be created in the build directory...
+Running merge_bin in directory /tmp/ai-passport-firmware.YfKFLp
+Executing "/opt/esp/python_env/idf5.5_py3.12_env/bin/python -m esptool --chip esp32c3 merge_bin -o /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport-full.bin -f raw @flash_args"...
+esptool.py --chip esp32c3 merge_bin -o /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport-full.bin -f raw --flash_mode dio --flash_freq 80m --flash_size 8MB 0x0 bootloader/bootloader.bin 0x10000 FoloToy-AI-Passport.bin 0x8000 partition_table/partition-table.bin
+esptool.py v4.12.dev1
+SHA digest in image updated
+Wrote 0x51ddc0 bytes to file /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport-full.bin, ready to flash to offset 0x0
+
+Project build complete. To flash, run:
+ idf.py flash
+or
+ idf.py -p PORT flash
+or
+ python -m esptool --chip esp32c3 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 8MB --flash_freq 80m 0x0 ../../../tmp/ai-passport-firmware.YfKFLp/bootloader/bootloader.bin 0x8000 ../../../tmp/ai-passport-firmware.YfKFLp/partition_table/partition-table.bin 0x10000 ../../../tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+or from the "/tmp/ai-passport-firmware.YfKFLp" directory
+ python -m esptool --chip esp32c3 -b 460800 --before default_reset --after hard_reset write_flash "@flash_args"
+Executing action: size
+Running ninja in directory /tmp/ai-passport-firmware.YfKFLp
+Executing "ninja all"...
+[1/4] cd /tmp/ai-passport-firmware.YfKFLp/esp-idf/esptool_py && /opt/esp/python_env/idf5.5_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /tmp/ai-passport-firmware.YfKFLp/partition_table/partition-table.bin /tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.bin
+FoloToy-AI-Passport.bin binary size 0x50ddc0 bytes. Smallest app partition is 0x7f0000 bytes. 0x2e2240 bytes (36%) free.
+[2/4] Performing build step for 'bootloader'
+[1/1] cd /tmp/ai-passport-firmware.YfKFLp/bootloader/esp-idf/esptool_py && /opt/esp/python_env/idf5.5_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /tmp/ai-passport-firmware.YfKFLp/bootloader/bootloader.bin
+Bootloader binary size 0x5220 bytes. 0x2de0 bytes (36%) free.
+[3/4] No install step for 'bootloader'
+[4/4] Completed 'bootloader'
+Running ninja in directory /tmp/ai-passport-firmware.YfKFLp
+Executing "ninja size"...
+[0/1] cd /tmp/ai-passport-firmware.YfKFLp && /opt/esp/tools/cmake/3.30.2/bin/cmake -D "IDF_SIZE_TOOL=/opt/esp/python_env/idf5.5_py3.12_env/bin/python;-m;esp_idf_size" -D MAP_FILE=/tmp/ai-passport-firmware.YfKFLp/FoloToy-AI-Passport.map -D OUTPUT_JSON= -P /opt/esp/idf/tools/cmake/run_size_tool.cmake
+                            Memory Type Usage Summary                             
+┏━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Memory Type/Section ┃ Used [bytes] ┃ Used [%] ┃ Remain [bytes] ┃ Total [bytes] ┃
+┡━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ Flash Data          │      3953856 │          │                │               │
+│    .rodata          │      3953600 │          │                │               │
+│    .appdesc         │          256 │          │                │               │
+│ Flash Code          │      1249266 │          │                │               │
+│    .text            │      1249266 │          │                │               │
+│ DRAM                │       122830 │    38.23 │         198466 │        321296 │
+│    .text            │        81834 │    25.47 │                │               │
+│    .bss             │        26536 │     8.26 │                │               │
+│    .data            │        14460 │      4.5 │                │               │
+│ RTC SLOW            │         3137 │    38.29 │           5055 │          8192 │
+│    .rtc_noinit      │         3012 │    36.77 │                │               │
+│    .data            │           41 │      0.5 │                │               │
+│    .force_slow      │           32 │     0.39 │                │               │
+│    .text            │           28 │     0.34 │                │               │
+│    .rtc_reserved    │           24 │     0.29 │                │               │
+└─────────────────────┴──────────────┴──────────┴────────────────┴───────────────┘
+Total image size: 5299517 bytes (.bin may be padded larger)
+Note: The reported total sizes may be smaller than those in the technical reference manual due to reserved memory and application configuration. The total flash size available for the application is not included by default, as it cannot be reliably determined due to the presence of other data like the bootloader, partition table, and application partition size.
+# CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH is not set
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_EXTRA_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_SLP_IRAM_OPT is not set
+# CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH is not set
+# CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH is not set
+# CONFIG_LWIP_IRAM_OPTIMIZATION is not set
+# CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is not set
+CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=6
+# CONFIG_ESP32_WIFI_IRAM_OPT is not set
+# CONFIG_ESP32_WIFI_RX_IRAM_OPT is not set
+Verified bootloader/bootloader.bin: 21024 bytes at 0x0
+Verified FoloToy-AI-Passport.bin: 5299648 bytes at 0x10000
+Verified partition_table/partition-table.bin: 3072 bytes at 0x8000
+Firmware layout: PASS (app 5299648 / 8323072 bytes in 'factory' at 0x10000)
+Merged firmware: PASS (5365184 bytes, flash at 0x0)
+Firmware layout: PASS (app 5299648 / 8323072 bytes in 'factory' at 0x10000)
+Firmware layout: PASS (app 5299648 / 8323072 bytes in 'factory' at 0x10000)
+Firmware debug archive: /app/scoxxtt/ai-passport/build/firmware/2af04209e372022b09047a6a4cd1833c25571afec5cc96592d4c203d0abfe80c
+Firmware build: PASS
