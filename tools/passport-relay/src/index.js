@@ -79,7 +79,7 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response("passport-relay OK v8\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response("passport-relay OK v9\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
     // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
     if (request.method === "GET" && url.pathname === "/tts") {
@@ -384,6 +384,7 @@ const CANCELLED = "cancelled";
 async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
   const enc = new TextEncoder();
   const t0 = Date.now();
+  const trace = {};   // 每一步花多久、用了哪個服務（開發者模式回傳給工牌記下來）
   let firstAudio = 0;
   const spoken = [];   // 已經開始送出語音的句子（被打斷時只記這些）
   const speaker = makeSpeaker(env, (d) => {
@@ -395,14 +396,14 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
     if (cancelled()) throw new Error(CANCELLED);
     sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
     if (!sentence) return;
-    if (said === 0) console.log("first sentence", Date.now() - t0, "ms");
+    if (said === 0) { trace.first = Date.now() - t0; console.log("first sentence", trace.first, "ms"); }
     said++;
     await frame("T", enc.encode(sentence));
     speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
   };
   let heard = "", hist = [], answer = "";
   try {
-    [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
+    [heard, hist] = await Promise.all([transcribe(env, wavBytes, trace), loadHistory(env, id)]);
     console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
     if (cancelled()) throw new Error(CANCELLED);
     if (!heard) {
@@ -418,11 +419,12 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
         // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來
         await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
-          answer = await groqStream(env, heard, hist, say);
+          answer = await groqStream(env, heard, hist, say, trace);
         } catch (e) {
           if (cancelled()) throw e;
           console.log("groq stream failed:", String(e.message || e).slice(0, 120));
           if (said === 0) {
+            trace.chat = "gemini";
             try {
               answer = await geminiText(env, heard, hist);
             } catch (e2) {
@@ -454,8 +456,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
   if (cancelled()) return;
   console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
   if (env.DEV_INFO === "1") {
-    const info = `tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}${env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : ""}` +
-      ` first_audio=${firstAudio}ms total=${Date.now() - t0}ms`;
+    const info = `stt=${trace.stt || "-"} chat=${trace.chat || "-"} first_sentence=${trace.first || 0}ms` +
+      ` first_audio=${firstAudio}ms total=${Date.now() - t0}ms tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}` +
+      (env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : "");
     await frame("I", enc.encode(info));
   }
   await frame("E", new Uint8Array(0));
@@ -704,17 +707,22 @@ function makeSpeaker(env, write, cancelled = () => false) {
 
 // Groq 串流回答：每湊滿一句（。！？或換行）就交給 onSentence；回傳完整回答
 // 先用大模型（準），額度用完或出錯就自動改用小模型（快）
-async function groqStream(env, heard, hist, onSentence) {
-  const main = env.GROQ_MODEL_MAIN || "openai/gpt-oss-120b";
-  const backup = env.GROQ_MODEL || "openai/gpt-oss-20b";
+async function groqStream(env, heard, hist, onSentence, trace = {}) {
+  const models = [...new Set([env.GROQ_MODEL_MAIN || "openai/gpt-oss-120b", env.GROQ_MODEL || "openai/gpt-oss-20b"])];
   const started = { v: false };   // 已經開始講了就不能換模型重講
-  try {
-    return await groqStreamWith(env, main, heard, hist, onSentence, started);
-  } catch (e) {
-    if (started.v || main === backup) throw e;
-    console.log("main model failed, fallback:", String(e.message || e).slice(0, 120));
-    return await groqStreamWith(env, backup, heard, hist, onSentence, started);
+  let last = null;
+  for (const m of models) {
+    if (groqCooling(m)) continue;
+    try {
+      trace.chat = `groq:${shortModel(m)}`;
+      return await groqStreamWith(env, m, heard, hist, onSentence, started);
+    } catch (e) {
+      last = e;
+      if (started.v) throw e;
+      console.log("groq chat", m, "failed:", String(e.message || e).slice(0, 120));
+    }
   }
+  throw last || new Error("all groq chat models cooling");
 }
 
 async function groqStreamWith(env, model, heard, hist, onSentence, started) {
@@ -743,6 +751,7 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
+  if (res.status === 429) groqCoolDown(model, res);
   if (!res.ok) throw new Error(`${res.status} chat ${(await res.text()).slice(0, 160)}`);
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -786,10 +795,25 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started) {
   return full.trim();
 }
 
-async function groqTranscribe(env, wavBytes) {
+// Groq 每個模型各自有每天的免費次數。某個模型回 429（今天額度用完）就記住，
+// 冷卻期間直接跳過，不要每題都先白問一次。冷卻時間照 Groq 給的 retry-after，沒給就 10 分鐘。
+const GROQ_COOL = new Map();
+function groqCooling(model) {
+  const until = GROQ_COOL.get(model) || 0;
+  return Date.now() < until;
+}
+function groqCoolDown(model, res) {
+  const ra = parseFloat(res.headers.get("retry-after") || "");
+  const sec = Math.min(6 * 3600, Math.max(30, Number.isFinite(ra) ? ra : 600));
+  GROQ_COOL.set(model, Date.now() + sec * 1000);
+  console.log("groq", model, "quota out, skip for", Math.round(sec), "s");
+}
+const shortModel = (m) => String(m).replace(/^.*\//, "");
+
+async function groqTranscribe(env, wavBytes, model) {
   const fd = new FormData();
   fd.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
-  fd.append("model", env.GROQ_STT_MODEL || "whisper-large-v3-turbo");
+  fd.append("model", model);
   fd.append("language", "zh");
   fd.append("prompt", "以下是台灣人用繁體中文說的話。");
   fd.append("response_format", "json");
@@ -799,19 +823,35 @@ async function groqTranscribe(env, wavBytes) {
     body: fd,
     signal: AbortSignal.timeout(8000),
   });
+  if (res.status === 429) groqCoolDown(model, res);
   if (!res.ok) throw new Error(`${res.status} stt ${(await res.text()).slice(0, 160)}`);
   const j = await res.json();
   return String(j.text || "").trim();
 }
 
-// 語音辨識：先用 Groq（快）；Groq 額度用完或出錯，改請 Gemini 聽錄音、逐字寫下來
-async function transcribe(env, wavBytes) {
-  try {
-    return await groqTranscribe(env, wavBytes);
-  } catch (e) {
-    console.log("groq stt failed, trying gemini:", String(e.message || e).slice(0, 120));
+// 語音辨識：先用 Groq（快）。兩個 Whisper 模型各有每天的次數，一個用完換另一個；
+// 都用完或出錯，才改請 Gemini 聽錄音、逐字寫下來（慢很多）
+async function transcribe(env, wavBytes, trace = {}) {
+  const t0 = Date.now();
+  const models = [...new Set([env.GROQ_STT_MODEL || "whisper-large-v3-turbo", "whisper-large-v3"])];
+  let last = null;
+  for (const m of models) {
+    if (groqCooling(m)) continue;
+    try {
+      const heard = await groqTranscribe(env, wavBytes, m);
+      trace.stt = `groq:${shortModel(m)} ${Date.now() - t0}ms`;
+      return heard;
+    } catch (e) {
+      last = e;
+      console.log("groq stt", m, "failed:", String(e.message || e).slice(0, 120));
+    }
+  }
+  {
+    const e = last || new Error("all groq stt models cooling");
+    console.log("groq stt unavailable, trying gemini:", String(e.message || e).slice(0, 120));
     try {
       const heard = await geminiTranscribe(env, wavBytes);
+      trace.stt = `gemini ${Date.now() - t0}ms`;
       console.log("gemini stt ok:", heard.slice(0, 60));
       return heard;
     } catch (e2) {
