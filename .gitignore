@@ -22,3 +22,4 @@ node_modules/
 tools/wifi.local.json
 tools/wifi.local.json.tmp
 tools/badge-wifi-log.txt
+tools/relay-log.txt

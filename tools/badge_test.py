@@ -67,6 +67,7 @@ class Badge:
                 ser.port = self.port
                 ser.baudrate = BAUD
                 ser.timeout = 0.2
+                ser.write_timeout = 2
                 ser.dtr = False
                 ser.rts = False
                 ser.open()
@@ -128,9 +129,23 @@ class Badge:
             self.ser.close()
             self.ser = None
 
+    def _reconnect(self):
+        """工牌重開機時 USB 會消失再出現；Windows 上舊的連線可能再也收不到，關掉重開。"""
+        self.close()
+        time.sleep(1.5)
+        self.open()
+
     def send(self, line):
-        self.ser.write((line + "\n").encode())
-        self.ser.flush()
+        for attempt in range(2):
+            try:
+                self.ser.write((line + "\n").encode())
+                self.ser.flush()
+                break
+            except serial.SerialException:
+                if attempt:
+                    raise
+                self._record("(USB 斷了，重新連線)")
+                self._reconnect()
         shown = line if not line.startswith("ppt wifi") else "ppt wifi <hidden>"
         self._record(f">>> {shown}")
 
@@ -141,10 +156,24 @@ class Badge:
         self.lines.append(text)
 
     def read_until(self, pattern, timeout, echo=None):
-        """讀紀錄直到某一行符合 pattern（regex），回傳那一行；逾時回傳 None。"""
+        """讀紀錄直到某一行符合 pattern（regex），回傳那一行；逾時回傳 None。
+        看到工牌重開機（rst:0x）會自動重新連線 USB。"""
         rx = re.compile(pattern)
         end = time.time() + timeout
-        while time.time() < end:
+        while True:
+            while b"\n" in self.buf:   # 先處理已經收到的整行
+                raw, self.buf = self.buf.split(b"\n", 1)
+                text = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).rstrip("\r")
+                self._record(text)
+                if echo and re.search(echo, text):
+                    print("  " + text)
+                if "rst:0x" in text:
+                    self.buf = b""
+                    self._reconnect()
+                if rx.search(text):
+                    return text
+            if time.time() >= end:
+                return None
             try:
                 data = self.ser.read(512)
             except serial.SerialException:
@@ -153,18 +182,8 @@ class Badge:
                 time.sleep(1)
                 self.open()
                 continue
-            if not data:
-                continue
-            self.buf += data
-            while b"\n" in self.buf:
-                raw, self.buf = self.buf.split(b"\n", 1)
-                text = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).rstrip("\r")
-                self._record(text)
-                if echo and re.search(echo, text):
-                    print("  " + text)
-                if rx.search(text):
-                    return text
-        return None
+            if data:
+                self.buf += data
 
 
 NVS_START = 0x9000    # 0x9000～0x10000：Wi-Fi 清單、設定（nvs）和射頻校正（phy）
@@ -339,7 +358,7 @@ def summary(lines):
     for i, l in enumerate(lines):
         if "rst:" in l and i > 5:
             print(f"\n--- 重開機前 40 行（第 {i} 行的 {l.strip()}）---")
-            for x in lines[max(0, i - 40):i]:
+            for x in lines[max(0, i - 40):i + 8]:
                 print("  " + x)
 
 
@@ -355,7 +374,12 @@ def main():
     ap.add_argument("--interrupt", action="store_true", help="每題回答 1.2 秒後自動打斷、馬上問下一題（v0.0.42 以後）")
     ap.add_argument("--minutes", type=float, default=0, help="燒機測試：連續問幾分鐘（有設就不看 --rounds）")
     ap.add_argument("--log", default="badge-test.txt")
+    ap.add_argument("--summarize", metavar="LOG", help="不接工牌，只把舊的紀錄檔重新整理成摘要")
     a = ap.parse_args()
+    if a.summarize:
+        with open(a.summarize, encoding="utf-8", errors="replace") as f:
+            summary([re.sub(r"^\d\d:\d\d:\d\d ", "", l.rstrip("\n")) for l in f])
+        return
 
     port = a.port or find_port()
     print(f"工牌在 {port}，紀錄存到 {os.path.abspath(a.log)}")
@@ -419,8 +443,9 @@ def main():
     if a.minutes > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
         end = time.time() + a.minutes * 60
+        reboots = 0
         print(f"開始燒機測試 {a.minutes:g} 分鐘（{'會出聲' if a.loud else '靜音'}{'，每題打斷' if a.interrupt else ''}）…")
-        echo = r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws|dev: relay"
+        echo = r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|Backtrace|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws|dev: relay|AI Passport chat v"
         while time.time() < end:
             b.send("ppt test 50" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
             if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
@@ -428,13 +453,23 @@ def main():
                 time.sleep(10)
                 continue
             left = end - time.time()
-            if b.read_until(r"ppt: TEST end", max(1, left), echo=echo):
+            got = b.read_until(r"ppt: TEST end|rst:0x", max(1, left), echo=echo)
+            if got and "rst:0x" in got:
+                reboots += 1
+                print("\n工牌重開機了！等它開機連上網再繼續…")
+                b.read_until(r"AI Passport chat v", 10, echo=r"AI Passport chat v")
+                b.read_until(r"wifi up at", 45, echo=r"wifi up")
+                time.sleep(3)
+                continue
+            if got:
                 continue  # 50 題問完還沒到時間：再來一批
             print("\n時間到，等這一題問完就停…")
             b.send("ppt stop")
-            if not b.read_until(r"ppt: TEST end", 180, echo=echo):
+            if not b.read_until(r"ppt: TEST end|rst:0x", 180, echo=echo):
                 print("等太久沒結束（可能卡住了）")
             break
+        if reboots:
+            print(f"\n燒機中工牌重開機 {reboots} 次")
         b.read_until(r"$^", 5)  # 多收 5 秒紀錄
     elif a.rounds > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
