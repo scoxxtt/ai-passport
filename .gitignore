@@ -12,3 +12,8 @@ managed_components/
 /.agents/skills/passport-device-test
 /.agents/skills/passport-debug
 __pycache__/
+
+# 每台電腦自己的 Cloudflare 設定（KV、變數），不放進 GitHub
+tools/passport-relay/wrangler.local.toml
+tools/passport-relay/.wrangler/
+node_modules/
