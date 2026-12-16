@@ -12,7 +12,8 @@ typedef struct {
 } setting_def_t;
 
 static const setting_def_t DEFS[SET_COUNT] = {
-    [SET_BRIGHT] = { "亮度", "bri", 3, 5, { "20%", "40%", "60%", "80%", "100%" } },
+    // v0.0.48 最前面加了 5%：改用新 key "bri2"，舊版存的 "bri" 讀進來時往後挪一格（亮度不會變）
+    [SET_BRIGHT] = { "亮度", "bri2", 4, 6, { "5%", "20%", "40%", "60%", "80%", "100%" } },
     // v0.0.37 換了選項：改用新的 NVS key，舊版存的索引不再讀（一律從新預設開始）
     [SET_SCREEN] = { "螢幕關閉", "scr2", 2, 8, { "1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不" } },
     [SET_SLEEP]  = { "自動休眠", "slp2", 4, 8, { "1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不" } },
@@ -23,7 +24,7 @@ static const setting_def_t DEFS[SET_COUNT] = {
     [SET_DEV]    = { "開發者模式", "dev", 0, 3, { "關閉", "開啟", "開+Edge" } },
 };
 
-static const int BRIGHT_PCT[] = { 20, 40, 60, 80, 100 };
+static const int BRIGHT_PCT[] = { 5, 20, 40, 60, 80, 100 };
 static const int SCREEN_S[] = { 60, 180, 300, 600, 1800, 3600, 7200, 0 };
 static const int SLEEP_S[] = { 60, 180, 300, 600, 1800, 3600, 7200, 0 };
 static const char *const VOICES[] = { "zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural" };
@@ -41,6 +42,10 @@ void settings_load(void)
         uint8_t v;
         if (nvs_get_u8(h, DEFS[i].key, &v) == ESP_OK && v < DEFS[i].count) s_val[i] = v;
     }
+    // 舊版亮度（20%~100% 五格）搬到新的六格：索引 +1，所以原本選的亮度不變
+    uint8_t v;
+    if (nvs_get_u8(h, "bri2", &v) != ESP_OK && nvs_get_u8(h, "bri", &v) == ESP_OK && v < 5)
+        s_val[SET_BRIGHT] = (uint8_t)(v + 1);
     nvs_close(h);
 }
 
