@@ -26,6 +26,7 @@
 #include "chat_settings.h"
 #include "chat_ui.h"
 #include "esp_log.h"
+#include "esp_netif_sntp.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -38,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "hal/usb_serial_jtag_ll.h"
 #include "driver/usb_serial_jtag.h"
 
@@ -984,9 +986,31 @@ static void serial_task(void *arg)
     }
 }
 
+// 狀態列時間：連上網路後用 SNTP 對時（台灣時間，24 小時制）。只用一個很小的 UDP 封包，
+// 每小時對一次，不走加密連線，不影響記憶體和回答速度。還沒對到時間就顯示 --:--。
+static void clock_tick(bool net)
+{
+    static bool started;
+    if (net && !started) {
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        cfg.wait_for_sync = false;   // 不用等，背景對好就會更新
+        if (esp_netif_sntp_init(&cfg) == ESP_OK) started = true;
+    }
+    time_t now = time(NULL);
+    char t[8] = "";
+    if (now > 1700000000) {   // 對過時間了（休眠醒來也會留著）
+        struct tm tm;
+        localtime_r(&now, &tm);
+        strftime(t, sizeof(t), "%H:%M", &tm);
+    }
+    chat_ui_set_clock(t);
+}
+
 static void app_task(void *arg)
 {
     (void)arg;
+    setenv("TZ", "CST-8", 1);   // 台灣時間 UTC+8
+    tzset();
     chat_net_set_status_cb(on_net_status);
     if (!chat_net_has_credentials()) {
         do_setup();
@@ -1041,6 +1065,7 @@ static void app_task(void *arg)
         power_check();
         bg_check();
         bool net = chat_net_connected();
+        clock_tick(net);
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
         offline_ms = net ? 0 : offline_ms + 1000;
         if (offline_ms >= OFFLINE_SETUP_MS && !s_busy) {

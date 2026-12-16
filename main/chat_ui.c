@@ -156,6 +156,10 @@ static lv_obj_t *s_spk_wave[2];    // 喇叭圖示的聲波（靜音時藏起來
 static lv_obj_t *s_battery;        // 電量數字（粗體）
 static lv_obj_t *s_bat_lbl[2];
 static lv_obj_t *s_batt_icon, *s_batt_fill;
+static lv_obj_t *s_bolt[2];        // 充電閃電：[0] 空的地方用青藍色，[1] 疊在電量填充上用底色（挖空）
+static lv_obj_t *s_clock;          // 時間（粗體，網路對時）
+static lv_obj_t *s_clk_lbl[2];
+static char s_clock_txt[8] = "--:--";
 static int s_wifi_bars = 3;        // 訊號格數 1～4
 static lv_obj_t *s_face;
 #define GLITCH_BARS 3
@@ -298,6 +302,9 @@ static lv_obj_t *detach_screen(void)
     s_dev = NULL;
     s_sway = NULL;
     s_batt_icon = s_batt_fill = NULL;
+    s_bolt[0] = s_bolt[1] = NULL;
+    s_clock = NULL;
+    s_clk_lbl[0] = s_clk_lbl[1] = NULL;
     for (int i = 0; i < 4; i++) s_wifi_bar[i] = NULL;
     s_spk_wave[0] = s_spk_wave[1] = NULL;
     s_vol_lbl[0] = s_vol_lbl[1] = s_bat_lbl[0] = s_bat_lbl[1] = NULL;
@@ -816,6 +823,13 @@ static void refresh_topbar(void)
     if (s_battery_soc > 0 && fw < 1) fw = 1;
     lv_obj_set_width(s_batt_fill, fw);
     lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(bc), 0);
+    // 充電中：電池裡面畫閃電（不加寬度）。沒被填滿的地方是青藍色，蓋在填充上的地方挖成底色
+    for (int i = 0; i < 2; i++) {
+        if (!s_bolt[i]) continue;
+        if (s_charging) lv_obj_remove_flag(s_bolt[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_bolt[i], LV_OBJ_FLAG_HIDDEN);
+        group_color(s_bolt[i], i == 0 ? c : COL_BG);
+    }
     lv_obj_align(s_battery, LV_ALIGN_TOP_RIGHT, -9, 4);
     lv_obj_update_layout(s_battery);
     lv_obj_align_to(s_batt_icon, s_battery, LV_ALIGN_OUT_LEFT_MID, -4, 0);
@@ -889,7 +903,7 @@ void chat_ui_show_main(void)
     }
     s_glitch_left = 0;
 
-    // 頂列：Wi-Fi（左）、音量（中）、電量（右），自己一條，不蓋到人物
+    // 頂列（左到右）：Wi-Fi、記憶體（開發者模式）、時間、音量、電量，自己一條，不蓋到人物
     lv_obj_t *bar = lv_obj_create(s_scr);
     lv_obj_remove_style_all(bar);
     lv_obj_set_size(bar, SCR_W, TOP_H);
@@ -927,11 +941,15 @@ void chat_ui_show_main(void)
         "..##....2.",
         "...#......",
     };
-    pix_group(s_scr, 90, 7, SPK, 9, '#', COL_SPEAK);
-    s_spk_wave[0] = pix_group(s_scr, 90, 7, SPK, 9, '1', COL_SPEAK);
-    s_spk_wave[1] = pix_group(s_scr, 90, 7, SPK, 9, '2', COL_SPEAK);
+    pix_group(s_scr, 140, 7, SPK, 9, '#', COL_SPEAK);
+    s_spk_wave[0] = pix_group(s_scr, 140, 7, SPK, 9, '1', COL_SPEAK);
+    s_spk_wave[1] = pix_group(s_scr, 140, 7, SPK, 9, '2', COL_SPEAK);
     s_volume = bold_num(s_vol_lbl);
-    lv_obj_set_pos(s_volume, 104, 4);
+    lv_obj_set_pos(s_volume, 154, 4);
+    // 時間：記憶體和音量中間，位置固定（關開發者模式時，左邊是短斜線裝飾）
+    s_clock = bold_num(s_clk_lbl);
+    lv_obj_set_pos(s_clock, 96, 4);
+    bold_set(s_clk_lbl, s_clock_txt, COL_SPEAK);
     // 電量：像素電池（外框＋凸點＋填充）+ 粗體數字
     s_battery = bold_num(s_bat_lbl);
     s_batt_icon = lv_obj_create(s_scr);
@@ -947,10 +965,21 @@ void chat_ui_show_main(void)
         lv_obj_set_style_border_opa(box, LV_OPA_COVER, 0);
         lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
         hline(s_batt_icon, 17, 3, 2, 3, COL_SPEAK);
+        // 閃電 5x5，放在電池裡面正中間（填充區 x 2～14、y 2～6）
+        static const char *const BOLT[] = {
+            "...##",
+            "..##.",
+            ".####",
+            "..##.",
+            ".##..",
+        };
+        s_bolt[0] = pix_group(s_batt_icon, 6, 2, BOLT, 5, '#', COL_SPEAK);
         s_batt_fill = hline(s_batt_icon, 2, 2, 13, 5, COL_SPEAK);
+        s_bolt[1] = pix_group(s_batt_fill, 4, 0, BOLT, 5, '#', COL_BG);   // 只露出填充範圍內的部分
+        lv_obj_add_flag(s_bolt[0], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_bolt[1], LV_OBJ_FLAG_HIDDEN);
     }
     hatch(s_scr, 32, 9, 4, 6, 7, COL_SPEAK);   // 狀態列裡的短斜線、點陣
-    dots(s_scr, 136, 9, 4, 2, COL_DIM);
     // 開發者模式：狀態列左邊（蓋在短斜線上）顯示剩多少記憶體
     s_dev = label(s_scr, &s_font_en, COL_SPEAK);
     lv_obj_set_style_bg_color(s_dev, lv_color_hex(COL_BG), 0);
@@ -1099,6 +1128,16 @@ void chat_ui_set_dev(const char *text)
         if (s_dev_txt[0]) lv_obj_remove_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(s_dev, LV_OBJ_FLAG_HIDDEN);
     }
+    bsp_lvgl_unlock();
+}
+
+void chat_ui_set_clock(const char *text)
+{
+    const char *t = text && text[0] ? text : "--:--";
+    if (strcmp(t, s_clock_txt) == 0) return;
+    if (!bsp_lvgl_lock(200)) return;
+    snprintf(s_clock_txt, sizeof(s_clock_txt), "%s", t);
+    if (s_clock) bold_set(s_clk_lbl, s_clock_txt, COL_SPEAK);
     bsp_lvgl_unlock();
 }
 
