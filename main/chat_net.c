@@ -446,6 +446,26 @@ void chat_net_save_network(const char *ssid, const char *pass)
     if (locked) xSemaphoreGive(s_wifi_lock);
 }
 
+void chat_net_forget_network(const char *ssid)
+{
+    bool locked = s_wifi_lock && xSemaphoreTake(s_wifi_lock, pdMS_TO_TICKS(2000)) == pdTRUE;
+    saved_forget(ssid);
+    if (locked) xSemaphoreGive(s_wifi_lock);
+}
+
+// 只給名稱（不給密碼），排在前面的先連
+int chat_net_saved_names(char names[][33], int max)
+{
+    int n = s_saved_count < max ? s_saved_count : max;
+    for (int i = 0; i < n; i++) {
+        memcpy(names[i], s_saved[i].ssid, 33);
+        names[i][32] = 0;
+    }
+    return n;
+}
+
+int chat_net_saved_max(void) { return MAX_SAVED; }
+
 bool chat_net_has_credentials(void) { return s_saved_count > 0; }
 
 bool chat_net_connected(void)

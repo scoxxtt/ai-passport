@@ -17,3 +17,8 @@ __pycache__/
 tools/passport-relay/wrangler.local.toml
 tools/passport-relay/.wrangler/
 node_modules/
+
+# 每台電腦自己的工牌 Wi-Fi 清單（密碼加密存在本機），不放進 GitHub
+tools/wifi.local.json
+tools/wifi.local.json.tmp
+tools/badge-wifi-log.txt

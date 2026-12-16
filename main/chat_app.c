@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.44"
+#define FW_VERSION        "0.0.45"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -882,6 +882,9 @@ static bool hex_decode(const char *in, char *out, size_t cap)
 // USB 指令（一行一個，開頭 "ppt "）：
 //   ppt info                       版本、ID、Wi-Fi、記憶體
 //   ppt wifi <名稱hex> <密碼hex>    記住這組 Wi-Fi，然後重開機去連（沒密碼就只給名稱）
+//   ppt wifi-add <名稱hex> <密碼hex> 記住這組 Wi-Fi，不重開機（最多 5 組，滿了擠掉最舊的）
+//   ppt wifi-list                  列出記住的 Wi-Fi 名稱（hex，不含密碼）
+//   ppt wifi-forget <名稱hex>       忘記這組 Wi-Fi
 //   ppt dev <0|1|2>                開發者模式：關閉／開啟／開+Edge
 //   ppt test <輪數> [loud] [interrupt]  自動測試（預設靜音；加 loud 照常出聲；加 interrupt 每題回答 1.2 秒後自動打斷、馬上問下一題）
 //   ppt stop                       停止自動測試（這一輪跑完就停）
@@ -906,6 +909,32 @@ static void serial_cmd(char *line)
         ESP_LOGI("ppt", "OK wifi saved, restarting");
         vTaskDelay(pdMS_TO_TICKS(300));
         esp_restart();
+    } else if (strncmp(cmd, "wifi-add ", 9) == 0) {
+        char ssid[33], pass[65] = "";
+        char *a = cmd + 9, *b = strchr(a, ' ');
+        if (b) *b++ = 0;
+        if (!hex_decode(a, ssid, sizeof(ssid)) || !ssid[0] || (b && !hex_decode(b, pass, sizeof(pass)))) {
+            ESP_LOGW("ppt", "ERR wifi: bad hex");
+            return;
+        }
+        chat_net_save_network(ssid, pass);
+        memset(pass, 0, sizeof(pass));
+        ESP_LOGI("ppt", "OK wifi added");
+    } else if (strcmp(cmd, "wifi-list") == 0) {
+        static char names[8][33];
+        int n = chat_net_saved_names(names, 8);
+        static char out[8 * 67 + 40];
+        int len = snprintf(out, sizeof(out), "WIFI max=%d n=%d", chat_net_saved_max(), n);
+        for (int i = 0; i < n && len < (int)sizeof(out) - 70; i++) {
+            len += snprintf(out + len, sizeof(out) - len, " ");
+            for (const char *c = names[i]; *c; c++) len += snprintf(out + len, sizeof(out) - len, "%02x", (unsigned char)*c);
+        }
+        ESP_LOGI("ppt", "%s", out);
+    } else if (strncmp(cmd, "wifi-forget ", 12) == 0) {
+        char ssid[33];
+        if (!hex_decode(cmd + 12, ssid, sizeof(ssid)) || !ssid[0]) { ESP_LOGW("ppt", "ERR wifi: bad hex"); return; }
+        chat_net_forget_network(ssid);
+        ESP_LOGI("ppt", "OK wifi forgot");
     } else if (strncmp(cmd, "dev ", 4) == 0) {
         int v = atoi(cmd + 4);
         if (v < 0 || v > 2) { ESP_LOGW("ppt", "ERR dev: 0, 1 or 2"); return; }
@@ -933,7 +962,7 @@ static void serial_cmd(char *line)
 static void serial_task(void *arg)
 {
     (void)arg;
-    char line[200];
+    static char line[240];   // 最長：ppt wifi-add + 32 字名稱 + 64 字密碼（hex）= 206
     int n = 0;
     for (;;) {
         uint8_t b[32];

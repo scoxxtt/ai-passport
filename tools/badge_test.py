@@ -4,7 +4,8 @@
 在接著工牌的電腦上跑。只需要 Python 3 + pyserial（刷機另外需要 esptool）。
 
 做的事（每一步都可以單獨開關）：
-  1. --flash 檔案：用 esptool 把整個韌體刷進去（會清掉工牌設定）
+  1. --flash 檔案：用 esptool 刷韌體，預設保留工牌裡的 Wi-Fi 和設定
+     加 --erase-all：整顆清空重刷，刷完自動從這台電腦的 Wi-Fi 清單（badge_wifi.py）把網路補回去
   2. --wifi-ssid：把 Wi-Fi 名稱和密碼從 USB 寫進工牌（密碼從環境變數 PPT_WIFI_PASS 讀，不出現在指令上）
   3. --dev：設定開發者模式（0 關閉、1 開啟、2 開+Edge）
   4. --rounds：讓工牌用 10 題預錄問題輪流自己問（預設靜音，--loud 才出聲），
@@ -21,8 +22,10 @@
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 try:
@@ -152,11 +155,31 @@ class Badge:
         return None
 
 
-def flash(port, path):
-    print(f"刷機：{path} → {port}")
-    cmd = [sys.executable, "-m", "esptool", "--chip", "esp32c3", "--port", port, "--baud", "460800",
-           "write_flash", "0x0", path]
-    r = subprocess.run(cmd)
+NVS_START = 0x9000    # 0x9000～0x10000：Wi-Fi 清單、設定（nvs）和射頻校正（phy）
+APP_START = 0x10000
+
+
+def flash(port, path, erase_all=False):
+    """預設保留工牌裡的 Wi-Fi 和設定：只寫開機程式＋分割表（0x0～0x9000）和主程式（0x10000 以後）。
+    erase_all=True：整個檔案從 0x0 寫進去，Wi-Fi 和設定會清空。"""
+    base = [sys.executable, "-m", "esptool", "--chip", "esp32c3", "--port", port, "--baud", "460800", "write_flash"]
+    if erase_all:
+        print(f"刷機（整顆清空）：{path} → {port}")
+        r = subprocess.run(base + ["0x0", path])
+    else:
+        data = open(path, "rb").read()
+        if len(data) <= APP_START:
+            print("這個檔案不像完整韌體（太小）")
+            sys.exit(5)
+        tmp = tempfile.mkdtemp(prefix="ppt-flash-")
+        boot, app = os.path.join(tmp, "boot.bin"), os.path.join(tmp, "app.bin")
+        with open(boot, "wb") as f:
+            f.write(data[:NVS_START])
+        with open(app, "wb") as f:
+            f.write(data[APP_START:])
+        print(f"刷機（保留 Wi-Fi 和設定）：{path} → {port}")
+        r = subprocess.run(base + ["0x0", boot, hex(APP_START), app])
+        shutil.rmtree(tmp, ignore_errors=True)
     if r.returncode != 0:
         print("刷機失敗")
         sys.exit(5)
@@ -311,7 +334,8 @@ def summary(lines):
 def main():
     ap = argparse.ArgumentParser(description="工牌 USB 自動測試")
     ap.add_argument("--port")
-    ap.add_argument("--flash", help="要刷的 full.bin")
+    ap.add_argument("--flash", help="要刷的 full.bin（預設保留 Wi-Fi 和設定）")
+    ap.add_argument("--erase-all", action="store_true", help="整顆清空重刷（Wi-Fi、設定都清掉），刷完自動補回清單裡的 Wi-Fi")
     ap.add_argument("--wifi-ssid", help="Wi-Fi 名稱（密碼放在環境變數 PPT_WIFI_PASS）")
     ap.add_argument("--dev", type=int, choices=[0, 1, 2], help="開發者模式 0/1/2")
     ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
@@ -324,7 +348,7 @@ def main():
     port = a.port or find_port()
     print(f"工牌在 {port}，紀錄存到 {os.path.abspath(a.log)}")
     if a.flash:
-        flash(port, a.flash)
+        flash(port, a.flash, a.erase_all)
         time.sleep(2)
 
     b = Badge(port, a.log)
@@ -335,6 +359,14 @@ def main():
             print("等不到工牌開機")
             summary(b.lines)
             sys.exit(9)
+        if a.erase_all and not a.wifi_ssid:
+            import badge_wifi
+            nets = badge_wifi.load()
+            if nets:
+                print(f"整顆清空過，從這台電腦的清單補回 Wi-Fi（{len(nets)} 組）…")
+                badge_wifi.restore_to_badge(b, nets)
+            else:
+                print("這台電腦沒有 Wi-Fi 清單（python badge_wifi.py add 可以加），工牌會開設定熱點。")
     else:
         b.read_until(r"AI Passport chat v", 3)
     b.send("ppt info")

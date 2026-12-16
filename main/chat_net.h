@@ -18,6 +18,9 @@ void chat_net_set_status_cb(chat_net_status_cb_t cb);
 
 // 記住一組 Wi-Fi（放到最前面，下次開機先連它）。給 USB 自動測試用。
 void chat_net_save_network(const char *ssid, const char *pass);
+void chat_net_forget_network(const char *ssid);
+int chat_net_saved_names(char names[][33], int max);   // 已記住的網路名稱（不含密碼）
+int chat_net_saved_max(void);
 
 // 是否至少記住一組 Wi-Fi。
 bool chat_net_has_credentials(void);
