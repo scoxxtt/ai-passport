@@ -55,7 +55,7 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 
-const VERSION = "v12";
+const VERSION = "v13";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -72,11 +72,12 @@ const SYSTEM_PROMPT = `你的名字叫「晞亞811」，是掛在使用者胸前
 個性：你是有點慵懶、懶洋洋的女生，說話放鬆隨性、不急不忙。偶爾在開頭或結尾帶一個小語氣詞，像「嗯…」「好啦」「欸」，但不是每次都用，也不要因此把回答拉長。`;
 
 // 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
-function systemPrompt() {
+function systemPrompt(env) {
   const t = new Date(Date.now() + 8 * 3600 * 1000);
   const week = "日一二三四五六"[t.getUTCDay()];
   const d = t.toISOString().slice(0, 16).replace("T", " ");
-  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。`;
+  const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
+  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}`;
 }
 
 export default {
@@ -176,7 +177,7 @@ export default {
 async function askGemini(env, wavBytes) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
-    systemInstruction: { parts: [{ text: systemPrompt() }] },
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
     contents: [{
       role: "user",
       parts: [
@@ -445,13 +446,30 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
     return frame("A", d);
   }, cancelled);
   let said = 0;
+  let tag = null, moodSent = false, affDone = false;
+  const sendMood = async (real) => {
+    if (moodSent) return;
+    moodSent = true;
+    if (!aff) return;
+    if (real && !affDone) {
+      affDone = true;
+      const delta = affApply(aff, tag ? tag.att : "");
+      console.log("aff", aff.score, delta >= 0 ? "+" + delta : delta, tag ? `[${tag.mood}/${tag.att}]` : "(no tag)");
+      affPut(env, id, aff);   // 不等它：先讓她開口
+    }
+    await frame("I", enc.encode(`M:${moodCode(tag, aff)},${aff.score},${aff.floor}`));
+  };
   const say = async (sentence, remember = true) => {
     if (cancelled()) throw new Error(CANCELLED);
     sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
+    const tg = parseTag(sentence);   // 回答開頭的心情標籤（也去掉中間多出來的）
+    if (tg) { if (!tag && remember) tag = tg; sentence = tg.rest.trim(); }
+    sentence = sentence.replace(/[\[［](平常|開心|驚訝|思考|冷淡)([\/／][^\]］]{0,2})?[\]］]/g, "").trim();
     if (!sentence) return;
     const first = said === 0;
     if (first) { trace.first = Date.now() - t0; console.log("first sentence", trace.first, "ms", JSON.stringify(trace)); }
     said++;
+    if (first) await sendMood(remember);
     await frame("T", enc.encode(sentence));
     if (first && env.DEV_INFO === "1") {
       // 一開口就把這一輪用了哪些服務、各花多久送給工牌記下來（被打斷也記得到）
@@ -462,10 +480,17 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
     speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
   };
   let heard = "", hist = [], answer = "";
+  // 好感度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情），語氣寫進系統提示
+  let aff = null;
+  const affP = id && env.AFF !== "0" ? affLoad(env, id).catch(() => null) : Promise.resolve(null);
+  const affReady = async () => {
+    aff = await affP;
+    if (aff) { env = Object.create(env); env.AFF_PROMPT = affPrompt(aff); }
+  };
   try {
     if (groqAllOut(env)) {
       const t1 = Date.now();
-      hist = await loadHistory(env, id);
+      [hist] = await Promise.all([loadHistory(env, id), affReady()]);
       const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
       const filler = env.FILLER === "0" ? null : setTimeout(() => {
         if (said === 0 && !cancelled()) speaker.add(env.FILLER_TEXT || "我查一下喔。");
@@ -511,7 +536,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
         };
       };
       try {
-        await geminiRun(env, listenAnswerBody(wavBytes, hist), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
+        await geminiRun(env, listenAnswerBody(wavBytes, hist, env), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
       } catch (e) {
         if (cancelled()) throw e;
         throw svcErr("回答", e);
@@ -526,7 +551,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
         if (answer && !cancelled()) await saveHistory(env, id, hist, heard, answer);
       }
     } else {
-    [heard, hist] = await Promise.all([transcribe(env, wavBytes, trace), loadHistory(env, id)]);
+    [heard, hist] = await Promise.all([transcribe(env, wavBytes, trace), loadHistory(env, id), affReady()]);
     console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
     if (cancelled()) throw new Error(CANCELLED);
     if (!heard) {
@@ -551,7 +576,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
             answer = "";
             const started = { v: false };
             try {
-              await geminiRun(env, answerBody(heard, hist),
+              await geminiRun(env, answerBody(heard, hist, env),
                 () => { answer = ""; return sentenceFeeder((x) => { answer += x; return say(x); }, started); }, trace, started);
             } catch (e2) {
               if (cancelled()) throw e2;
@@ -590,6 +615,147 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
   await frame("E", new Uint8Array(0));
 }
 
+// ---- 好感度（像女朋友一樣忽冷忽熱）----
+// 0～100，從 20（陌生）開始。每 10 分一顆心，拿到的整顆心不會再掉（保底）。
+// 每天第一次聊天：先算冷落扣分，再隨機一次（多半不變、有時往下掉、偶爾小漲），再 +3。
+// 每次正常聊天 +1（一天最多 5 次）；道謝、稱讚 +2（一天最多 +4）；一天最多漲 10。對她兇 -3。
+// 好感度只影響語氣，回答一定要完整正確。分數用工牌 ID 記（不是房間名稱），換房間、重刷韌體都不會不見。
+const AFF_START = 20;
+const twDay = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+const affFloor10 = (x) => Math.floor(x / 10) * 10;
+const affStage = (x) => (x < 25 ? "陌生" : x < 50 ? "朋友" : x < 75 ? "曖昧" : "交往");
+const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+
+function affFix(a) {
+  a.floor = Math.max(a.floor | 0, affFloor10(a.score));
+  a.score = Math.max(a.floor, Math.min(100, Math.round(a.score)));
+  a.floor = Math.min(a.floor, a.score);
+  return a;
+}
+
+function affNew(now) {
+  return { score: AFF_START, floor: AFF_START, day: twDay(now), last: now, gain: 0, chats: 0, thanks: 0, cold: false, sulked: false, idle: 0 };
+}
+
+// 存放位置：房間就是工牌 ID 本身（TALK_WHERE=off）用自己的儲存；否則問工牌 ID 那一個 Durable Object；都沒有才用 KV
+async function affGet(env, id) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return (await env.STORE.get("aff")) || null;
+    if (env.TALK) {
+      const r = await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/aff"));
+      return r.ok ? await r.json() : null;
+    }
+    if (env.MEM) return JSON.parse((await env.MEM.get("aff:" + id)) || "null");
+  } catch (e) {
+    console.log("aff load failed:", String(e.message || e).slice(0, 80));
+  }
+  return null;
+}
+async function affPut(env, id, a) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return await env.STORE.put("aff", a);
+    if (env.TALK) return await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/aff", { method: "PUT", body: JSON.stringify(a) }));
+    if (env.MEM) return await env.MEM.put("aff:" + id, JSON.stringify(a));
+  } catch (e) {
+    console.log("aff save failed:", String(e.message || e).slice(0, 80));
+  }
+}
+
+// 讀出來，必要時做「今天第一次聊天」的變化（馬上存，免得一直重抽）
+async function affLoad(env, id) {
+  const now = Date.now();
+  let a = env.AFF_RESET === "1" ? null : await affGet(env, id);
+  if (!a || typeof a.score !== "number") {
+    a = affNew(now);
+    await affPut(env, id, a);
+    console.log("aff new/reset", a.score);
+    return a;
+  }
+  const today = twDay(now);
+  if (a.day !== today) {
+    const d = Math.max(1, dayDiff(a.day || today, today));
+    const before = a.score;
+    if (d > 2) a.score -= 2 * (d - 2);   // 超過兩天沒來：每天 -2
+    affFix(a);
+    const afterIdle = a.score;
+    const r = Math.random();
+    let roll = "same";
+    if (r < 0.40) roll = "same";
+    else if (r < 0.65) { a.score -= randInt(1, 10); roll = "drop"; }
+    else if (r < 0.80) { a.score -= randInt(10, 30); roll = "bigdrop"; }
+    else if (r < 0.85) { a.score = a.floor; roll = "floor"; }
+    else { a.score += randInt(1, 5); roll = "up"; }
+    affFix(a);
+    // 掉到保底（或想掉更多被保底接住）的那天比較冷淡
+    a.cold = (roll === "floor" || roll === "bigdrop") && afterIdle > a.floor;
+    a.idle = d - 1;
+    a.sulked = false;
+    a.gain = 0; a.chats = 0; a.thanks = 0;
+    a.score += 3; a.gain = 3;   // 今天第一次來聊天
+    affFix(a);
+    a.day = today;
+    await affPut(env, id, a);
+    console.log("aff morning", before, "->", a.score, roll, "floor", a.floor, a.cold ? "cold" : "", "idle", a.idle);
+  }
+  return a;
+}
+
+function affPrompt(a) {
+  const tone = {
+    陌生: "你們還不太熟：語氣客氣、有點距離感，不會主動撒嬌。",
+    朋友: "你們是朋友：語氣自然輕鬆，偶爾開個小玩笑。",
+    曖昧: "你們有點曖昧：偶爾害羞、偶爾關心對方一下，語氣帶一點點甜。",
+    交往: "你們在交往：語氣親暱、比較甜，像女朋友一樣，但不要肉麻過頭。",
+  }[affStage(a.score)];
+  let p = `【好感度】你對使用者的好感度是 ${a.score}/100。${tone}`;
+  if (a.cold) p += "今天你心情比較冷淡，話少一點、有點愛理不理。";
+  if (!a.sulked && (a.cold || a.idle >= 2)) {
+    p += a.idle >= 2 ? `這是今天第一次聊天，對方已經 ${a.idle} 天沒理你，` : "這是今天第一次聊天，你今天心情不太好，";
+    p += "開頭先用一句很短的話鬧一下彆扭，然後照常回答。";
+  }
+  p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答使用者的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
+  p += "\n回答的最前面一定要加一個標籤，標籤不會被念出來：[心情]，心情只能是「平常、開心、驚訝、思考、冷淡」其中一個。" +
+    "使用者跟你道謝或稱讚你時寫成 [心情/謝]；使用者對你很兇、罵你時寫成 [心情/兇]。例如：[開心/謝]不客氣啦。";
+  return p;
+}
+
+// 回答開頭的標籤：[開心] [開心/謝] [冷淡/兇]（全形括號也可以）
+const TAG_RE = /^\s*[\[［]([^\]］\n]{1,8})[\]］]\s*/;
+function parseTag(sentence) {
+  const m = TAG_RE.exec(sentence);
+  if (!m) return null;
+  const [mood, att] = m[1].split(/[\/／]/).map((x) => x.trim());
+  return { mood, att: att || "", rest: sentence.slice(m[0].length) };
+}
+
+// 一輪正常回答完成：加減分（呼叫的地方負責存）
+function affApply(a, att) {
+  const before = a.score;
+  if (att === "兇") {
+    a.score -= 3;
+  } else {
+    let add = 0;
+    if (a.chats < 5) { a.chats++; add += 1; }
+    if (att === "謝" && a.thanks < 4) { const t = Math.min(2, 4 - a.thanks); a.thanks += t; add += t; }
+    add = Math.max(0, Math.min(add, 10 - (a.gain | 0)));
+    a.gain = (a.gain | 0) + add;
+    a.score += add;
+  }
+  a.sulked = true;
+  a.last = Date.now();
+  affFix(a);
+  return a.score - before;
+}
+
+function moodCode(tag, a) {
+  const m = tag ? tag.mood : "";
+  if (m === "開心") return affStage(a.score) === "交往" ? "wink" : "happy";
+  if (m === "驚訝") return "surprised";
+  if (m === "思考" || m === "冷淡") return "think";
+  return "normal";
+}
+
 // 舊入口（/chat）：一題一個 HTTP 請求，回應是 "PPT2" 加上一格一格的 frame
 function streamAnswer(env, ctx, wavBytes, id) {
   const { readable, writable } = new TransformStream();
@@ -616,7 +782,7 @@ function streamAnswer(env, ctx, wavBytes, id) {
 
 // ---- 常開對話入口（/ws）：對話期間一條 WebSocket 一直開著 ----
 // 工牌 → 伺服器：
-//   文字 {"t":"start","n":輪號,"v":聲音,"p":音調,"r":語速,"dev":0/1,"edge":0/1}  開始新的一輪（上一輪沒講完就當作打斷）
+//   文字 {"t":"start","n":輪號,"v":聲音,"p":音調,"r":語速,"dev":0/1,"edge":0/1,"ar":0/1}  開始新的一輪（上一輪沒講完就當作打斷；ar=1 重設好感度）
 //   二進位：這一輪的錄音（16kHz μ-law）
 //   文字 {"t":"end","n":輪號}      錄完了，開始想答案
 //   文字 {"t":"cancel","n":輪號}   打斷：停止這一輪
@@ -656,6 +822,10 @@ export class TalkRoom {
       const env = { ...this.env, STORE: this.state.storage };
       if (request.method === "POST") { await appendLog(env, "dev", await request.text()); return new Response("ok\n"); }
       return new Response((await storeGet(env, "log:dev")) || "", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (url.pathname === "/aff") {   // 好感度（這個物件的名稱就是工牌 ID）
+      if (request.method === "PUT") { await this.state.storage.put("aff", await request.json()); return new Response("ok\n"); }
+      return new Response(JSON.stringify((await this.state.storage.get("aff")) || null), { headers: { "content-type": "application/json" } });
     }
     if (url.pathname === "/heard") {
       const w = await this.state.storage.get("lastwav");
@@ -719,6 +889,8 @@ function wsSession(env, id, state = null) {
       const pcm = ulawToPcm(ulaw);
       const tenv = voiceFrom(env, turn.opts);
       if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
+      if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
+      if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
         if (pcm.length < 16000 * 2 * 0.3) {
@@ -773,6 +945,7 @@ function withVoice(request, env) {
   // 工牌開發者模式：x-tts: edge = 這次只用 Edge（比較 Azure／Edge 用）；x-dev: 1 = 結尾多送一格除錯資訊
   if (request.headers.get("x-tts") === "edge") e.TTS_FORCE_EDGE = "1";
   e.DEV_INFO = request.headers.get("x-dev") === "1" ? "1" : "";
+  if (request.headers.get("x-aff-reset") === "1") e.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
   return lazyProsody(e);
 }
 
@@ -910,7 +1083,7 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started) {
     model,
     stream: true,
     messages: [
-      { role: "system", content: systemPrompt() },
+      { role: "system", content: systemPrompt(env) },
       ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
       { role: "user", content: heard },
     ],
@@ -1157,8 +1330,8 @@ async function geminiRun(env, body, makeSink, trace, started) {
   throw last || new Error("no gemini model");
 }
 
-const answerBody = (heard, hist) => ({
-  systemInstruction: { parts: [{ text: systemPrompt() }] },
+const answerBody = (heard, hist, env) => ({
+  systemInstruction: { parts: [{ text: systemPrompt(env) }] },
   contents: [
     ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
     { role: "user", parts: [{ text: heard }] },
@@ -1166,8 +1339,8 @@ const answerBody = (heard, hist) => ({
   generationConfig: { maxOutputTokens: 400, temperature: 0.7 },
 });
 
-const listenAnswerBody = (wavBytes, hist) => ({
-  systemInstruction: { parts: [{ text: systemPrompt() }] },
+const listenAnswerBody = (wavBytes, hist, env) => ({
+  systemInstruction: { parts: [{ text: systemPrompt(env) }] },
   contents: [
     ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
     {
@@ -1185,7 +1358,7 @@ const listenAnswerBody = (wavBytes, hist) => ({
 async function geminiListenAnswer(env, wavBytes, hist = [], trace) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
-    systemInstruction: { parts: [{ text: systemPrompt() }] },
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
     contents: [
       ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
       {
@@ -1212,7 +1385,7 @@ async function groqChat(env, heard, hist = []) {
   const body = {
     model,
     messages: [
-      { role: "system", content: systemPrompt() },
+      { role: "system", content: systemPrompt(env) },
       ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
       { role: "user", content: heard },
     ],
@@ -1247,7 +1420,7 @@ async function groqChat(env, heard, hist = []) {
 async function geminiText(env, heard, hist = [], trace) {
   const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
   const body = {
-    systemInstruction: { parts: [{ text: systemPrompt() }] },
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
     contents: [
       ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
       { role: "user", parts: [{ text: heard }] },

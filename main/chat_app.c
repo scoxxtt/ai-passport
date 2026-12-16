@@ -45,7 +45,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.48"
+#define FW_VERSION        "0.0.49"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -280,6 +280,60 @@ static void volume_save(void)
     }
 }
 
+// ---- 好感度（分數在伺服器上，用晶片 ID 記；這裡只是記住最後看到的，開機就能先畫出愛心）----
+static int s_aff_score = -1, s_aff_floor;
+static bool s_aff_rst;   // 設定裡按了重設，還沒告訴伺服器
+
+static void aff_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("chat", NVS_READONLY, &h) == ESP_OK) {
+        int8_t v;
+        uint8_t u;
+        if (nvs_get_i8(h, "aff_s", &v) == ESP_OK && v >= 0 && v <= 100) s_aff_score = v;
+        if (nvs_get_i8(h, "aff_f", &v) == ESP_OK && v >= 0 && v <= 100) s_aff_floor = v;
+        if (nvs_get_u8(h, "aff_rst", &u) == ESP_OK) s_aff_rst = u != 0;
+        nvs_close(h);
+    }
+}
+
+static void aff_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("chat", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i8(h, "aff_s", (int8_t)s_aff_score);
+        nvs_set_i8(h, "aff_f", (int8_t)s_aff_floor);
+        nvs_set_u8(h, "aff_rst", s_aff_rst ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+// 伺服器送來 "<表情>,<分數>,<保底>"，例如 "happy,37,30"
+static void cb_mood(const char *m)
+{
+    static const char *const names[] = { "normal", "happy", "surprised", "think", "wink" };
+    int mood = 0;
+    for (int i = 0; i < 5; i++) {
+        size_t L = strlen(names[i]);
+        if (strncmp(m, names[i], L) == 0 && (m[L] == ',' || m[L] == '\0')) { mood = i; break; }
+    }
+    chat_ui_set_mood(mood);
+    const char *c = strchr(m, ',');
+    if (!c) return;
+    int score = -1, floor = 0;
+    if (sscanf(c + 1, "%d,%d", &score, &floor) < 1 || score < 0 || score > 100) return;
+    if (floor < 0 || floor > score) floor = score / 10 * 10;
+    bool was_rst = s_aff_rst;
+    s_aff_rst = false;   // 伺服器回了分數：重設已經送到了
+    chat_ui_set_affection(score, floor);
+    if (score != s_aff_score || floor != s_aff_floor || was_rst) {
+        s_aff_score = score;
+        s_aff_floor = floor;
+        aff_save();
+    }
+}
+
 static void volume_apply(int delta)
 {
     s_volume += delta;
@@ -416,6 +470,8 @@ static esp_err_t talk_once(bool tap)
         .on_text = cb_text,
         .on_speaking = cb_speaking,
         .on_level = cb_level,
+        .on_mood = cb_mood,
+        .aff_reset = s_aff_rst,
         .error = err,
         .error_cap = sizeof(err),
         .test_clip = s_test_clip >= 0 ? s_test_q[s_test_clip][0] : NULL,
@@ -498,7 +554,9 @@ static void do_setup(void)
 
 // ---- 設定選單 ----
 // 前 SET_COUNT 列是設定值，後面三列是動作
-enum { MENU_WIFI = SET_COUNT, MENU_INFO, MENU_EXIT, MENU_ROWS };
+enum { MENU_WIFI = SET_COUNT, MENU_AFF, MENU_INFO, MENU_EXIT, MENU_ROWS };
+static int s_aff_confirm;            // 重設好感度：0 = 沒在問，1 = 第一次確認，2 = 第二次確認
+static int64_t s_aff_confirm_us;
 static int s_menu_sel;
 static int64_t s_menu_used_us;
 static int s_battery_soc = -1;
@@ -516,6 +574,8 @@ static void menu_draw(void)
     }
     names[MENU_WIFI] = "新增 Wi-Fi";
     values[MENU_WIFI] = "";
+    names[MENU_AFF] = "重設好感度";
+    values[MENU_AFF] = "";
     names[MENU_INFO] = "電量";
     if (s_battery_soc >= 0) snprintf(info, sizeof(info), "%d%%", s_battery_soc);
     else snprintf(info, sizeof(info), "--");
@@ -532,6 +592,7 @@ static void menu_open(void)
     s_busy = true;
     s_menu_open = true;
     s_menu_sel = 0;
+    s_aff_confirm = 0;
     s_menu_used_us = esp_timer_get_time();
     menu_draw();
 }
@@ -544,9 +605,37 @@ static void menu_close(void)
     s_busy = false;
 }
 
+static void aff_ask(void)
+{
+    s_aff_confirm_us = esp_timer_get_time();
+    if (s_aff_confirm == 1) chat_ui_show_message("確定要重設好感度嗎？\n\n按確認鍵繼續\n按其他鍵取消");
+    else chat_ui_show_message("真的要重設嗎？\n會回到陌生 20 分，無法復原\n\n再按確認鍵重設\n按其他鍵取消");
+}
+
 static void menu_event(app_event_t e)
 {
     s_menu_used_us = esp_timer_get_time();
+    if (s_aff_confirm) {   // 重設好感度的兩次確認：確認鍵往下一步，其他鍵取消
+        if (e == EV_MENU_OK && s_aff_confirm == 1) {
+            s_aff_confirm = 2;
+            aff_ask();
+            return;
+        }
+        if (e == EV_MENU_OK && s_aff_confirm == 2) {
+            s_aff_rst = true;
+            s_aff_score = 20;
+            s_aff_floor = 20;
+            aff_save();
+            chat_ui_set_affection(s_aff_score, s_aff_floor);
+            ESP_LOGI(TAG, "affection reset (sent on next chat)");
+            chat_ui_show_message("好感度已重設");
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            s_menu_used_us = esp_timer_get_time();
+        }
+        s_aff_confirm = 0;
+        menu_draw();
+        return;
+    }
     if (e == EV_MENU_UP) {
         s_menu_sel = (s_menu_sel + MENU_ROWS - 1) % MENU_ROWS;
     } else if (e == EV_MENU_DOWN) {
@@ -560,6 +649,10 @@ static void menu_event(app_event_t e)
             settings_save();
             s_busy = false;
             do_setup();
+            return;
+        } else if (s_menu_sel == MENU_AFF) {
+            s_aff_confirm = 1;
+            aff_ask();
             return;
         } else if (s_menu_sel == MENU_EXIT) {
             menu_close();
@@ -610,7 +703,12 @@ static void power_check(void)
     if (s_busy && !s_menu_open && !s_in_setup_ui) s_last_input_us = now;   // 對話中不算閒置
     int64_t idle_s = (now - s_last_input_us) / 1000000;
 
-    if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) menu_close();
+    if (s_menu_open && s_aff_confirm && now - s_aff_confirm_us > 10LL * 1000 * 1000) {   // 確認畫面放著 10 秒：取消
+        s_aff_confirm = 0;
+        s_menu_used_us = now;
+        menu_draw();
+    }
+    if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) { s_aff_confirm = 0; menu_close(); }
 
     // 插著線（充電中，或接著電腦 USB）：只變到最暗，不關螢幕、不休眠
     bool on_cable = on_cable_now();
@@ -1157,8 +1255,10 @@ void app_main(void)
     screen_set(SCR_ON);
     chat_net_device_id(s_id, sizeof(s_id));
     volume_load();
+    aff_load();
 
     chat_ui_init(s_id);
+    chat_ui_set_affection(s_aff_score, s_aff_floor);   // 先記好，主畫面一建立就畫出愛心
     chat_ui_show_main();
     chat_ui_set_volume(s_volume);
 

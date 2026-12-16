@@ -472,7 +472,12 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
                 n -= r;
             }
             info[k] = '\0';
-            ESP_LOGI(TAG, "dev: relay %s", info);
+            if (info[0] == 'M' && info[1] == ':') {   // 表情與好感度（每輪回答前一個）
+                ESP_LOGI(TAG, "mood %s", info + 2);
+                if (rd->io->on_mood) rd->io->on_mood(info + 2);
+            } else {
+                ESP_LOGI(TAG, "dev: relay %s", info);
+            }
         } else {   // 'E' 或看不懂的：結束
             if (h[0] == 'E') rd->got_end = true;
             if (rd->ws && n > 0) ws_skip((int)n);
@@ -786,6 +791,8 @@ static void talk_headers(esp_http_client_handle_t c, const chat_relay_io_t *io)
     else esp_http_client_delete_header(c, "x-dev");
     if (io->force_edge) esp_http_client_set_header(c, "x-tts", "edge");
     else esp_http_client_delete_header(c, "x-tts");
+    if (io->aff_reset) esp_http_client_set_header(c, "x-aff-reset", "1");
+    else esp_http_client_delete_header(c, "x-aff-reset");
 }
 
 // 整個 client 丟掉（連存著的加密 ticket 一起），重新建一個、設好標頭、完整握手。失敗回傳 NULL。
@@ -921,9 +928,9 @@ static const char *json_safe(const char *v, char *out, size_t cap)
 static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
     char v[48], p[16], r[16];
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d}",
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
-                        json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0);
+                        json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0);
 }
 
 // 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）

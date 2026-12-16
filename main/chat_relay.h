@@ -22,6 +22,8 @@ typedef struct {
     void (*on_text)(const char *t);  // 收到回答文字
     void (*on_speaking)(void);       // 開始播放語音
     void (*on_level)(int level);     // 播放中的音量 0～100（給嘴巴動畫），可為 NULL
+    void (*on_mood)(const char *m);  // 伺服器送來的表情與好感度 "<表情>,<分數>,<保底>"，可為 NULL
+    bool aff_reset;                  // 使用者在設定裡重設了好感度：這一輪請伺服器歸零
     const uint8_t *test_clip;        // 自動測試：用這段預錄的聲音（16kHz μ-law）代替麥克風，放完就當放開按鍵；平常是 NULL
     size_t test_clip_len;
     char *error;                     // 失敗原因（給畫面顯示）

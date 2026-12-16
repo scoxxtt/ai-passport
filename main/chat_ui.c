@@ -41,6 +41,16 @@ extern const int avatar_head_count;
 LV_IMAGE_DECLARE(avatar_wink);                        // 泡泡最大那格眨單邊眼的小圖（見 tools/avatar/make_wink.py）
 extern const int avatar_wink_head;
 extern const int avatar_wink_xy[2];
+// 回答時的表情（見 tools/avatar/make_mood.py）：[0] 開心、[1] 驚訝、[2] 思考／冷淡、[3] 眨眼；眼睛、嘴巴各一小塊
+extern const lv_image_dsc_t *const avatar_mood_eyes[];
+extern const lv_image_dsc_t *const avatar_mood_mouth[];
+extern const int avatar_mood_eyes_xy[][2];
+extern const int avatar_mood_mouth_xy[][2];
+extern const int avatar_mood_count;
+// 好感度愛心（見 tools/avatar/make_hearts.py）
+LV_IMAGE_DECLARE(avatar_heart_lock);
+extern const lv_image_dsc_t *const avatar_heart_part[];   // [0] 空心 … [8] 整顆淡粉
+extern const int avatar_heart_w, avatar_heart_h;
 extern const int avatar_egg_head;                   // 隱藏表情的替身：用哪一張頭部圖（-1 = 沒有）
 extern const lv_image_dsc_t *const avatar_egg[];    // 隱藏表情：使用者放進 assets/easter_egg/ 的圖（整張）
 extern const int avatar_egg_count;
@@ -166,6 +176,14 @@ static lv_obj_t *s_face;
 static lv_obj_t *s_glitch[GLITCH_BARS];
 static lv_obj_t *s_eyes;
 static lv_obj_t *s_mouth;
+static lv_obj_t *s_mood_eyes;      // 回答時的表情：眼睛那塊、嘴巴那塊（疊在基本圖上）
+static lv_obj_t *s_mood_mouth;
+static int s_mood;                 // 0 = 平常，1～4 = avatar_mood_*[mood - 1]
+#define HEARTS 10
+#define HEART_Y 306                // 愛心在螢幕最底部（對話框下緣的留白裡）
+static lv_obj_t *s_heart[HEARTS];
+static int s_aff_score = -1;       // 好感度 0～100（-1 = 還不知道，不顯示愛心）
+static int s_aff_floor;            // 保底：已經拿到的整顆心（10 的倍數，不會掉）
 static lv_obj_t *s_status;
 static lv_obj_t *s_answer;
 static lv_obj_t *s_card;
@@ -298,6 +316,8 @@ static lv_obj_t *detach_screen(void)
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
     s_glyph = s_cursor = s_scan = s_dlg = s_head = s_wink = NULL;
+    s_mood_eyes = s_mood_mouth = NULL;
+    for (int i = 0; i < HEARTS; i++) s_heart[i] = NULL;
     s_egg_fx = s_egg_bar = NULL;
     s_dev = NULL;
     s_sway = NULL;
@@ -355,6 +375,65 @@ static void apply_state(void)
     if (!s_status) return;
     uint32_t c = s_state == CHAT_UI_IDLE ? (s_th->cyber ? COL_IDLE : COL_INK) : state_color(s_state);
     lv_obj_set_style_text_color(s_status, lv_color_hex(c), 0);
+}
+
+// ---- 回答時的表情、好感度愛心 ----
+static void apply_mood(void)
+{
+    if (!s_mood_eyes || !s_mood_mouth) return;
+    if (s_mood > 0 && s_mood <= avatar_mood_count) {
+        int i = s_mood - 1;
+        lv_image_set_src(s_mood_eyes, avatar_mood_eyes[i]);
+        lv_obj_set_pos(s_mood_eyes, avatar_mood_eyes_xy[i][0], avatar_mood_eyes_xy[i][1]);
+        lv_image_set_src(s_mood_mouth, avatar_mood_mouth[i]);
+        lv_obj_set_pos(s_mood_mouth, avatar_mood_mouth_xy[i][0], avatar_mood_mouth_xy[i][1]);
+        lv_obj_remove_flag(s_mood_eyes, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN);
+        if (s_eyes) lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);   // 表情自己有眼睛：不眨眼
+    } else {
+        lv_obj_add_flag(s_mood_eyes, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN);
+        if (s_eyes) lv_obj_remove_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
+        if (s_mouth) lv_obj_remove_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// 每顆心 10 分：保底以下 = 粉色（永久）；保底以上 = 青框空心，分數有到的部分從下往上填淡粉
+static void refresh_hearts(void)
+{
+    for (int i = 0; i < HEARTS; i++) {
+        if (!s_heart[i]) continue;
+        if (s_aff_score < 0) { lv_obj_add_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN); continue; }
+        int lo = i * 10, hi = lo + 10;
+        const void *src;
+        if (hi <= s_aff_floor) {
+            src = &avatar_heart_lock;
+        } else {
+            int part = s_aff_score - lo;
+            if (part < 0) part = 0;
+            if (part > 10) part = 10;
+            src = avatar_heart_part[(part * avatar_heart_h + 5) / 10];
+        }
+        lv_image_set_src(s_heart[i], src);
+        lv_obj_remove_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void chat_ui_set_mood(int mood)
+{
+    if (!bsp_lvgl_lock(500)) return;
+    s_mood = mood > 0 && mood <= avatar_mood_count ? mood : 0;
+    apply_mood();
+    bsp_lvgl_unlock();
+}
+
+void chat_ui_set_affection(int score, int floor)
+{
+    if (!bsp_lvgl_lock(500)) return;
+    s_aff_score = score < 0 ? -1 : score > 100 ? 100 : score;
+    s_aff_floor = floor < 0 ? 0 : floor > 100 ? 100 : floor;
+    refresh_hearts();
+    bsp_lvgl_unlock();
 }
 
 // ---- 待機動作 ----
@@ -555,8 +634,12 @@ static void dlg_tick(void)
     else if (s_idle_ticks < DLG_IDLE_TICKS) s_idle_ticks++;
     bool hide = s_idle_ticks >= DLG_IDLE_TICKS;
     if (hide != lv_obj_has_flag(s_dlg, LV_OBJ_FLAG_HIDDEN)) {
-        if (hide) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+        if (hide) {
+            lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+            if (s_mood) { s_mood = 0; apply_mood(); }   // 對話框收起來：表情回到平常（待機動作接手）
+        } else {
+            lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
@@ -607,6 +690,14 @@ static void face_tick(lv_timer_t *t)
         else if (lv >= 8) m = &avatar_mouth_half;
     }
     if (lv_image_get_src(s_mouth) != m) lv_image_set_src(s_mouth, m);
+    if (s_mood) {   // 有表情時：嘴巴閉著就讓表情的嘴露出來，說話張嘴時才蓋上一般的嘴
+        bool hide = m == &avatar_mouth_closed;
+        if (hide != lv_obj_has_flag(s_mouth, LV_OBJ_FLAG_HIDDEN)) {
+            if (hide) lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_remove_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (!lv_obj_has_flag(s_eyes, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 // ---- 字幕打字機（駭客風）----
@@ -702,6 +793,113 @@ static void type_tick(void)
 
 // 換一段字幕。新文字接在原本後面（一句一句收到）就從目前打到的地方繼續；不然從頭打。
 // now = true：直接全部顯示（開機說明文字）
+// ---- 自己先斷行（避免「。」「，」一個人掉到下一行開頭）----
+#define WRAP_PX 206        // 比 label 寬度（210）少一點，LVGL 就不會再自己折一次
+#define WRAP_LINE_MAX 96   // 一行最多記幾個字（最窄的英文字也塞不到這麼多）
+
+static uint32_t utf8_next(const char **p)
+{
+    const uint8_t *s = (const uint8_t *)*p;
+    uint32_t c = s[0];
+    int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    if (n == 2) c &= 0x1F; else if (n == 3) c &= 0x0F; else if (n == 4) c &= 0x07;
+    for (int i = 1; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) { n = i; break; }
+        c = (c << 6) | (s[i] & 0x3F);
+    }
+    *p += n;
+    return c;
+}
+
+// 不能放在行首的字（標點、收尾括號）
+static bool wrap_no_start(uint32_t c)
+{
+    static const uint32_t L[] = {
+        0xFF0C, 0x3002, 0x3001, 0xFF01, 0xFF1F, 0xFF1B, 0xFF1A, 0x300D, 0x300F, 0xFF09, 0x3011, 0x300B, 0x3009,
+        0x2026, 0x2014, 0xFF5E, 0xFF0E, 0x3015, 0x2019, 0x201D, 0x00B7, 0xFF05, 0x30FC,
+        ',', '.', '!', '?', ';', ':', ')', ']', '}', '%',
+    };
+    for (size_t i = 0; i < sizeof(L) / sizeof(L[0]); i++) if (L[i] == c) return true;
+    return false;
+}
+
+// 不能放在行尾的字（開頭括號、引號）
+static bool wrap_no_end(uint32_t c)
+{
+    static const uint32_t L[] = { 0x300C, 0x300E, 0xFF08, 0x3010, 0x300A, 0x3008, 0x3014, 0x2018, 0x201C, '(', '[', '{' };
+    for (size_t i = 0; i < sizeof(L) / sizeof(L[0]); i++) if (L[i] == c) return true;
+    return false;
+}
+
+static bool wrap_word(uint32_t c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '\'' || c == '-';
+}
+
+// text 斷好行寫進 out（cap 含結尾 0）。q_nl：原文第一個換行在 out 裡的位置（沒有就 -1）
+static size_t wrap_text(const char *text, size_t n, char *out, size_t cap, int *q_nl)
+{
+    static uint16_t off[WRAP_LINE_MAX];   // 這一行每個字在 out 裡的起點
+    static uint8_t wid[WRAP_LINE_MAX];
+    static uint32_t cps[WRAP_LINE_MAX];
+    int cnt = 0, w = 0;
+    size_t o = 0;
+    *q_nl = -1;
+    const char *p = text, *end = text + n;
+    while (p < end && *p) {
+        const char *c0 = p;
+        uint32_t c = utf8_next(&p);
+        size_t len = (size_t)(p - c0);
+        if (c == '\n') {
+            if (o + 1 >= cap) break;
+            if (*q_nl < 0) *q_nl = (int)o;
+            out[o++] = '\n';
+            cnt = 0; w = 0;
+            continue;
+        }
+        int cw = lv_font_get_glyph_width(&s_font, c, 0);
+        if (cw < 0) cw = 0;
+        if (cnt > 0 && w + cw > WRAP_PX && o + 1 < cap) {
+            int b = cnt;   // 在第 b 個字前面斷（cnt = 新字自己去下一行）
+            for (int k = 0; k < 3 && b > 1 && wrap_no_start(b == cnt ? c : cps[b]); k++) b--;
+            for (int k = 0; k < 2 && b > 1 && wrap_no_end(cps[b - 1]); k++) b--;
+            if (wrap_word(b == cnt ? c : cps[b])) {   // 英文單字、數字不要從中間切開
+                int a = b;
+                while (a > 0 && wrap_word(cps[a - 1]) && b - a < 20) a--;
+                if (a > 0 && (a == 0 || !wrap_word(cps[a - 1]))) b = a;
+            }
+            size_t at = b < cnt ? off[b] : o;
+            memmove(out + at + 1, out + at, o - at);
+            out[at] = '\n';
+            o++;
+            int nc = 0;
+            w = 0;
+            for (int i = b; i < cnt; i++) {
+                off[nc] = (uint16_t)(off[i] + 1);
+                wid[nc] = wid[i];
+                cps[nc] = cps[i];
+                w += wid[nc];
+                nc++;
+            }
+            cnt = nc;
+        }
+        if (o + len >= cap) break;
+        if (cnt < WRAP_LINE_MAX) {
+            off[cnt] = (uint16_t)o;
+            wid[cnt] = (uint8_t)(cw > 255 ? 255 : cw);
+            cps[cnt] = c;
+            cnt++;
+        } else {   // 不會發生：保險起見當成新的一行
+            cnt = 0; w = 0;
+        }
+        memcpy(out + o, c0, len);
+        o += len;
+        w += cw;
+    }
+    out[o] = '\0';
+    return o;
+}
+
 static void type_set(const char *text, bool now)
 {
     if (!s_answer) return;
@@ -710,25 +908,37 @@ static void type_set(const char *text, bool now)
         n = TYPE_CAP - 1;
         while (n > 0 && ((uint8_t)text[n] & 0xC0) == 0x80) n--;
     }
-    bool cont = s_type_len > 0 && s_type_pos <= n && memcmp(text, s_type_buf, s_type_pos) == 0;
-    memcpy(s_type_buf, text, n);
+    // 先斷行到 s_type_show 當暫存（下面 type_commit 會再把它寫回目前打出來的部分）
+    int q_nl;
+    n = wrap_text(text, n, s_type_show, TYPE_CAP, &q_nl);
+    // 接著打：新的字串開頭跟舊的一樣（最後幾個字可能因為標點被移到下一行，退回那裡重打）
+    size_t same = 0;
+    size_t lim = s_type_pos < n ? s_type_pos : n;
+    while (same < lim && s_type_show[same] == s_type_buf[same]) same++;
+    while (same > 0 && ((uint8_t)s_type_show[same] & 0xC0) == 0x80) same--;
+    bool cont = s_type_len > 0 && same > 0 && same + 16 >= s_type_pos;
+    memcpy(s_type_buf, s_type_show, n);
     s_type_buf[n] = '\0';
     s_type_len = n;
     if (!cont) {
         s_type_pos = 0;
         s_type_chars = 0;
         s_type_acc = 0;
+    } else if (same < s_type_pos) {
+        s_type_pos = same;
+        s_type_chars = 0;
+        for (size_t i = 0; i < same; i++)
+            if (((unsigned char)s_type_buf[i] & 0xC0) != 0x80) s_type_chars++;
     }
     s_type_q_end = 0;
-    if (strncmp(text, "你問：", strlen("你問：")) == 0) {
-        const char *nl = strchr(text, '\n');
-        s_type_q_end = nl ? (size_t)(nl - text) + 1 : n;
+    if (strncmp(s_type_buf, "你問：", strlen("你問：")) == 0) {
+        s_type_q_end = q_nl >= 0 ? (size_t)q_nl + 1 : n;
     }
     if (now) {
         s_type_scroll = -1;
         s_type_pos = n;
         s_type_chars = 0;
-        for (const char *q = text; *q; q++)
+        for (const char *q = s_type_buf; *q; q++)
             if (((unsigned char)*q & 0xC0) != 0x80) s_type_chars++;
     }
     s_type_done = s_type_pos >= s_type_len;
@@ -858,6 +1068,10 @@ void chat_ui_show_main(void)
     s_eyes = lv_image_create(face);
     lv_image_set_src(s_eyes, &avatar_eyes_open);
     lv_obj_set_pos(s_eyes, avatar_eyes_xy[0], avatar_eyes_xy[1]);
+    s_mood_eyes = lv_image_create(face);
+    s_mood_mouth = lv_image_create(face);
+    lv_obj_add_flag(s_mood_eyes, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN);
     s_mouth = lv_image_create(face);
     lv_image_set_src(s_mouth, &avatar_mouth_closed);
     lv_obj_set_pos(s_mouth, avatar_mouth_xy[0], avatar_mouth_xy[1]);
@@ -1067,6 +1281,16 @@ void chat_ui_show_main(void)
     lv_obj_set_style_bg_opa(s_scan, LV_OPA_30, 0);
     lv_obj_add_flag(s_scan, LV_OBJ_FLAG_HIDDEN);
 
+    // 好感度：最底部 10 顆心（待機時也看得到），最後建立才會疊在對話框上面
+    for (int i = 0; i < HEARTS; i++) {
+        s_heart[i] = lv_image_create(s_scr);
+        lv_obj_set_pos(s_heart[i], SCR_W / 2 - (HEARTS * avatar_heart_w + (HEARTS - 1) * 2) / 2 + i * (avatar_heart_w + 2), HEART_Y);
+        lv_obj_remove_flag(s_heart[i], LV_OBJ_FLAG_CLICKABLE);
+    }
+    refresh_hearts();
+    s_mood = 0;
+    apply_mood();
+
     s_face_timer = lv_timer_create(face_tick, 60, NULL);
 
     refresh_topbar();
@@ -1080,6 +1304,7 @@ void chat_ui_set_state(chat_ui_state_t state, const char *status)
 {
     if (!bsp_lvgl_lock(500)) return;
     s_state = state;
+    if (state == CHAT_UI_RECORDING && s_mood) { s_mood = 0; apply_mood(); }   // 開始問下一題：表情回到平常
     if (s_answer && status && (state == CHAT_UI_ERROR || state == CHAT_UI_OFFLINE)) {
         // 錯誤、斷線的說明可能很長：放進對話框內文，右上角只標「錯誤」「離線」
         type_set(status, false);
@@ -1233,7 +1458,7 @@ void chat_ui_set_battery(int soc, bool charging)
 
 // ---- 設定選單 ----
 // 每次變動整個重畫（只有十幾個 label，很快）。上下鍵移動、OK 切換。
-#define MENU_ROW_H  23
+#define MENU_ROW_H  22
 #define MENU_TOP    32
 
 void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
