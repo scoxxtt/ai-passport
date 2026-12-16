@@ -372,7 +372,12 @@ def main():
     b.send("ppt info")
     info = b.read_until(r"ppt: INFO", 10, echo=r"ppt:")
     if not info:
-        print("工牌沒有回應 ppt 指令：韌體要 v0.0.33 以後")
+        print("工牌沒有回應，自動重開一次…")
+        if b.wait_boot():
+            b.send("ppt info")
+            info = b.read_until(r"ppt: INFO", 10, echo=r"ppt:")
+    if not info:
+        print("工牌沒有回應 ppt 指令：請拔插 USB 再試（韌體要 v0.0.33 以後）")
         summary(b.lines)
         sys.exit(6)
 

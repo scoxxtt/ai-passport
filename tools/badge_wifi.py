@@ -113,9 +113,11 @@ def open_badge(port=None, log="badge-wifi-log.txt"):
     b.read_until(r"AI Passport chat v", 2)
     b.send("ppt info")
     if not b.read_until(r"ppt: INFO", 8):
-        print("工牌沒有回應（要 v0.0.33 以後的韌體）")
-        b.close()
-        return None
+        print("工牌沒有回應，自動重開一次…")
+        if not b.wait_boot():
+            print("工牌還是沒回應：請拔掉 USB 再插回去，等 5 秒再跑一次。")
+            b.close()
+            sys.exit(4)
     return b
 
 
