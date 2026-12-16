@@ -308,9 +308,20 @@ def summary(lines):
     conns = [int(m.group(1)) for l in lines for m in [re.search(r"ws connected (\d+) ms", l)] if m]
     if conns:
         print(f"  連上伺服器：{len(conns)} 次，平均 {sum(conns) // len(conns)} ms，最慢 {max(conns)} ms")
-    mins = [int(m.group(1)) for l in lines for m in [re.search(r"min=(\d+)", l)] if m]
-    if mins:
-        print(f"  開機以來最少剩下的記憶體：{min(mins)} bytes")
+    # 工牌回報的 min= 是「開機以來最低」，只會越來越小，所以每次開機取最後一筆才準；
+    # 取全部的最小值會被 USB 偶爾掉一個字的行騙到（例如 85344 變成 8534）
+    boots, cur = [], None
+    for l in lines:
+        if "rst:" in l and cur is not None:
+            boots.append(cur)
+            cur = None
+        m = re.search(r"min=(\d+)", l)
+        if m:
+            cur = int(m.group(1))
+    if cur is not None:
+        boots.append(cur)
+    if boots:
+        print(f"  開機以來最少剩下的記憶體：{min(boots)} bytes")
     def ms_list(pat):
         return [int(m.group(1)) for l in lines for m in [re.search(pat, l)] if m]
     rec = ms_list(r"interrupt -> recording (\d+) ms")
