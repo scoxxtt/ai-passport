@@ -55,7 +55,7 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 
-const VERSION = "v11";
+const VERSION = "v12";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -193,27 +193,42 @@ async function askGemini(env, wavBytes) {
   return text;
 }
 
+// 工牌的系統紀錄：存在這台工牌自己的 Durable Object 儲存（免費額度大）。
+// 以前存在 KV（免費方案每天只能寫 1000 次，燒機時很快就用掉一半），讀的時候舊的 KV 紀錄也一起給。
 async function handleLog(request, env, url) {
-  if (!env.MEM) return new Response("MEM binding missing\n", { status: 500 });
   if (request.method === "POST") {
     const id = (request.headers.get("x-device-id") || "").toLowerCase();
     if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
-    await appendLog(env, id, await request.text());
+    const text = await request.text();
+    if (env.TALK) await talkRoom(env, id).fetch(new Request("https://room/log", { method: "POST", body: text }));
+    else await appendLog(env, id, text);
     return new Response("ok\n");
   }
   const id = (url.searchParams.get("id") || "").toLowerCase();
   if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
-  const log = (await env.MEM.get("log:" + id)) || "（還沒有紀錄）";
+  const old = env.MEM ? (await env.MEM.get("log:" + id)) || "" : "";
+  const now = env.TALK ? await (await talkRoom(env, id).fetch(new Request("https://room/log"))).text() : "";
+  const log = old + now || "（還沒有紀錄）";
   return new Response(log, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 }
 
+// 小東西的存放：有 Durable Object 儲存（env.STORE）就用它，沒有才用 KV
+async function storeGet(env, key) {
+  if (env.STORE) return (await env.STORE.get(key)) ?? null;
+  return env.MEM ? env.MEM.get(key) : null;
+}
+async function storePut(env, key, val, ttlS) {
+  if (env.STORE) return env.STORE.put(key, val);
+  if (env.MEM) return env.MEM.put(key, val, { expirationTtl: ttlS });
+}
+
 async function appendLog(env, id, text) {
-  if (!env.MEM) return;
+  if (!env.STORE && !env.MEM) return;
   text = text.slice(-8000);
-  const prev = (await env.MEM.get("log:" + id)) || "";
+  const prev = (await storeGet(env, "log:" + id)) || "";
   const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
   const next = (prev + `\n---- 上傳 ${stamp}（台灣時間）----\n` + text).slice(-24000);
-  await env.MEM.put("log:" + id, next, { expirationTtl: 7 * 86400 });
+  await storePut(env, "log:" + id, next, 7 * 86400);
 }
 
 function deviceAllowed(env, id) {
@@ -362,22 +377,26 @@ async function retry(fn) {
 // ---- 對話記憶（存在 Cloudflare KV，每台工牌一份，只留最近幾輪）----
 const HISTORY_TURNS = 6;
 
+// 有 Durable Object（常開連線）就存在它自己的儲存，不用 KV 的每日寫入額度
+const historyTtl = (env) => Math.max(60, parseInt(env.HISTORY_TTL || "600", 10));
+
 async function loadHistory(env, id) {
-  if (!env.MEM || !id) return [];
+  if ((!env.STORE && !env.MEM) || !id) return [];
   try {
-    const h = JSON.parse((await env.MEM.get("h:" + id)) || "[]");
-    return Array.isArray(h) ? h : [];
+    const v = JSON.parse((await storeGet(env, "h:" + id)) || "[]");
+    if (Array.isArray(v)) return v;   // KV：過期會自己消失
+    if (v && Array.isArray(v.h) && Date.now() - (v.t || 0) < historyTtl(env) * 1000) return v.h;
+    return [];
   } catch (e) {
     return [];
   }
 }
 
 async function saveHistory(env, id, hist, heard, answer) {
-  if (!env.MEM || !id) return;
+  if ((!env.STORE && !env.MEM) || !id) return;
   const next = hist.concat([{ u: heard, a: answer }]).slice(-HISTORY_TURNS);
-  const ttl = Math.max(60, parseInt(env.HISTORY_TTL || "600", 10));
   try {
-    await env.MEM.put("h:" + id, JSON.stringify(next), { expirationTtl: ttl });
+    await storePut(env, "h:" + id, JSON.stringify(env.STORE ? { t: Date.now(), h: next } : next), historyTtl(env));
   } catch (e) {
     console.log("history save failed:", String(e.message || e));
   }
@@ -633,6 +652,11 @@ export class TalkRoom {
   constructor(state, env) { this.env = env; this.state = state; }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/log") {
+      const env = { ...this.env, STORE: this.state.storage };
+      if (request.method === "POST") { await appendLog(env, "dev", await request.text()); return new Response("ok\n"); }
+      return new Response((await storeGet(env, "log:dev")) || "", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
     if (url.pathname === "/heard") {
       const w = await this.state.storage.get("lastwav");
       if (!w) return new Response("還沒有錄音（要在工牌開發者模式下問一題）\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -672,7 +696,8 @@ function wsSession(env, id, state = null) {
       const u8 = new Uint8Array(ev.data);
       if (logNext) {
         logNext = 0;
-        appendLog(env, id, new TextDecoder().decode(u8)).catch((e) => console.log("log save failed:", String(e.message || e)));
+        appendLog(state ? { ...env, STORE: state.storage } : env, state ? "dev" : id, new TextDecoder().decode(u8))
+          .catch((e) => console.log("log save failed:", String(e.message || e)));
         return;
       }
       if (cur && !cur.ended && cur.bytes + u8.length <= MAX_UPLOAD / 2) { cur.chunks.push(u8); cur.bytes += u8.length; }
@@ -693,6 +718,7 @@ function wsSession(env, id, state = null) {
       turn.chunks = null;
       const pcm = ulawToPcm(ulaw);
       const tenv = voiceFrom(env, turn.opts);
+      if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
         if (pcm.length < 16000 * 2 * 0.3) {
@@ -716,7 +742,7 @@ function wsSession(env, id, state = null) {
       try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }
     }
   });
-  const closeAll = () => { cancel(cur); cancel(running); };
+  const closeAll = () => { cancel(cur); cancel(running); if (BUDGET) azureBudgetSave(env, BUDGET.b, true); };
   server.addEventListener("close", closeAll);
   server.addEventListener("error", closeAll);
   return new Response(null, { status: 101, webSocket: client });
@@ -1378,24 +1404,41 @@ function azureMonthKey() {
   return "azure:chars:" + new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 7);   // 台灣時間的年-月
 }
 
+// 這個月用了多少字：記在記憶體裡，最多 10 分鐘才寫回 KV 一次（連線關掉、額度用完時馬上寫）。
+// 以前每題都寫，燒機一天就用掉 KV 免費寫入額度（每天 1000 次）的一半。
+// 程式被雲端回收時最多少記 10 分鐘的字數；上限 45 萬字比免費 50 萬字留了 5 萬字的空間。
+let BUDGET = null;   // { b, loadedAt, savedAt }
+const BUDGET_SAVE_MS = 10 * 60 * 1000;
+
 async function azureBudgetLoad(env) {
-  const b = { key: azureMonthKey(), used: 0, off: false, dirty: false };
+  const key = azureMonthKey();
+  if (BUDGET && BUDGET.b.key === key && Date.now() - BUDGET.loadedAt < 3600 * 1000) return BUDGET.b;
+  if (BUDGET && BUDGET.b.dirty) await azureBudgetSave(env, BUDGET.b, true);   // 換月或太久沒讀：先把還沒寫的存起來
+  const b = { key, used: 0, off: false, dirty: false };
+  let ok = true;
   try {
     const v = await env.MEM.get(b.key, "json");
     if (v) { b.used = v.used || 0; b.off = !!v.off; }
   } catch (e) {
     console.log("azure budget read failed:", String(e.message || e).slice(0, 80));
     b.off = true;   // 讀不到用量就不用 Azure，免得超過
+    ok = false;
   }
+  if (ok) BUDGET = { b, loadedAt: Date.now(), savedAt: Date.now() };   // 讀失敗不記住，下一題再讀一次
   return b;
 }
 
-async function azureBudgetSave(env, b) {
+async function azureBudgetSave(env, b, force = false) {
   if (!b || !b.dirty) return;
+  const mine = BUDGET && BUDGET.b === b;
+  if (mine && !force && !b.off && Date.now() - BUDGET.savedAt < BUDGET_SAVE_MS) return;
   try {
+    b.dirty = false;
+    if (mine) BUDGET.savedAt = Date.now();
     await env.MEM.put(b.key, JSON.stringify({ used: b.used, off: b.off }), { expirationTtl: 40 * 86400 });
     console.log("azure month", b.key, "used", b.used, b.off ? "(off)" : "");
   } catch (e) {
+    b.dirty = true;
     console.log("azure budget save failed:", String(e.message || e).slice(0, 80));
   }
 }
