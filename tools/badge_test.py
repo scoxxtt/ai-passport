@@ -305,6 +305,9 @@ def summary(lines):
         n = count(word)
         if n:
             print(f"  {word}: {n} 次")
+    conns = [int(m.group(1)) for l in lines for m in [re.search(r"ws connected (\d+) ms", l)] if m]
+    if conns:
+        print(f"  連上伺服器：{len(conns)} 次，平均 {sum(conns) // len(conns)} ms，最慢 {max(conns)} ms")
     mins = [int(m.group(1)) for l in lines for m in [re.search(r"min=(\d+)", l)] if m]
     if mins:
         print(f"  開機以來最少剩下的記憶體：{min(mins)} bytes")

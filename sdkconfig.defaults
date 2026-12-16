@@ -48,9 +48,11 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 # --- 中文字型（2bpp 點陣，約 5900 字） ---
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
 
-# --- 加快連線（v0.0.9）---
-# TLS session ticket：重連時「續連」，不用再驗證整串憑證、交換金鑰。
-CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
+# --- TLS 續連（session ticket）：關掉（v0.0.47）---
+# v0.0.9 打開「續連」讓重連快一點，但它和上面的 MBEDTLS_DYNAMIC_BUFFER（省記憶體）一起用時，
+# 續連的握手會把記憶體帳本寫壞（v0.0.46 每題重連燒機：5 分鐘重開 5 次，壞在 ws_connect 的
+# 續連握手、存 ticket、關連線裡）。省記憶體比較重要，所以改回每次完整握手。
+CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=n
 
 # --- 省記憶體（v0.0.32）---
 # C3 的 IRAM 和 DRAM 是同一塊記憶體：沒放進 IRAM 的程式碼，空出來的地方就變成可用記憶體。
