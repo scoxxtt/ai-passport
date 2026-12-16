@@ -56,7 +56,7 @@ jobs:
           fi
           if [ -f egg.log ]; then cp egg.log out/egg.log; fi
           # 當機時對照位址用：程式的符號檔（ELF）
-          ELF="$(ls build/*.elf 2>/dev/null | head -n 1)"
+          ELF="$(find build -name "*.elf" 2>/dev/null | head -n 1)"
           if [ -n "${ELF}" ]; then gzip -c "${ELF}" > out/firmware.elf.gz; fi
           printf 'outcome=%s\nsha=%s\ndate=%s\negg=%s\nversion=%s\n' "${OUTCOME}" "${GITHUB_SHA}" "$(date -u +%FT%TZ)" "${EGG_OUTCOME}" "${VER}" > out/STATUS
           cd out
