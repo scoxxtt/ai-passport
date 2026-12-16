@@ -87,23 +87,35 @@ class Badge:
 
     def wait_boot(self):
         """等工牌開機並回應 ppt 指令；開不了機就先自動重開一次，再不行請人拔插 USB。"""
-        if self.read_until(r"AI Passport chat v", 15):
+        if self.read_until(r"AI Passport chat v", 8):
             return True
-        self.send("ppt info")
-        if self.read_until(r"ppt: INFO", 5):
-            return True
+        for _ in range(3):
+            # 重開機時 USB 會消失再出現，Windows 上舊的連線可能再也收不到：關掉重開再問
+            self.close()
+            time.sleep(1.5)
+            self.open()
+            self.send("ppt info")
+            if self.read_until(r"ppt: INFO|AI Passport chat v", 5):
+                return True
         print("工牌沒有開機，自動重開一次…")
         self.reset()
-        if self.read_until(r"AI Passport chat v", 20):
+        if self.read_until(r"AI Passport chat v", 8):
             return True
-        print("工牌還是沒開機：請把工牌的 USB 線拔掉再插回去（2 分鐘內），我會自己接著跑。")
+        self.close()
+        time.sleep(1.5)
+        self.open()
+        self.send("ppt info")
+        if self.read_until(r"ppt: INFO|AI Passport chat v", 10):
+            return True
+        print("工牌沒有回應：請把工牌的 USB 線拔掉再插回去（2 分鐘內），我會自己接著跑。")
         self.close()
         end = time.time() + 120
         while time.time() < end:
             time.sleep(2)
             try:  # 拔掉的那段時間埠會消失，打不開就再等
                 self.open()
-                if self.read_until(r"AI Passport chat v", 15):
+                self.send("ppt info")
+                if self.read_until(r"AI Passport chat v|ppt: INFO", 15):
                     print("工牌開機了，繼續。")
                     return True
             except SystemExit:
