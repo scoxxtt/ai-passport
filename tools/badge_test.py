@@ -301,7 +301,7 @@ def summary(lines):
     def count(word):
         return sum(1 for l in lines if word in l)
     for word in ["rst:", "alloc failed", "out of memory", "open failed", "talk error", "-0x",
-                 "Guru", "Backtrace", "abort", "overflow", "HEAP CORRUPT", "opening Wi-Fi setup hotspot"]:
+                 "Guru", "Backtrace", "abort", "assert failed", "overflow", "HEAP CORRUPT", "opening Wi-Fi setup hotspot"]:
         n = count(word)
         if n:
             print(f"  {word}: {n} 次")
@@ -372,6 +372,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=10, help="自動測試幾輪（0 = 不測）")
     ap.add_argument("--loud", action="store_true", help="測試時照常出聲（預設靜音：照常解碼播放，只是音量 0）")
     ap.add_argument("--interrupt", action="store_true", help="每題回答 1.2 秒後自動打斷、馬上問下一題（v0.0.42 以後）")
+    ap.add_argument("--reconnect", action="store_true", help="每題先關掉連線再重連（重現閒置後第一句的連線，v0.0.46 以後）")
     ap.add_argument("--minutes", type=float, default=0, help="燒機測試：連續問幾分鐘（有設就不看 --rounds）")
     ap.add_argument("--log", default="badge-test.txt")
     ap.add_argument("--summarize", metavar="LOG", help="不接工牌，只把舊的紀錄檔重新整理成摘要")
@@ -445,9 +446,10 @@ def main():
         end = time.time() + a.minutes * 60
         reboots = 0
         print(f"開始燒機測試 {a.minutes:g} 分鐘（{'會出聲' if a.loud else '靜音'}{'，每題打斷' if a.interrupt else ''}）…")
-        echo = r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|Backtrace|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws|dev: relay|AI Passport chat v"
+        echo = r"ppt: TEST|ppt: HEARD|ppt: ANS|rst:|alloc failed|talk error|Guru|Backtrace|abort|CORRUPT|interrupt ->|turn \d+: conn|ws connect|ws stale|no /ws|dev: relay|AI Passport chat v|HEAP CORRUPT|assert failed"
         while time.time() < end:
-            b.send("ppt test 50" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
+            b.send("ppt test 50" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else "")
+                   + (" reconnect" if a.reconnect else ""))
             if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
                 print("工牌沒有開始測試（可能正在忙），10 秒後再試")
                 time.sleep(10)
@@ -473,7 +475,8 @@ def main():
         b.read_until(r"$^", 5)  # 多收 5 秒紀錄
     elif a.rounds > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
-        b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else ""))
+        b.send(f"ppt test {a.rounds}" + (" loud" if a.loud else "") + (" interrupt" if a.interrupt else "")
+               + (" reconnect" if a.reconnect else ""))
         if not b.read_until(r"ppt: OK test", 10, echo=r"ppt:"):
             print("工牌沒有開始測試")
         else:

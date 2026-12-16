@@ -43,7 +43,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.45"
+#define FW_VERSION        "0.0.46"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           8       // 變暗時的亮度（最低，比選單最暗的 20% 還暗）
@@ -142,6 +142,7 @@ static const uint8_t *const s_test_q[10][2] = {
 static volatile int s_test_rounds;      // 要跑幾輪
 static volatile bool s_test_stop;       // 收到 ppt stop
 static volatile bool s_test_loud;       // ppt test <n> loud：測試時照常出聲（預設靜音）
+static volatile bool s_test_reconn;     // ppt test <n> reconnect：每題先關掉連線再重連
 static int s_test_clip = -1;            // 這一輪用第幾題預錄聲音代替麥克風（-1 = 用麥克風）
 static char s_last_err[96];             // 上一輪失敗原因（測試紀錄用）
 
@@ -405,6 +406,7 @@ static esp_err_t talk_once(bool tap)
         .rate = settings_rate(),
         .dev = settings_dev_mode(),
         .force_edge = settings_force_edge(),
+        .force_reconnect = s_test_reconn && s_test_clip >= 0,
         .on_connecting = cb_connecting,
         .on_seconds = cb_seconds,
         .on_recorded = cb_recorded,
@@ -791,8 +793,8 @@ static void do_test(int n)
     int ok = 0, fail = 0;
     s_test_stop = false;
     bool quiet = !s_test_loud;
-    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s%s", n, FW_VERSION, settings_get(SET_DEV),
-             quiet ? "muted" : "loud", s_test_intr ? " interrupt" : "");
+    ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s%s%s", n, FW_VERSION, settings_get(SET_DEV),
+             quiet ? "muted" : "loud", s_test_intr ? " interrupt" : "", s_test_reconn ? " reconnect" : "");
     test_heap("TEST idle");
     s_test_ans = malloc(1024);
     for (int i = 1; i <= n && !s_test_stop; i++) {
@@ -853,6 +855,7 @@ static void do_test(int n)
     if (quiet) test_mute(false);
     s_test_loud = false;
     s_test_intr = false;
+    s_test_reconn = false;
     ESP_LOGI("ppt", "TEST end ok=%d fail=%d%s", ok, fail, s_test_stop ? " (stopped)" : "");
     test_heap("TEST after");
 }
@@ -886,7 +889,8 @@ static bool hex_decode(const char *in, char *out, size_t cap)
 //   ppt wifi-list                  列出記住的 Wi-Fi 名稱（hex，不含密碼）
 //   ppt wifi-forget <名稱hex>       忘記這組 Wi-Fi
 //   ppt dev <0|1|2>                開發者模式：關閉／開啟／開+Edge
-//   ppt test <輪數> [loud] [interrupt]  自動測試（預設靜音；加 loud 照常出聲；加 interrupt 每題回答 1.2 秒後自動打斷、馬上問下一題）
+//   ppt test <輪數> [loud] [interrupt] [reconnect]  自動測試（預設靜音；加 loud 照常出聲；加 interrupt 每題回答 1.2 秒後自動打斷、馬上問下一題；
+//                                  加 reconnect 每題先關掉連線再重連，重現閒置後第一句）
 //   ppt stop                       停止自動測試（這一輪跑完就停）
 static void serial_cmd(char *line)
 {
@@ -946,6 +950,7 @@ static void serial_cmd(char *line)
         if (n < 1 || n > 50) { ESP_LOGW("ppt", "ERR test: 1..50 rounds"); return; }
         s_test_loud = strstr(cmd + 5, "loud") != NULL;
         s_test_intr = strstr(cmd + 5, "interrupt") != NULL;
+        s_test_reconn = strstr(cmd + 5, "reconnect") != NULL;
         if (s_busy || s_menu_open || s_test_rounds) { ESP_LOGW("ppt", "BUSY"); return; }
         s_test_rounds = n;
         send_ev(EV_TEST);

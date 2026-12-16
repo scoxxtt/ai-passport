@@ -227,7 +227,10 @@ static void log_heap(const char *where)
 static bool s_heap_check;
 static void heap_check(const char *where)
 {
-    if (s_heap_check && !heap_caps_check_integrity_all(true)) ESP_LOGE(TAG, "dev: HEAP CORRUPT at %s", where);
+    if (!s_heap_check) return;
+    // 帳本壞得太嚴重時，檢查本身會直接當機重開：先記下是哪一步在檢查，重開後才知道壞在哪之前
+    ESP_LOGI(TAG, "dev: heap check %s", where);
+    if (!heap_caps_check_integrity_all(true)) ESP_LOGE(TAG, "dev: HEAP CORRUPT at %s", where);
 }
 
 // ---- 播放：把任意取樣率的單聲道 PCM 轉成 16kHz 送出（線性內插）----
@@ -959,6 +962,7 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     s_last_talk_us = esp_timer_get_time();
     snprintf(s_dev_id, sizeof(s_dev_id), "%s", io->device_id);
     ws_drain(64);       // 上一輪被打斷後還在路上的資料先丟掉；連線其實斷了也會在這裡發現
+    if (io->force_reconnect && s_ws_open) { ws_close(); how = "forced"; }
     if (s_ws_open && (chat_net_drop_count() != s_ws_drops || esp_timer_get_time() - s_ws_rx_us > WS_STALE_US)) {
         // Wi-Fi 掉過，或很久沒收到伺服器的回音：這條連線多半已經死了，送出去也沒人收。先重連再錄
         ESP_LOGI(TAG, "ws stale (wifi drops %u->%u, quiet %d s), reconnecting", s_ws_drops, chat_net_drop_count(),
@@ -968,8 +972,10 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     }
     if (!s_ws_open) {
         if (io->on_connecting) io->on_connecting();
-        if (strcmp(how, "stale") != 0) how = "new";
+        if (strcmp(how, "stale") != 0 && strcmp(how, "forced") != 0) how = "new";
+        heap_check("pre-conn");
         esp_err_t e = ws_connect(io->device_id);
+        heap_check("post-conn");
         if (e == ESP_ERR_NOT_SUPPORTED) { result = e; goto done; }
         if (e != ESP_OK) { set_error(io, "連不上伺服器，請確認網路"); goto done; }
     }
