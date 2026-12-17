@@ -13,6 +13,9 @@
      加 --interrupt：每題回答開始 1.2 秒後自動打斷、馬上問下一題（要 v0.0.42 以後），
      摘要會列出打斷後多久開始錄音、多久聽到下一句
   5. --minutes：燒機測試，照時間跑（例如 --minutes 10 = 連續問 10 分鐘，時間到就問完那一題停下）
+  6. --story：劇情模式燒機（伺服器 v15 以後，不用重刷）。先請伺服器開啟測試，之後工牌每一題都換成
+     伺服器裡編碼過的劇情測試題，用測試用的進度回答（真的好感度、劇情進度不會動）。
+     畫面和摘要只有「第 N 題 對/錯、模式切換對/錯、延遲、記憶體」和總分，不會出現題目和她的回答。
 全程把工牌的紀錄存到 --log 檔案，最後印出摘要。
 
 例：
@@ -20,6 +23,7 @@
   python badge_test.py --flash FoloToy-AI-Passport-v0.0.36-full.bin --wifi-ssid MyWifi --dev 1 --rounds 10
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -293,8 +297,52 @@ def question_table(lines):
     print("  題目：" + "；".join(f"Q{i + 1} {q[0]}" for i, q in enumerate(QUESTIONS)))
 
 
+def story_table(lines):
+    """劇情模式燒機：只列對錯、模式、延遲、記憶體（d= 後面是給 Claude 看的編碼細節，這裡不印）。"""
+    rows, cur = [], None
+    for l in lines:
+        m = re.search(r"dev: relay story r=(\d+) n=(\d+)/(\d+) ok=(\d) mode=(\d) ms=(\d+)", l)
+        if m:
+            cur = [int(m.group(1)), int(m.group(2)), m.group(4) == "1", m.group(5) == "1", int(m.group(6)), None, None]
+            rows.append(cur)
+            continue
+        m = re.search(r"ppt: TEST \d+/\d+ q=\d+ \S+ \d+ ms free=(\d+) largest=\d+ min=(\d+)", l)
+        if m and cur is not None and cur[5] is None:
+            cur[5], cur[6] = int(m.group(1)), int(m.group(2))
+            cur = None
+    if not rows:
+        return
+    print("\n----- 劇情模式逐題結果 -----")
+    print("  輪  題    回答   模式   開始講(秒)  剩下記憶體  最低記憶體")
+    for r, n, ok, mok, ms, free, mn in rows:
+        print(f"  {r:>2}  {n:>2}    {'對' if ok else '錯'}     {'對' if mok else '錯'}    {ms / 1000:>7.1f}   {free if free is not None else '-':>9}  {mn if mn is not None else '-':>9}")
+    ok = sum(1 for x in rows if x[2])
+    mok = sum(1 for x in rows if x[3])
+    fs = [x[4] for x in rows if x[4]]
+    print(f"  總分：回答對 {ok}/{len(rows)}，模式切換對 {mok}/{len(rows)}"
+          + (f"，平均 {sum(fs) / len(fs) / 1000:.1f} 秒開始講（最慢 {max(fs) / 1000:.1f} 秒）" if fs else ""))
+    print("  （題目和她的回答不顯示；要細看就把這個紀錄檔傳給 Claude）")
+
+
+story_on_left = True   # 結束前還沒關掉劇情測試（atexit 用）
+
+
+def story_switch(relay, dev_id, on):
+    """請伺服器開／關劇情模式測試。回傳伺服器的回應（dict），失敗回傳 None。"""
+    import urllib.request
+    url = f"{relay.rstrip('/')}/storytest?id={dev_id}&on={1 if on else 0}"
+    try:
+        req = urllib.request.Request(url, data=b"", method="POST", headers={"user-agent": "badge-test"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        print(f"伺服器劇情測試{'開啟' if on else '關閉'}失敗：{e}")
+        return None
+
+
 def summary(lines):
     print("\n===== 摘要 =====")
+    story = [l for l in lines if "dev: relay story " in l]
     tests = [l for l in lines if "TEST " in l and "ppt:" in l and "ANS q=" not in l]
     for l in tests:
         print("  " + l.split("ppt: ", 1)[-1])
@@ -368,7 +416,10 @@ def summary(lines):
     ws_fail = count("ws connect failed")
     if ws_fail:
         print(f"  常開連線連不上：{ws_fail} 次")
-    question_table(lines)
+    if story:
+        story_table(lines)
+    else:
+        question_table(lines)
     for i, l in enumerate(lines):
         if "rst:" in l and i > 5:
             print(f"\n--- 重開機前 40 行（第 {i} 行的 {l.strip()}）---")
@@ -388,6 +439,8 @@ def main():
     ap.add_argument("--interrupt", action="store_true", help="每題回答 1.2 秒後自動打斷、馬上問下一題（v0.0.42 以後）")
     ap.add_argument("--reconnect", action="store_true", help="每題先關掉連線再重連（重現閒置後第一句的連線，v0.0.46 以後）")
     ap.add_argument("--minutes", type=float, default=0, help="燒機測試：連續問幾分鐘（有設就不看 --rounds）")
+    ap.add_argument("--story", action="store_true", help="劇情模式燒機（伺服器 v15 以後）：不顯示題目和回答，只顯示對錯")
+    ap.add_argument("--relay", default="https://passport-relay.scoxxtt.workers.dev", help="伺服器網址（--story 用）")
     ap.add_argument("--log", default="badge-test.txt")
     ap.add_argument("--summarize", metavar="LOG", help="不接工牌，只把舊的紀錄檔重新整理成摘要")
     a = ap.parse_args()
@@ -451,6 +504,31 @@ def main():
                 summary(b.lines)
                 sys.exit(8)
 
+    story_on = False
+    if a.story:
+        if a.dev is None or a.dev == 0:
+            a.dev = 1   # 劇情測試只在開發者模式下生效（平常按工牌問的不會被換掉）
+        if a.minutes <= 0:
+            a.minutes = 10
+        m = re.search(r"id=([0-9a-fA-F]+)", info or "")
+        if not m:
+            b.send("ppt info")
+            got = b.read_until(r"ppt: INFO", 10, echo=r"ppt:") or ""
+            m = re.search(r"id=([0-9a-fA-F]+)", got)
+        if not m:
+            print("讀不到工牌 ID，沒辦法開劇情測試")
+            summary(b.lines)
+            sys.exit(10)
+        r = story_switch(a.relay, m.group(1).lower(), True)
+        if not r or not r.get("on"):
+            print("伺服器沒有開啟劇情測試（伺服器要先更新到 v15）")
+            summary(b.lines)
+            sys.exit(11)
+        story_on = m.group(1).lower()
+        print("伺服器劇情測試已開啟（用測試用的進度，不動真的好感度和劇情）")
+        import atexit
+        atexit.register(lambda: story_on_left and story_switch(a.relay, story_on, False))   # 中途按 Ctrl+C 也會關掉
+
     if a.dev is not None:
         b.send(f"ppt dev {a.dev}")
         b.read_until(r"ppt: OK dev", 5, echo=r"ppt:")
@@ -501,6 +579,14 @@ def main():
                 print("等太久沒結束（可能卡住了）")
             b.read_until(r"$^", 5)  # 多收 5 秒紀錄
     b.close()
+    global story_on_left
+    if story_on:
+        story_on_left = False
+        r = story_switch(a.relay, story_on, False)
+        if r:
+            print(f"伺服器劇情測試已關閉（伺服器算的：回答對 {r.get('ok', 0)}/{r.get('done', 0)}，模式對 {r.get('mode', 0)}/{r.get('done', 0)}）")
+        else:
+            print("伺服器劇情測試沒關成功，30 分鐘後會自己關。這段時間開發者模式下按工牌問問題會被換成測試題。")
     summary(b.lines)
 
 

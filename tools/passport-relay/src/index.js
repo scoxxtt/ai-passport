@@ -41,6 +41,7 @@
 //
 //   WEB_PASSWORD    （Secret）網頁版（/web）的密碼。沒設就不能用網頁版。
 //   WEB_DEVICE      網頁版對應哪一台工牌（預設 DEVICE_IDS 的第一台），好感度、劇情進度、對話記憶跟它共用
+//   劇情燒機測試    POST /storytest?id=工牌ID&on=1／0（tools/badge_test.py --story 會自己叫），見 storytest.js
 //   STORY           設成 0 關掉劇情模式
 //
 // 回傳給工牌的二進位格式（小端序）：
@@ -58,10 +59,11 @@
 //     'E' 結束
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
-import { stGet, stPut, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { webPage } from "./web.js";
 
-const VERSION = "v14";
+const VERSION = "v15";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -128,6 +130,7 @@ export default {
     // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
     if (url.pathname === "/log") return handleLog(request, env, url);
     if (url.pathname === "/ws") return handleWs(request, env, url);
+    if (url.pathname === "/storytest") return handleStoryTest(request, env, url);
     if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
     if (request.method === "GET" && url.pathname === "/heard") return handleHeard(env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
@@ -445,6 +448,10 @@ const sentences = (t) => (String(t).match(/[^。！？!?\n]+[。！？!?]*\n?/g)
 // text：網頁版打字問的問題（不用聽寫）；null = 工牌錄音
 async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text = null) {
   const enc = new TextEncoder();
+  // 劇情燒機測試：用編碼過的題目代替錄音，進度和對話記憶用測試用的一份，好感度只讀
+  const TEST = env.TEST || null;
+  if (TEST) text = TEST.item.q;
+  const hid = TEST ? "test:" + id : id;
   const t0 = Date.now();
   // 每一步花多久、用了哪個服務（開發者模式回傳給工牌記下來）
   const trace = { deadline: t0 + Math.max(8000, parseInt(env.TURN_BUDGET_MS || "24000", 10)) };
@@ -462,6 +469,10 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     if (moodSent) return;
     moodSent = true;
     if (!aff) return;
+    if (TEST) {   // 測試：不加減好感度，也不送劇情模式（工牌的劇情開關和黃線不要被測試改到）
+      await frame("I", enc.encode(`M:${sMood || moodCode(tag, aff)},${aff.score},${aff.floor}`));
+      return;
+    }
     if (real && !affDone) {
       affDone = true;
       const delta = affApply(aff, tag ? tag.att : "");
@@ -491,6 +502,11 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     if (first) { trace.first = Date.now() - t0; console.log("first sentence", trace.first, "ms", JSON.stringify(trace)); }
     said++;
     if (first) await sendMood(remember);
+    if (TEST) {   // 測試：螢幕不顯示她的回答，也不念
+      if (first) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
+      if (first && env.DEV_INFO === "1") await frame("I", enc.encode(`${VERSION} stt=- chat=${trace.chat || "-"} first_sentence=${trace.first}ms`));
+      return;
+    }
     await frame("T", enc.encode(sentence));
     if (first && env.DEV_INFO === "1") {
       // 一開口就把這一輪用了哪些服務、各花多久送給工牌記下來（被打斷也記得到）
@@ -503,8 +519,11 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   let heard = "", hist = [], answer = "";
   // 好感度、劇情進度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情）
   let aff = null;
-  const affP = id && env.AFF !== "0" ? affLoad(env, id).catch(() => null) : Promise.resolve(null);
-  const stP = id && env.STORY !== "0" ? stGet(env, id).catch(() => null) : Promise.resolve(null);
+  const affP = !id || env.AFF === "0" ? Promise.resolve(null)
+    : TEST ? affGet(env, id).then((a) => (a && typeof a.score === "number" ? a : affNew(Date.now()))).catch(() => null)
+    : affLoad(env, id).catch(() => null);
+  const stP = !id || env.STORY === "0" ? Promise.resolve(null)
+    : TEST ? Promise.resolve(stFix(TEST.st)) : stGet(env, id).catch(() => null);
   const affReady = async () => { aff = await affP; st = await stP; if (st) stBefore = JSON.stringify(st); };
   // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
   const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
@@ -519,7 +538,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   try {
     if (groqAllOut(env)) {
       const t1 = Date.now();
-      [hist] = await Promise.all([loadHistory(env, id), affReady()]);
+      [hist] = await Promise.all([loadHistory(env, hid), affReady()]);
       storyReady(text || "");
       const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
       const filler = env.FILLER === "0" || env.SPEAK_OFF === "1" ? null : setTimeout(() => {
@@ -584,10 +603,10 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         await say("沒聽清楚，可以再說一次嗎？", false);
       } else {
         if (!answer.trim()) await say("嗯，我想不到要說什麼。", false);
-        if (answer && !cancelled()) await saveHistory(env, id, hist, heard, answer);
+        if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
       }
     } else {
-    [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, id), affReady()]);
+    [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, hid), affReady()]);
     console.log(text ? "web text" : "stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
     storyReady(heard);
     if (cancelled()) throw new Error(CANCELLED);
@@ -625,7 +644,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         if (filler) clearTimeout(filler);
       }
       console.log("answer ok", Date.now() - t0, "ms");
-      if (answer && !cancelled()) await saveHistory(env, id, hist, heard, answer);
+      if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
     }
     }
   } catch (e) {
@@ -635,18 +654,26 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     }
   }
   if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
-    if (JSON.stringify(st) !== stBefore) await stPut(env, id, st);
+    if (TEST) TEST.st = st;
+    else if (JSON.stringify(st) !== stBefore) await stPut(env, id, st);
   }
   if (cancelled()) {
     // 被打斷：只記工牌真的有收到語音的句子，下一題才接得上「講到哪」（馬上記，下一題讀得到）
     console.log("turn cancelled after", spoken.length, "sentences,", Date.now() - t0, "ms");
-    if (heard && spoken.length) await saveHistory(env, id, hist, heard, spoken.join("") + "（被打斷）");
+    if (heard && spoken.length) await saveHistory(env, hid, hist, heard, spoken.join("") + "（被打斷）");
     await speaker.finish();
     return;
   }
   await speaker.finish();
   if (cancelled()) return;
   console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
+  if (TEST) {
+    const j = testJudge(TEST.item, sTag ? sTag.verdict : "", st ? st.mode : -1, answer.replace(STORY_TAG_STRIP, ""));
+    TEST.result = j;
+    if (!said) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
+    await frame("T", enc.encode(`：${j.ok ? "對" : "錯"}，模式${j.modeOk ? "對" : "錯"}`));
+    await frame("I", enc.encode(`story r=${TEST.round} n=${TEST.line + 1}/${TEST.total} ok=${j.ok ? 1 : 0} mode=${j.modeOk ? 1 : 0} ms=${trace.first || 0} d=${j.d}`));
+  }
   if (env.DEV_INFO === "1") {
     const info = `${VERSION} end first_audio=${firstAudio}ms total=${Date.now() - t0}ms tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}` +
       (env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : "");
@@ -938,6 +965,44 @@ function talkRoom(env, id) {
   return where ? env.TALK.get(oid, { locationHint: where }) : env.TALK.get(oid);
 }
 
+// ---- 劇情模式燒機測試（badge_test.py --story）----
+// POST /storytest?id=工牌ID&on=1 開始（從第 1 題、全新的測試進度開始），on=0 結束並回傳成績。
+// 開著的時候，這台工牌在開發者模式下問的每一題都換成測試題（見 storytest.js），最多 TEST_MINUTES 分鐘。
+async function handleStoryTest(request, env, url) {
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (request.method !== "POST") return new Response("POST only\n", { status: 405 });
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  if (!env.TALK) return new Response("需要 Durable Object（TALK）\n", { status: 500 });
+  return talkRoom(env, id).fetch(new Request(`https://room/stest?id=${encodeURIComponent(id)}&on=${url.searchParams.get("on") === "1" ? 1 : 0}`, { method: "POST" }));
+}
+async function storyTestSet(state, id, on) {
+  const prev = (await state.storage.get("stest")) || null;
+  await state.storage.delete("h:test:" + id);
+  if (on) await state.storage.put("stest", { until: Date.now() + TEST_MINUTES * 60000, i: 0, st: null, done: 0, ok: 0, mode: 0 });
+  else await state.storage.delete("stest");
+  const r = prev ? { done: prev.done | 0, ok: prev.ok | 0, mode: prev.mode | 0 } : { done: 0, ok: 0, mode: 0 };
+  return new Response(JSON.stringify({ on, ...r }), { headers: { "content-type": "application/json" } });
+}
+// 下一題（每 12 題一輪，每輪從全新的測試進度開始）；沒開或過期就回 null
+async function storyTestNext(state, id) {
+  const t = await state.storage.get("stest");
+  if (!t) return null;
+  if (Date.now() > t.until) { await state.storage.delete("stest"); return null; }
+  const list = testItems();
+  const line = t.i % list.length;
+  if (line === 0) { t.st = null; await state.storage.delete("h:test:" + id); }
+  t.i++;
+  await state.storage.put("stest", t);
+  return { line, round: Math.floor((t.i - 1) / list.length) + 1, total: list.length, item: list[line], st: t.st, result: null };
+}
+async function storyTestDone(state, test) {
+  const t = await state.storage.get("stest");
+  if (!t) return;
+  t.st = test.st;
+  if (test.result) { t.done++; if (test.result.ok) t.ok++; if (test.result.modeOk) t.mode++; }
+  await state.storage.put("stest", t);
+}
+
 // 開發者模式：伺服器收到的最後一段錄音，瀏覽器開 /heard?id=工牌ID 就能聽（判斷是麥克風還是辨識的問題）
 async function handleHeard(env, url) {
   const id = (url.searchParams.get("id") || "").toLowerCase();
@@ -960,6 +1025,7 @@ export class TalkRoom {
       if (request.method === "PUT") { await this.state.storage.put(k, await request.json()); return new Response("ok\n"); }
       return new Response(JSON.stringify((await this.state.storage.get(k)) || null), { headers: { "content-type": "application/json" } });
     }
+    if (url.pathname === "/stest") return storyTestSet(this.state, (url.searchParams.get("id") || "").toLowerCase(), url.searchParams.get("on") === "1");
     if (url.pathname === "/webchat") return webChat(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state, request);
     if (url.pathname === "/heard") {
       const w = await this.state.storage.get("lastwav");
@@ -1024,11 +1090,23 @@ function wsSession(env, id, state = null) {
       const tenv = voiceFrom(env, turn.opts);
       if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
       if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
-      if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
-      if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
-      if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
+        // 劇情燒機測試開著（電腦叫的）、工牌又在開發者模式：這一題換成測試題，不動真的進度
+        const test = state && turn.opts.dev ? await storyTestNext(state, id) : null;
+        if (test) {
+          tenv.TEST = test;
+          tenv.SPEAK_OFF = "1";
+        } else {
+          if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
+          if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
+          if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
+        }
+        if (test) {
+          await runAnswer(tenv, null, id, frame, () => turn.cancelled);
+          await storyTestDone(state, test);
+          return;
+        }
         if (pcm.length < 16000 * 2 * 0.3) {
           send(turn, "T", new TextEncoder().encode("太短了，按一下再說一次。"));
           send(turn, "E", new Uint8Array(0));

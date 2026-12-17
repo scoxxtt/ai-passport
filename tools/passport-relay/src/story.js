@@ -30,7 +30,7 @@ const questById = (id) => allQuests().find((q) => q.id === id) || null;
 export function stNew() {
   return { mode: 0, q: null, fresh: false, solved: [], clues: {}, ask: null };
 }
-function stFix(s) {
+export function stFix(s) {
   const n = stNew();
   if (!s || typeof s !== "object") return n;
   return {
