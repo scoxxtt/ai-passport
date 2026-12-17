@@ -64,7 +64,7 @@ import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 
-const VERSION = "v23";
+const VERSION = "v24";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -567,6 +567,13 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       env.STORY_PROMPT = route.prompt;
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
+    if (aff && route && route.story) {   // v24：劇情模式才讀葬自己寫的曖昧腳本（Cloudflare 後台的 ROMANCE_SCRIPT）
+      const r = romancePrompt(env, aff);
+      if (r) {
+        env.AFF_PROMPT += "\n" + r.text;
+        if (r.fired != null && !TEST) { aff.ev = [...(aff.ev || []), r.fired]; hintChanged = true; }   // 事件只演一次：記下來，這一輪最後存
+      }
+    }
     if (aff && !TEST && !(route && route.story)) {   // 劇情模式要先放標籤：提示留到下一次一般聊天
       const h = hintNote(env, aff, groqAllOut(env));
       if (h) { env.HINT_PROMPT = h; hintChanged = true; }
@@ -869,7 +876,12 @@ async function affLoad(env, id) {
 }
 
 function affPrompt(a, story = false) {
-  const tone = {
+  // 一般模式：保留個性、會在意他，但不撩、不曖昧；劇情模式才開曖昧語氣（再加上葬寫的腳本）
+  const plain = {
+    "曖昧（心動拉扯、偶爾撩人）": "你們很熟了：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認，也比較願意聊自己的小事。這是一般聊天：不撩人、不說曖昧的話。",
+    "戀人未滿／曖昧深處（嘴硬心軟、願意貼近）": "你們很親近：照樣嘴硬好勝，但很信任他、會護著他，吐槽變得比較溫和，會主動跟他分享自己的事。這是一般聊天：不撩人、不說曖昧或親密的話，那些留到劇情模式。",
+  };
+  const tone = (!story && plain[affStage(a.score)]) || {
     "陌生（嘴硬戒心）": "你們還不熟：語氣冷淡、帶刺、有距離感，他問蠢問題可以直接嫌他；但還是要正面回答、接他的話，不要閃躲或只丟一句敷衍。",
     "熟絡（鬥嘴試探）": "你們開始熟絡：嘴上愛嘲弄、愛吐槽、互虧，偶爾帶一點試探和玩笑，但還是會好好幫忙。",
     "曖昧（心動拉扯、偶爾撩人）": "你們處於曖昧階段：還是嘴硬好勝，但看得出很在意他，遇到撩人或貼近的話會偷偷心動、害羞或嘴硬回嘴，偶爾反撩一下，不過互動維持在健康、非露骨的範圍內。",
@@ -884,7 +896,7 @@ function affPrompt(a, story = false) {
   p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
   if (story) return p;
   p += "\n聊天要有來有往：回答完，最後用一句話接住他：注意他話裡透露的狀況或心情（例如很晚還沒睡、在加班、很累、心情好），給一句關心或回饋，或反問一句讓他接。" +
-    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和或帶點曖昧。一句就好，整個回答還是要在字數限制內；他說要結束時不用。";
+    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和。一句就好，整個回答還是要在字數限制內；他說要結束時不用。";
   p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
     "心情後面可以再加一個斜線標記，判斷葬這句話的真正意思：\n" +
     "/謝：他道謝、稱讚你，或是繞圈的稱讚：像很熟的朋友互虧那樣，嘴上損你其實是在誇你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「守財奴今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
@@ -894,6 +906,50 @@ function affPrompt(a, story = false) {
     "/兇：只有他真的在罵你、想傷害你（例如「廢物閉嘴」「妳去死啦」「誰想跟妳講話」，而且語氣是認真的）。帶著笑的嫌棄、吐槽、互虧都不算兇。分不出來的時候當成開玩笑。\n" +
     "例如 [開心/謝]這還用說。、[開心/笑]最好是啦。、[冷淡/兇]隨便你。沒有特別的就不用加。";
   return p;
+}
+
+
+// ---- v24：劇情模式的曖昧腳本 ----
+// 放在 Cloudflare 後台 Workers → passport-relay → 設定 → 變數和祕密，名稱 ROMANCE_SCRIPT（文字）。
+// 一個變數最多 5 KB，太長就接著放 ROMANCE_SCRIPT_2、ROMANCE_SCRIPT_3…（最多到 _9），會照順序接起來。
+// 格式：[通用] 這段每次劇情模式都用；[50] [75] [90] [100]…：好感度到了，就用分數最接近（不超過）的那一段。
+// 段落裡以「事件：」開頭的部分只演一次（演過的記在好感度資料裡）；分數一次跳過好幾段時，從低的事件開始一個一個演。
+// 後台改了就生效，不用重新部署。沒設這個變數就照原本內建的語氣。
+function romanceSections(env) {
+  let s = (env && env.ROMANCE_SCRIPT) || "";
+  for (let i = 2; i <= 9; i++) if (env && env["ROMANCE_SCRIPT_" + i]) s += "\n" + env["ROMANCE_SCRIPT_" + i];
+  const all = [], lv = [];
+  let cur = null;
+  for (const line of s.replace(/\r/g, "").split("\n")) {
+    const h = /^\s*[\[［]\s*(通用|\d{1,3})\s*[\]］]\s*$/.exec(line);
+    if (h) {
+      cur = { n: h[1] === "通用" ? -1 : +h[1], body: [], ev: [] };
+      (cur.n < 0 ? all : lv).push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (/^\s*事件\s*[：:]/.test(line)) { cur.inEv = true; cur.ev.push(line.replace(/^\s*事件\s*[：:]\s*/, "")); continue; }
+    if (cur.inEv && /^\s*(語氣|台詞|規則|備註)\s*[：:]/.test(line)) cur.inEv = false;   // 下一個「語氣：」「台詞：」開始，事件結束
+    (cur.inEv ? cur.ev : cur.body).push(line);
+  }
+  lv.sort((x, y) => x.n - y.n);
+  const txt = (arr) => arr.join("\n").trim();
+  return { all: all.map((x) => txt(x.body)).filter(Boolean).join("\n"), lv: lv.map((x) => ({ n: x.n, body: txt(x.body), ev: txt(x.ev) })) };
+}
+
+function romancePrompt(env, a) {
+  const { all, lv } = romanceSections(env);
+  const score = a.score | 0;
+  const cur = lv.filter((x) => x.n <= score).pop();
+  if (!all && !cur) return null;
+  const done = a.ev || [];
+  const ev = lv.find((x) => x.n <= score && x.ev && !done.includes(x.n));
+  let p = `【劇情模式的親密設定：葬寫的腳本，照著演（現在好感度 ${score}）】`;
+  if (all) p += "\n" + all;
+  if (cur && cur.body) p += "\n" + cur.body;
+  p += "\n台詞是參考：可以照說，也可以改成意思相近的話，不要每次都說同一句。";
+  if (ev) p += `\n【這一輪先演這個事件（只演這一次）：用幾句短短的話演完，再回到原本的謎題】\n${ev.ev}`;
+  return { text: p, fired: ev ? ev.n : null };
 }
 
 
@@ -932,7 +988,7 @@ function affApply(a, att) {
 
 function moodCode(tag, a) {
   const m = tag ? tag.mood : "";
-  if (m === "開心") return affStage(a.score) === "死黨" ? "wink" : "happy";
+  if (m === "開心") return a.score >= 75 ? "wink" : "happy";
   if (m === "驚訝") return "surprised";
   if (m === "思考" || m === "冷淡") return "think";
   return "normal";

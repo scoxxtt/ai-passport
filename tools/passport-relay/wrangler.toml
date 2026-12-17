@@ -2,6 +2,8 @@ name = "passport-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
+# 部署時保留 Cloudflare 後台設的文字變數（例如 ROMANCE_SCRIPT），不然每次部署都會被清掉
+keep_vars = true
 
 # 常開對話入口（/ws）用的 Durable Object：免費方案也能讓一條連線一直開著
 [[durable_objects.bindings]]
