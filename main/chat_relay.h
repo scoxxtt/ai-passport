@@ -25,6 +25,8 @@ typedef struct {
     void (*on_mood)(const char *m);  // 伺服器送來的表情與好感度 "<表情>,<分數>,<保底>,<劇情模式>"，可為 NULL
     bool aff_reset;                  // 使用者在設定裡重設了好感度：這一輪請伺服器歸零
     bool speak_off;                  // 設定「語音」關掉：請伺服器只回文字、不合成語音
+    int battery;                     // 電量 %（-1 = 不知道），伺服器用來讓她說「有點累」
+    bool charging;                   // 插著充電線
     int story;                       // 剛在設定裡切了劇情模式：0/1 告訴伺服器；-1 = 沒切（照伺服器記的）
     const uint8_t *test_clip;        // 自動測試：用這段預錄的聲音（16kHz μ-law）代替麥克風，放完就當放開按鍵；平常是 NULL
     size_t test_clip_len;

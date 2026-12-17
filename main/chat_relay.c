@@ -923,7 +923,7 @@ static esp_err_t ws_send(ws_transport_opcodes_t op, void *data, int len)
 
 static esp_err_t ws_send_text(const char *fmt, ...)
 {
-    char m[200];
+    char m[256];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(m, sizeof(m), fmt, ap);
@@ -946,10 +946,11 @@ static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
     char v[48], p[16], r[16];
     // vo：語音開關（0 = 只要文字）；sm：剛切的劇情模式（-1 = 沒切）
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d}",
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
                         json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0,
-                        io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1);
+                        io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1,
+                        io->battery, io->charging ? 1 : 0);
 }
 
 // 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）

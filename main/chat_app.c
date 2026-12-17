@@ -45,7 +45,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.50"
+#define FW_VERSION        "0.0.51"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -103,6 +103,7 @@ static int s_volume = 70;
 static SemaphoreHandle_t s_audio_lock;     // 音訊晶片休眠／喚醒／音量要排隊
 static bool s_audio_asleep;
 static int64_t s_audio_used_us;
+static volatile int s_bat_now = -1;       // 最新電量 %（送給伺服器）
 static volatile bool s_charging;           // 電池電壓在上升（插著充電線）
 static volatile bool s_manual_off;         // 使用者自己按掉螢幕（插著線也不自動點亮）
 
@@ -518,6 +519,8 @@ static esp_err_t talk_once(bool tap)
         .aff_reset = s_aff_rst,
         .speak_off = !settings_speak(),
         .story = s_story_pending ? settings_get(SET_STORY) : -1,
+        .battery = s_bat_now,
+        .charging = s_charging,
         .error = err,
         .error_cap = sizeof(err),
         .test_clip = s_test_clip >= 0 ? s_test_q[s_test_clip][0] : NULL,
@@ -827,6 +830,7 @@ static void battery_task(void *arg)
             s_battery_soc = soc;
         }
         s_charging = charging;
+        s_bat_now = s_battery_soc;
         chat_ui_set_battery(s_battery_soc, charging);
         vTaskDelay(pdMS_TO_TICKS(BATT_POLL_MS));
     }

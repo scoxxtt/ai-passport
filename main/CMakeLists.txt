@@ -13,6 +13,7 @@ idf_component_register(
          "../assets/avatar/avatar_wink.c"
          "../assets/avatar/avatar_mood.c"
          "../assets/avatar/avatar_hearts.c"
+         "../assets/avatar/avatar_glasses.c"
     INCLUDE_DIRS "."
     EMBED_FILES "../assets/test/q01.ulaw" "../assets/test/q02.ulaw" "../assets/test/q03.ulaw" "../assets/test/q04.ulaw" "../assets/test/q05.ulaw" "../assets/test/q06.ulaw" "../assets/test/q07.ulaw" "../assets/test/q08.ulaw" "../assets/test/q09.ulaw" "../assets/test/q10.ulaw"
     REQUIRES bsp esp_event esp_netif esp_wifi nvs_flash esp_http_client esp_http_server tcp_transport

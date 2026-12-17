@@ -18,6 +18,7 @@
 #include "lvgl.h"
 #include <stdio.h>
 #include "esp_log.h"
+#include "esp_random.h"
 #include <string.h>
 
 static const char *TAG = "chat_ui";
@@ -47,6 +48,10 @@ extern const lv_image_dsc_t *const avatar_mood_mouth[];
 extern const int avatar_mood_eyes_xy[][2];
 extern const int avatar_mood_mouth_xy[][2];
 extern const int avatar_mood_count;
+// 眼鏡（tools/avatar/make_glasses.py）：[款式][0 正面, 1..4 = 晃頭 -6°, -3°, +3°, +6°]
+extern const lv_image_dsc_t *const avatar_glasses[][5];
+extern const int avatar_glasses_xy[][5][2];
+extern const int avatar_glasses_count;
 // 好感度愛心（見 tools/avatar/make_hearts.py）
 LV_IMAGE_DECLARE(avatar_heart_lock);
 extern const lv_image_dsc_t *const avatar_heart_part[];   // [0] 空心 … [8] 整顆淡粉
@@ -252,6 +257,10 @@ typedef struct { int8_t frame; uint8_t ticks; } sway_step_t;
 static const sway_step_t *s_sway;  // 正在做的待機動作（NULL = 沒在做）
 static lv_obj_t *s_head;           // 待機動作的頭部圖（疊在人物上面）
 static lv_obj_t *s_wink;           // 疊在頭部圖上的單眼眨眼小圖
+static lv_obj_t *s_glasses;        // 眼鏡（疊在最上層，眨眼、表情都在它下面）
+static int s_glasses_style = -1;   // 0 = 不戴，1 = 金框，2 = 黑框；-1 = 還沒抽
+static int s_face_frame = -1;      // 現在人物顯示哪一格（sway_show 的 frame，-1 = 基本圖）
+static lv_timer_t *s_glasses_timer;
 static lv_timer_t *s_face_timer;
 static volatile int s_level;      // 播放中的音量 0～100（播放 task 寫，畫面 timer 讀）
 static int s_blink_left;          // 還要閉眼幾格
@@ -349,7 +358,7 @@ static lv_obj_t *detach_screen(void)
     s_scr = NULL;
     for (int i = 0; i < GLITCH_BARS; i++) s_glitch[i] = NULL;
     s_wifi = s_volume = s_battery = s_face = s_eyes = s_mouth = s_status = s_answer = s_card = NULL;
-    s_glyph = s_cursor = s_scan = s_dlg = s_head = s_wink = NULL;
+    s_glyph = s_cursor = s_scan = s_dlg = s_head = s_wink = s_glasses = NULL;
     s_mood_eyes = s_mood_mouth = NULL;
     for (int i = 0; i < HEARTS; i++) s_heart[i] = NULL;
     s_egg_fx = s_egg_bar = NULL;
@@ -508,8 +517,34 @@ static int s_sway_step;
 static int s_sway_left;           // 這一步還要停幾格
 static int s_sway_wait = 40;      // 距離下次動作幾格
 
+// 眼鏡跟著現在這一格：正面、晃頭用對應的那塊；轉頭、彩蛋沒有眼鏡圖就先收起來
+static void glasses_place(void)
+{
+    if (!s_glasses) return;
+    int st = s_glasses_style, f = s_face_frame, k = -1;
+    if (st > 0 && st <= avatar_glasses_count) {
+        if (f < 0 || (f >= 12 && f < 20)) k = 0;   // 基本圖、噘嘴、吹泡泡、眨單眼：臉在原位
+        else if (f < 5) k = f;                     // 瞇眼笑、晃頭
+    }
+    if (k < 0) { lv_obj_add_flag(s_glasses, LV_OBJ_FLAG_HIDDEN); return; }
+    lv_image_set_src(s_glasses, avatar_glasses[st - 1][k]);
+    lv_obj_set_pos(s_glasses, avatar_glasses_xy[st - 1][k][0], avatar_glasses_xy[st - 1][k][1]);
+    lv_obj_remove_flag(s_glasses, LV_OBJ_FLAG_HIDDEN);
+}
+
+// 每過 10～30 分鐘隨機換一次：不戴 / 金框 / 黑框（換成另外兩種之一）
+static void glasses_tick(lv_timer_t *t)
+{
+    int n = avatar_glasses_count + 1;
+    if (s_glasses_style < 0) s_glasses_style = (int)(esp_random() % n);
+    else s_glasses_style = (s_glasses_style + 1 + (int)(esp_random() % (n - 1))) % n;
+    lv_timer_set_period(t, (10 + esp_random() % 21) * 60 * 1000);
+    glasses_place();
+}
+
 static void sway_show(int frame)
 {
+    s_face_frame = frame;
     bool egg = frame >= 20 && frame - 20 < avatar_egg_count;   // 20 以上：使用者的彩蛋圖（整張）
     bool full = (frame >= 0 && frame < 10) || egg;
     bool wink = frame == 19 && s_wink;
@@ -528,6 +563,7 @@ static void sway_show(int frame)
     } else if (s_head) {
         lv_obj_add_flag(s_head, LV_OBJ_FLAG_HIDDEN);
     }
+    glasses_place();
     if (full || head) {
         lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
@@ -618,7 +654,10 @@ static bool sway_tick(void)
         const sway_step_t *pick[3];
         int n = 0;
         if (avatar_idle_count >= 5) pick[n++] = SWAY_TILT;
-        if (avatar_head_count >= 6) { pick[n++] = SWAY_LOOK; pick[n++] = SWAY_BUBBLE; }
+        if (avatar_head_count >= 6) {
+            if (s_glasses_style <= 0) pick[n++] = SWAY_LOOK;   // 轉頭沒有眼鏡圖：戴眼鏡時不轉頭
+            pick[n++] = SWAY_BUBBLE;
+        }
         if (n == 0) { s_sway_wait = 1000; return false; }
         s_sway = pick[lv_rand(0, n - 1)];
         s_sway_step = 0;
@@ -1133,6 +1172,14 @@ void chat_ui_show_main(void)
             lv_obj_add_flag(s_wink, LV_OBJ_FLAG_HIDDEN);
         }
     }
+    s_glasses = lv_image_create(face);   // 最後建立 = 疊在最上面
+    lv_obj_add_flag(s_glasses, LV_OBJ_FLAG_HIDDEN);
+    s_face_frame = -1;
+    if (!s_glasses_timer && avatar_glasses_count > 0) {
+        s_glasses_timer = lv_timer_create(glasses_tick, 1000, NULL);
+        glasses_tick(s_glasses_timer);   // 開機先抽一次
+    }
+    glasses_place();
     if (avatar_egg_count > 0 && avatar_egg_fx) {   // 彩蛋掃描線：每 12px 一條很淡的青線＋一條往下掃的亮線，平常藏著
         s_egg_fx = lv_obj_create(s_scr);
         lv_obj_remove_style_all(s_egg_fx);
