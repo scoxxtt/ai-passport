@@ -63,7 +63,7 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { webPage } from "./web.js";
 
-const VERSION = "v19";
+const VERSION = "v20";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -465,6 +465,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     return frame("A", d);
   }, cancelled);
   let said = 0;
+  let svcFail = false;   // 這一輪 Groq、Gemini 都沒回應（額度用完或太忙）
   let tag = null, moodSent = false, affDone = false;
   let st = null, stBefore = "", route = null, sTag = null, sMood = null;
   const sendMood = async (real) => {
@@ -506,7 +507,8 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     if (first) await sendMood(remember);
     if (TEST) {   // 測試：螢幕不顯示她的回答，也不念
       if (first) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
-      if (first && env.DEV_INFO === "1") await frame("I", enc.encode(`${VERSION} stt=- chat=${trace.chat || "-"} first_sentence=${trace.first}ms`));
+      if (first && env.DEV_INFO === "1") await frame("I", enc.encode(`${VERSION} stt=- chat=${trace.chat || "-"} first_sentence=${trace.first}ms` +
+        (trace.err ? ` err=${trace.err}` : "")));
       return;
     }
     await frame("T", enc.encode(sentence));
@@ -652,6 +654,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   } catch (e) {
     if (!cancelled()) {
       console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      svcFail = true;
       if (said === 0) await say("AI 沒有回應：" + shortErr(e), false);
     }
   }
@@ -673,8 +676,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     const j = testJudge(TEST.item, sTag ? sTag.verdict : "", st ? st.mode : -1, answer.replace(STORY_TAG_STRIP, ""));
     TEST.result = j;
     if (!said) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
-    await frame("T", enc.encode(`：${j.ok ? "對" : "錯"}，模式${j.modeOk ? "對" : "錯"}`));
-    await frame("I", enc.encode(`story r=${TEST.round} n=${TEST.line + 1}/${TEST.total} ok=${j.ok ? 1 : 0} mode=${j.modeOk ? 1 : 0} ms=${trace.first || 0} d=${j.d}`));
+    // 服務沒回應（額度、太忙）不是劇情答錯：標成「忙」，不算分（ok=2）
+    await frame("T", enc.encode(svcFail ? "：服務忙，這題不算" : `：${j.ok ? "對" : "錯"}，模式${j.modeOk ? "對" : "錯"}`));
+    await frame("I", enc.encode(`story r=${TEST.round} n=${TEST.line + 1}/${TEST.total} ok=${svcFail ? 2 : j.ok ? 1 : 0} mode=${j.modeOk ? 1 : 0} ms=${trace.first || 0} d=${j.d}`));
   }
   if (env.DEV_INFO === "1") {
     const info = `${VERSION} end first_audio=${firstAudio}ms total=${Date.now() - t0}ms tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}` +

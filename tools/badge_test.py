@@ -303,7 +303,7 @@ def story_table(lines):
     for l in lines:
         m = re.search(r"dev: relay story r=(\d+) n=(\d+)/(\d+) ok=(\d) mode=(\d) ms=(\d+)", l)
         if m:
-            cur = [int(m.group(1)), int(m.group(2)), m.group(4) == "1", m.group(5) == "1", int(m.group(6)), None, None]
+            cur = [int(m.group(1)), int(m.group(2)), {"1": True, "2": None}.get(m.group(4), False), m.group(5) == "1", int(m.group(6)), None, None]
             rows.append(cur)
             continue
         m = re.search(r"ppt: TEST \d+/\d+ q=\d+ \S+ \d+ ms free=(\d+) largest=\d+ min=(\d+)", l)
@@ -315,11 +315,14 @@ def story_table(lines):
     print("\n----- 劇情模式逐題結果 -----")
     print("  輪  題    回答   模式   開始講(秒)  剩下記憶體  最低記憶體")
     for r, n, ok, mok, ms, free, mn in rows:
-        print(f"  {r:>2}  {n:>2}    {'對' if ok else '錯'}     {'對' if mok else '錯'}    {ms / 1000:>7.1f}   {free if free is not None else '-':>9}  {mn if mn is not None else '-':>9}")
-    ok = sum(1 for x in rows if x[2])
-    mok = sum(1 for x in rows if x[3])
-    fs = [x[4] for x in rows if x[4]]
-    print(f"  總分：回答對 {ok}/{len(rows)}，模式切換對 {mok}/{len(rows)}"
+        print(f"  {r:>2}  {n:>2}    {'忙' if ok is None else '對' if ok else '錯'}     {'-' if ok is None else '對' if mok else '錯'}    {ms / 1000:>7.1f}   {free if free is not None else '-':>9}  {mn if mn is not None else '-':>9}")
+    busy = sum(1 for x in rows if x[2] is None)
+    scored = [x for x in rows if x[2] is not None]
+    ok = sum(1 for x in scored if x[2])
+    mok = sum(1 for x in scored if x[3])
+    fs = [x[4] for x in scored if x[4]]
+    print(f"  總分：回答對 {ok}/{len(scored)}，模式切換對 {mok}/{len(scored)}"
+          + (f"，服務忙不算分 {busy} 題" if busy else "")
           + (f"，平均 {sum(fs) / len(fs) / 1000:.1f} 秒開始講（最慢 {max(fs) / 1000:.1f} 秒）" if fs else ""))
     print("  （題目和她的回答不顯示；要細看就把這個紀錄檔傳給 Claude）")
 
