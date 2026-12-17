@@ -109,6 +109,7 @@ export function storyRoute(s, heard, score, sm) {
       note = "葬剛說要結束謎題。用一句話照你的個性收尾，不要再提謎題的內容；如果他同時問了別的問題就照常回答。";
     } else if (NEXT_RE.test(h)) {
       s.q = pickQuest(s, score, false) || s.q; s.fresh = true;
+      note = "葬剛說要換一題，已經幫你換好了：這不是一般問題，標籤用 [提示]，直接說出這一題的湯面，不要自己編別的題目。";
     } else if (MAIN_RE.test(h)) {
       const m = mainNext(s);
       if (m && mainOpen(m, score)) { s.q = m.id; s.fresh = true; }
@@ -125,6 +126,7 @@ export function storyRoute(s, heard, score, sm) {
   } else if (s.q && NEXT_RE.test(h)) {   // 剛剛離開了謎題，又說「換一題」：回到謎題，換下一題
     s.mode = 1; s.ask = null;
     s.q = pickQuest(s, score, false) || s.q; s.fresh = true;
+    note = "葬剛說要換一題，已經幫你換好了：這不是一般問題，標籤用 [提示]，直接說出這一題的湯面，不要自己編別的題目。";
   } else if (START_RE.test(h)) {
     s.mode = 1; s.ask = null;
     if (!s.q) { s.q = pickQuest(s, score); s.fresh = true; }
@@ -166,6 +168,7 @@ function storyPrompt(s, tentative, note) {
     `關鍵線索（秘密）：${q.clues.map((c, i) => `${i + 1}. ${c}`).join(" ")}\n` +
     (got.length ? `葬已經問出來的線索：${got.join("、")}。\n` : "") +
     "規則：葬會問是非題或直接猜答案。是非題只能用「是」「不是」「不重要」回答，後面最多再加一句很短、照你個性的反應，不能多給資訊。\n" +
+    "他猜的人、事、原因跟湯底不一樣（例如猜錯了是誰），要答 [不是]；[不重要] 只用在跟湯底完全沒關係的細節。\n" +
     "回答的最前面一定要加一個標籤（不會被念出來）：[是]、[不是] 或 [不重要]。如果他這一問剛好問出某個關鍵線索，就把線索編號加在標籤裡，例如 [是#2]。\n" +
     "如果他猜出了湯底的核心（大致正確就算），標籤用 [猜中]，然後用兩三句把真相講完整。\n" +
     "如果他要你重講題目、或卡住要提示，標籤用 [提示]，重講一次湯面，最多再給一個很模糊的方向，不能說出線索。\n" +

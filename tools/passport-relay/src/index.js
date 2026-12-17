@@ -63,7 +63,7 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { webPage } from "./web.js";
 
-const VERSION = "v17";
+const VERSION = "v18";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
