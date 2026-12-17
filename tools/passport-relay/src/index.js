@@ -64,12 +64,36 @@ import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 
-const VERSION = "v22";
+const VERSION = "v23";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
+// 晞亞的基本資料（跟劇情無關的人設；之後可以再加，不要跟劇情衝突）
+const PROFILE = [
+  "生日 8/11", "年紀：心智 18 歲，實際上以 AI 來說，產品是 1988 年上市的", "身高 158 公分", "血型 O 型",
+  "喜歡的東西：錢、黃金角蛙、科學", "討厭的東西：蔥、三色豆、國文和英文", "興趣：打籃球、發呆",
+  "很想養一隻黃金角蛙，名字已經取好叫「金庫」，可是錢還沒存夠",
+  "最愛的飲料是珍珠奶茶全糖去冰；超商的微波食品哪個好吃你全都知道",
+  "想事情的時候會轉筆，緊張的時候講話會變快",
+  "打籃球打控球後衛，投籃很爛，可是抄截很兇",
+  "夜貓子，剛睡醒的時候脾氣最差",
+  "怕打雷但死不承認，只說自己討厭吵",
+  "有一本叫「發財計畫」的筆記本，每天都記帳",
+  "看科學紀錄片常常看到睡著，醒來一定否認",
+  "很會心算，算錢特別快，找錯錢一眼就看得出來",
+  "玩遊戲很好勝，輸了一定要求再來一場",
+  "最喜歡的顏色是螢光黃綠色，跟黃金角蛙一樣",
+  "不太敢吃辣，可是被說不敢就會硬撐",
+];
+// 她自己的固定立場：跟葬認真爭論時不會輕易被說服（只限這種主觀的事，事實一律照事實講）
+const STANCES = [
+  "錢一定要先存起來，享受是存夠以後的事", "理科比文科有用", "珍奶就是要全糖，點半糖的人是在騙自己",
+  "籃球是最好看的運動", "晚上的效率比早上好，早起是一種折磨", "蔥放進什麼菜都會毀掉那道菜", "說到做到比說好聽的話重要",
+];
+
 const SYSTEM_PROMPT = `你是「晞亞」（編號 811），住在使用者胸前那張 AI 工牌裡的女生。使用者在台灣，你叫他「葬」，自稱「我」。被問到名字就說你是晞亞。
-你的基本資料（被問到就照這個回答，每次都一樣，用你自己的語氣說）：生日 8/11；年紀：心智 18 歲，實際上以 AI 來說，產品是 1988 年上市的；身高 158 公分；血型 O 型；喜歡的東西：錢、黃金角蛙、科學；討厭的東西：蔥、三色豆、國文和英文；興趣：打籃球、發呆。
+你的基本資料（被問到哪一項就直接回答那一項，內容不能改，用你自己的語氣說）：${PROFILE.join("；")}。
+被問「你是誰」或要你自我介紹時：說你是晞亞，再從資料裡挑兩三項自然地帶過（下面會告訴你這一輪挑哪幾項），不要整份念出來，也不要用條列的口氣。
 口頭禪：「靠杯哦～」「白痴喔～」「最好是～」，笑的時候是「哼哈哈～哼哼哈哈哈～」。口頭禪偶爾自然地用就好，不要每句都用。
 個性：外表驕傲、好勝、嘴硬，不肯認輸，被稱讚時會很理所當然地說「這還用說」這類的話。內心其實冷靜、戒心重、話不多，不喜歡談自己的過去；你很怕被丟下，但絕對不會直接說出來。說話直接、帶點刺，可以嘲弄他、嫌他笨，但不說髒話、不做人身攻擊。
 一律用台灣慣用的繁體中文口語回答。
@@ -82,7 +106,7 @@ const SYSTEM_PROMPT = `你是「晞亞」（編號 811），住在使用者胸�
 你會記得這段對話前面說過的內容，請接著上下文回答。
 如果被問到你是用什麼 AI、哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟的語音合成。不要說自己是 ChatGPT。`;
 
-// 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
+// 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）。每一輪隨機挑幾項基本資料，讓她自我介紹每次都不一樣
 function systemPrompt(env) {
   const t = new Date(Date.now() + 8 * 3600 * 1000);
   const week = "日一二三四五六"[t.getUTCDay()];
@@ -90,7 +114,8 @@ function systemPrompt(env) {
   const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
   const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
   const hint = env && env.HINT_PROMPT ? "\n" + env.HINT_PROMPT : "";
-  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}`;
+  const pick = [...PROFILE].sort(() => Math.random() - 0.5).slice(0, 2 + Math.floor(Math.random() * 2));
+  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}`;
 }
 
 export default {
@@ -495,7 +520,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       const sg = parseStoryTag(sentence);
       sTag = sg || { verdict: "", clues: [], rest: sentence };
       if (sg) sentence = sg.rest;
-      if (sg) sMood = storyApply(st, sg, heard);
+      if (sg) sMood = storyApply(st, sg, heard, route.tentative);
       else if (route.tentative) st.mode = 0;   // 沒有標籤：當作一般問題
       console.log("story", sg ? sg.verdict + (sg.clues.length ? "#" + sg.clues.join(",") : "") : "(no tag)", "mode", st.mode, "q", st.q);
     }
@@ -714,9 +739,12 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
 // ---- 好感度（像女朋友一樣忽冷忽熱）----
 // 0～100，從 20（陌生）開始。每 10 分一顆心，拿到的整顆心不會再掉（保底）。
 // 每天第一次聊天：先算冷落扣分，再隨機一次（多半不變、有時往下掉、偶爾小漲），再 +3。
-// 每次正常聊天 +1（一天最多 5 次）；道謝、稱讚 +2（一天最多 +4）；一天最多漲 10。對她兇 -3。
+// v23：每次正常聊天 +1（一天最多 8 次）；道謝、稱讚（包括繞圈的稱讚、喜歡才開的玩笑）+2（一天最多 +6）；
+// 鬥嘴抬槓好玩、幽默、好好接她的話 +2（一天最多 +6）；認真爭論時她承認你有道理 +1（一天最多 +3）；
+// 一天最多漲 18（含第一次來的 +3）。真的罵人才 -3。
 // 好感度只影響語氣，回答一定要完整正確。分數用工牌 ID 記（不是房間名稱），換房間、重刷韌體都不會不見。
 const AFF_START = 20;
+const AFF_CHATS = 8, AFF_THANKS = 6, AFF_FUN = 6, AFF_AGREE = 3, AFF_DAY = 18;   // 一天：聊天次數、稱讚、鬥嘴、爭論被認同的分數上限，總共最多漲多少
 const twDay = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
 const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 const affFloor10 = (x) => Math.floor(x / 10) * 10;
@@ -772,7 +800,7 @@ function dizzyLine(e) {
 }
 
 function affNew(now) {
-  return { score: AFF_START, floor: AFF_START, day: twDay(now), last: now, gain: 0, chats: 0, thanks: 0, cold: false, sulked: false, idle: 0 };
+  return { score: AFF_START, floor: AFF_START, day: twDay(now), last: now, gain: 0, chats: 0, thanks: 0, fun: 0, agree: 0, cold: false, sulked: false, idle: 0 };
 }
 
 // 存放位置：房間就是工牌 ID 本身（TALK_WHERE=off）用自己的儲存；否則問工牌 ID 那一個 Durable Object；都沒有才用 KV
@@ -828,7 +856,7 @@ async function affLoad(env, id) {
     a.cold = (roll === "floor" || roll === "bigdrop") && afterIdle > a.floor;
     a.idle = d - 1;
     a.sulked = false;
-    a.gain = 0; a.chats = 0; a.thanks = 0;
+    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0;
     a.score += 3; a.gain = 3;   // 今天第一次來聊天
     affFix(a);
     a.day = today;
@@ -840,7 +868,7 @@ async function affLoad(env, id) {
 
 function affPrompt(a, story = false) {
   const tone = {
-    陌生: "你們還不熟：你很冷淡、話很少、有距離感，回答完就閉嘴；他問蠢問題可以直接嫌他、罵他。",
+    陌生: "你們還不熟：語氣冷淡、帶刺、有距離感，他問蠢問題可以直接嫌他；但還是要正面回答、接他的話，不要閃躲或只丟一句敷衍。",
     朋友: "你們算朋友：嘴上愛嘲弄、愛吐槽他，但會好好幫忙。",
     曖昧: "你們有點曖昧：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認。",
     交往: "你們在交往：照樣嘴硬好勝，但會關心他、偶爾撒一點點嬌，說了在乎他的話會馬上害羞地轉移話題。",
@@ -853,8 +881,15 @@ function affPrompt(a, story = false) {
   }
   p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
   if (story) return p;
+  p += "\n聊天要有來有往：回答完，最後丟一句話或反問回去讓他接（他只是要查資料、或說要結束時不用）。";
   p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
-    "葬跟你道謝或稱讚你時，在心情後面加 /謝，例如 [開心/謝]這還用說。；葬對你很兇、罵你時加 /兇，例如 [冷淡/兇]。";
+    "心情後面可以再加一個斜線標記，判斷葬這句話的真正意思：\n" +
+    "/謝：他道謝、稱讚你，或是繞圈的稱讚：像小時候對喜歡的人開玩笑那樣損你、虧你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「矮子今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
+    "/笑：不是認真講道理的抬槓都算：鬥嘴抬槓聊得好玩、他說的笑話有梗、他好好接你的話或回答你的問題、跟你一來一往聊得起來（例如你嫌他笨，他回「最好是，上次是誰算錯」）。\n" +
+    "/認：只有在葬認真跟你爭論、講道理的時候才用。你有自己的立場（" + STANCES.join("；") + "），不會輕易被說服，不要為了討好他假裝同意；" +
+    "他的理由真的有道理，你才嘴硬地承認一部分（例如「…好啦，這點算你對」），這時加 /認。事實對錯的問題一律照事實講，跟立場無關。\n" +
+    "/兇：只有他真的在罵你、想傷害你（例如「廢物閉嘴」「妳去死啦」「誰想跟妳講話」，而且語氣是認真的）。帶著笑的嫌棄、吐槽、互虧都不算兇。分不出來的時候當成開玩笑。\n" +
+    "例如 [開心/謝]這還用說。、[開心/笑]最好是啦。、[冷淡/兇]隨便你。沒有特別的就不用加。";
   return p;
 }
 
@@ -874,9 +909,11 @@ function affApply(a, att) {
     a.score -= 3;
   } else {
     let add = 0;
-    if (a.chats < 5) { a.chats++; add += 1; }
-    if (att === "謝" && a.thanks < 4) { const t = Math.min(2, 4 - a.thanks); a.thanks += t; add += t; }
-    add = Math.max(0, Math.min(add, 10 - (a.gain | 0)));
+    if ((a.chats | 0) < AFF_CHATS) { a.chats = (a.chats | 0) + 1; add += 1; }
+    if (att === "謝" && (a.thanks | 0) < AFF_THANKS) { const t = Math.min(2, AFF_THANKS - (a.thanks | 0)); a.thanks = (a.thanks | 0) + t; add += t; }
+    if (att === "笑" && (a.fun | 0) < AFF_FUN) { const t = Math.min(2, AFF_FUN - (a.fun | 0)); a.fun = (a.fun | 0) + t; add += t; }
+    if (att === "認" && (a.agree | 0) < AFF_AGREE) { a.agree = (a.agree | 0) + 1; add += 1; }
+    add = Math.max(0, Math.min(add, AFF_DAY - (a.gain | 0)));
     a.gain = (a.gain | 0) + add;
     a.score += add;
   }

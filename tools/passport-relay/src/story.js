@@ -40,6 +40,7 @@ export function stFix(s) {
     solved: Array.isArray(s.solved) ? s.solved.filter((x) => questById(x)) : [],
     clues: s.clues && typeof s.clues === "object" ? s.clues : {},
     ask: typeof s.ask === "string" ? s.ask.slice(0, 120) : null,
+    miss: Math.max(0, Math.min(99, s.miss | 0)),
   };
 }
 
@@ -142,6 +143,7 @@ export function storyRoute(s, heard, score, sm) {
     s.ask = null;
   }
   if (s.mode === 1 && !s.q) { s.q = pickQuest(s, score); s.fresh = !!s.q; }   // 上一題剛解開：換下一題
+  if (s.fresh) s.miss = 0;   // 新的一題：重新算沒問到線索的次數
   if (s.mode !== 1) return { story: false, prompt: normalPrompt() + (note ? "\n" + note : ""), search: true };
   if (!s.q) {
     s.mode = 0;
@@ -167,15 +169,19 @@ function storyPrompt(s, tentative, note) {
     `湯底（秘密，只有你知道，絕對不能直接說出來、也不能暗示答案）：${q.truth}\n` +
     `關鍵線索（秘密）：${q.clues.map((c, i) => `${i + 1}. ${c}`).join(" ")}\n` +
     (got.length ? `葬已經問出來的線索：${got.join("、")}。\n` : "") +
-    "規則：葬會問是非題或直接猜答案。是非題只能用「是」「不是」「不重要」回答，後面最多再加一句很短、照你個性的反應，不能多給資訊。\n" +
+    "規則：葬會問是非題或直接猜答案。是非題用「是」「不是」「不重要」回答，一定要講白話，讓他聽得懂你在回答哪一件事，不准用比喻、繞口令或打啞謎。\n" +
+    "他問到的事是對的，但不是關鍵線索：答 [是]，用一句白話確認他問的那件事（例如他問「是實驗嗎」，就說「對，跟實驗有關。」），不要多給資訊。\n" +
     "他猜的人、事、原因跟湯底不一樣（例如猜錯了是誰），要答 [不是]；[不重要] 只用在跟湯底完全沒關係的細節。\n" +
-    "回答的最前面一定要加一個標籤（不會被念出來）：[是]、[不是] 或 [不重要]。如果他這一問剛好問出某個關鍵線索，就把線索編號加在標籤裡，例如 [是#2]。\n" +
+    "回答的最前面一定要加一個標籤（不會被念出來）：[是]、[不是] 或 [不重要]。如果他這一問剛好問出某個關鍵線索，就把線索編號加在標籤裡，例如 [是#2]，" +
+    `然後用一句白話把那個線索的意思說清楚（可以說線索本身，但不能說出湯底），再說他現在找到幾個線索（${q.clues.length} 個裡面的第幾個）。\n` +
     "如果他猜出了湯底的核心（大致正確就算），標籤用 [猜中]，然後用兩三句把真相講完整。\n" +
-    "如果他要你重講題目、或卡住要提示，標籤用 [提示]，重講一次湯面，最多再給一個很模糊的方向，不能說出線索。\n" +
-    "如果他說的話跟這個謎題完全無關，是在問現實世界現在的事（例如今天的天氣、時事、知識、要你幫忙查東西），標籤用 [離開]，然後照平常的方式正常回答他的問題。\n" +
+    "如果他要你重講題目、或卡住要提示，標籤用 [提示]，用白話重講一次湯面，再給一個具體的方向：告訴他可以往哪一類的事去問（例如「你可以問問看那個人當時在哪裡」），不能直接說出線索。\n" +
+    "如果他說的話跟這個謎題完全無關，是在問現實世界現在的事（例如今天的天氣、時事、知識、要你幫忙查東西），標籤用 [離開]，然後照平常的方式正常回答他的問題；你們還在玩謎題，回答完可以用半句話把他拉回來。\n" +
     "問你的基本資料（名字、生日、年紀、身高、血型、喜歡和討厭的東西、興趣）不算謎題：標籤用 [離開]，照平常的方式回答。\n" +
+    "只有葬說「結束」才會結束謎題，你自己不能結束。\n" +
     "注意：問題裡出現天氣、時間、地點、家人等字眼，如果問的是謎題故事裡發生的事（例如「那天」「當時」「停電的時候」「你小時候」「你爸爸／媽媽」），那就是在問謎題，一律照是非題回答；跟湯底沒關係就標 [不重要]，不要標 [離開]。\n";
-  if (s.fresh) p += "這是這一題的開頭，葬還沒聽過湯面：標籤用 [提示]，先用一兩句說出湯面，請他開始問。如果他的話本身就是一個是非題，說完湯面再順便回答。\n";
+  if (s.fresh) p += "這是這一題的開頭，葬還沒聽過湯面：標籤用 [提示]，用白話把湯面完整說出來（發生了什麼怪事），最後一句清楚說出要他猜什麼，再提醒他用是非題問你。如果他的話本身就是一個是非題，說完湯面再順便回答。\n";
+  else if ((s.miss | 0) >= 4 && !tentative) p += `葬已經連續 ${s.miss} 次沒問到新的線索：照規則回答完這一問之後，再主動給一個小提示，用一句白話告訴他可以往哪一類的事去問（指向一個他還沒找到的線索），但不能直接說出線索。\n`;
   if (tentative) {
     p += "注意：葬剛剛提到你或你的事，但不一定是想玩謎題。如果他明顯在問一般的事（例如只是叫你的名字再問天氣、時事、要你幫忙），標籤用 [離開] 照常回答；" +
       "如果他問的是你的家人、你的過去，或這一題故事裡的人和事，就不是一般問題，照上面的規則回答；" +
@@ -197,17 +203,25 @@ export function parseStoryTag(sentence) {
 export const STORY_TAG_STRIP = /[\[［](是|不是|不重要|猜中|提示|離開|確認)([#＃][\d,，、 #＃]*)?[\]］]/g;
 
 // 回答的第一句解析出標籤之後：更新進度。回傳表情代碼
-export function storyApply(s, tag, heard) {
+// v23：已經在玩謎題時，[離開] 只代表這一句是一般問題，照常回答但不離開；只有「結束」或設定開關才會離開。
+// 只有剛剛因為提到晞亞而「試著」進來的那一輪（tentative），[離開]／[確認] 才會回到一般模式。
+export function storyApply(s, tag, heard, tentative = false) {
   if (!tag || s.mode !== 1) return null;
   const q = questById(s.q);
-  if (tag.verdict === "離開") { s.mode = 0; return null; }
-  if (tag.verdict === "確認") { s.mode = 0; s.ask = String(heard || "").slice(0, 120); return "think"; }
+  if (tag.verdict === "離開") { if (tentative) s.mode = 0; return null; }
+  if (tag.verdict === "確認") { if (tentative) { s.mode = 0; s.ask = String(heard || "").slice(0, 120); } return "think"; }
   s.fresh = false;
+  let hit = false;
   if (q && tag.clues.length) {
     const have = new Set(s.clues[q.id] || []);
+    const n0 = have.size;
     for (const n of tag.clues) if (n >= 1 && n <= q.clues.length) have.add(n - 1);
     s.clues[q.id] = [...have].sort((a, b) => a - b);
+    hit = have.size > n0;
   }
+  // 連續沒問到新線索的次數：太多次就讓她主動給個方向（說了提示就歸零）
+  if (hit || tag.verdict === "提示" || tag.verdict === "猜中") s.miss = 0;
+  else if (tag.verdict === "是" || tag.verdict === "不是" || tag.verdict === "不重要") s.miss = (s.miss | 0) + 1;
   if (tag.verdict === "猜中" && q) {
     if (!s.solved.includes(q.id)) s.solved.push(q.id);
     s.clues[q.id] = q.clues.map((_, i) => i);
