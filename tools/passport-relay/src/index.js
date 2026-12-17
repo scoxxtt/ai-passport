@@ -741,14 +741,14 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
 // 每天第一次聊天：先算冷落扣分，再隨機一次（多半不變、有時往下掉、偶爾小漲），再 +3。
 // v23：每次正常聊天 +1（一天最多 8 次）；道謝、稱讚（包括繞圈的稱讚、喜歡才開的玩笑）+2（一天最多 +6）；
 // 鬥嘴抬槓好玩、幽默、好好接她的話 +2（一天最多 +6）；認真爭論時她承認你有道理 +1（一天最多 +3）；
-// 一天最多漲 18（含第一次來的 +3）。真的罵人才 -3。
+// 一天最多漲 18（含第一次來的 +3）；80 分以上加分減半、一天最多再漲 6。真的罵人才 -3。
 // 好感度只影響語氣，回答一定要完整正確。分數用工牌 ID 記（不是房間名稱），換房間、重刷韌體都不會不見。
 const AFF_START = 20;
 const AFF_CHATS = 8, AFF_THANKS = 6, AFF_FUN = 6, AFF_AGREE = 3, AFF_DAY = 18;   // 一天：聊天次數、稱讚、鬥嘴、爭論被認同的分數上限，總共最多漲多少
 const twDay = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
 const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 const affFloor10 = (x) => Math.floor(x / 10) * 10;
-const affStage = (x) => (x < 25 ? "陌生" : x < 50 ? "朋友" : x < 75 ? "曖昧" : "交往");
+const affStage = (x) => (x < 25 ? "陌生" : x < 50 ? "朋友" : x < 75 ? "好朋友" : "死黨");   // 不走戀愛路線：晞亞心智 18 歲
 const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
 
 function affFix(a) {
@@ -856,7 +856,7 @@ async function affLoad(env, id) {
     a.cold = (roll === "floor" || roll === "bigdrop") && afterIdle > a.floor;
     a.idle = d - 1;
     a.sulked = false;
-    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0;
+    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0; a.hgain = 0;
     a.score += 3; a.gain = 3;   // 今天第一次來聊天
     affFix(a);
     a.day = today;
@@ -870,8 +870,8 @@ function affPrompt(a, story = false) {
   const tone = {
     陌生: "你們還不熟：語氣冷淡、帶刺、有距離感，他問蠢問題可以直接嫌他；但還是要正面回答、接他的話，不要閃躲或只丟一句敷衍。",
     朋友: "你們算朋友：嘴上愛嘲弄、愛吐槽他，但會好好幫忙。",
-    曖昧: "你們有點曖昧：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認。",
-    交往: "你們在交往：照樣嘴硬好勝，但會關心他、偶爾撒一點點嬌，說了在乎他的話會馬上害羞地轉移話題。",
+    好朋友: "你們是好朋友：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認，也比較願意聊自己的小事。",
+    死黨: "你們是死黨：照樣嘴硬好勝，但很信任他、會護著他，吐槽變得比較溫和，會主動跟他分享自己的事。你們之間是朋友，不談戀愛、不說曖昧或親密的話。",
   }[affStage(a.score)];
   let p = `【好感度】你對葬的好感度是 ${a.score}/100。${tone}`;
   if (a.cold) p += "今天你心情很差：更冷、更兇、話更少，有點愛理不理。";
@@ -881,10 +881,11 @@ function affPrompt(a, story = false) {
   }
   p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
   if (story) return p;
-  p += "\n聊天要有來有往：回答完，最後丟一句話或反問回去讓他接（他只是要查資料、或說要結束時不用）。";
+  p += "\n聊天要有來有往：回答完，最後用一句話接住他：注意他話裡透露的狀況或心情（例如很晚還沒睡、在加班、很累、心情好），給一句關心或回饋，或反問一句讓他接。" +
+    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和。一句就好，整個回答還是要在字數限制內；他說要結束時不用。";
   p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
     "心情後面可以再加一個斜線標記，判斷葬這句話的真正意思：\n" +
-    "/謝：他道謝、稱讚你，或是繞圈的稱讚：像小時候對喜歡的人開玩笑那樣損你、虧你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「矮子今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
+    "/謝：他道謝、稱讚你，或是繞圈的稱讚：像很熟的朋友互虧那樣，嘴上損你其實是在誇你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「矮子今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
     "/笑：不是認真講道理的抬槓都算：鬥嘴抬槓聊得好玩、他說的笑話有梗、他好好接你的話或回答你的問題、跟你一來一往聊得起來（例如你嫌他笨，他回「最好是，上次是誰算錯」）。\n" +
     "/認：只有在葬認真跟你爭論、講道理的時候才用。你有自己的立場（" + STANCES.join("；") + "），不會輕易被說服，不要為了討好他假裝同意；" +
     "他的理由真的有道理，你才嘴硬地承認一部分（例如「…好啦，這點算你對」），這時加 /認。事實對錯的問題一律照事實講，跟立場無關。\n" +
@@ -913,7 +914,10 @@ function affApply(a, att) {
     if (att === "謝" && (a.thanks | 0) < AFF_THANKS) { const t = Math.min(2, AFF_THANKS - (a.thanks | 0)); a.thanks = (a.thanks | 0) + t; add += t; }
     if (att === "笑" && (a.fun | 0) < AFF_FUN) { const t = Math.min(2, AFF_FUN - (a.fun | 0)); a.fun = (a.fun | 0) + t; add += t; }
     if (att === "認" && (a.agree | 0) < AFF_AGREE) { a.agree = (a.agree | 0) + 1; add += 1; }
+    const high = a.score >= 80;   // 80 分以上變難：加分減半，這段一天最多漲 6
+    if (high) add = Math.min(Math.floor(add / 2), 6 - (a.hgain | 0));
     add = Math.max(0, Math.min(add, AFF_DAY - (a.gain | 0)));
+    if (high) a.hgain = (a.hgain | 0) + add;
     a.gain = (a.gain | 0) + add;
     a.score += add;
   }
@@ -925,7 +929,7 @@ function affApply(a, att) {
 
 function moodCode(tag, a) {
   const m = tag ? tag.mood : "";
-  if (m === "開心") return affStage(a.score) === "交往" ? "wink" : "happy";
+  if (m === "開心") return affStage(a.score) === "死黨" ? "wink" : "happy";
   if (m === "驚訝") return "surprised";
   if (m === "思考" || m === "冷淡") return "think";
   return "normal";
