@@ -1,17 +1,2131 @@
+// passport-relay —— AI 工牌的 Gemini 中繼站（Cloudflare Worker）
+//
+// 流程：工牌 POST 錄音(PCM) → Groq Whisper 轉文字（很快）
+//       → Groq 回答（失敗才問 Gemini）
+//       → 微軟 Edge 線上語音（台灣女聲）念成 MP3（失敗就只回文字）→ 把「文字 + 語音」一起回傳給工牌
+//       沒設 GROQ_API_KEY 時退回舊流程：Gemini 直接聽錄音回答。
+//
+// 需要在 Cloudflare 設定的密鑰（Settings → Variables and Secrets，類型選 Secret）：
+//   GEMINI_API_KEY  你在 Google AI Studio 申請的金鑰
+// 一般變數（Settings → Variables and Secrets，類型選 Text）：
+//   DEVICE_IDS      允許使用的工牌 ID（工牌螢幕上會顯示），多台用逗號分隔
+//                   沒列在這裡的裝置一律拒絕，防止別人盜用你的 Gemini 額度
+// 可選（不填就用預設值）：
+//   CHAT_MODEL      預設 gemini-flash-lite-latest（最快的 Flash-Lite，不做深度思考）
+//   TTS_VOICE       預設 zh-TW-HsiaoChenNeural（曉臻）；也可用 zh-TW-HsiaoYuNeural（曉雨）
+//   TTS_RATE        語速，預設 +10%（例如 -10%、+0%、+20%）
+//   TTS_PITCH       音高，預設 +25Hz（聽起來比較年輕；+0Hz 是原本的聲音）
+//   GROQ_API_KEY    （Secret）console.groq.com 的免費金鑰
+//   GROQ_STT_MODEL  預設 whisper-large-v3-turbo
+//   GROQ_MODEL      預設 openai/gpt-oss-20b（最快；要更聰明可改 openai/gpt-oss-120b）
+//   AZURE_SPEECH_KEY    （Secret）微軟 Azure 官方語音的金鑰（Speech 資源的 KEY 1）。
+//   AZURE_SPEECH_REGION （Text）Speech 資源的區域代碼，例如 eastasia、japaneast。
+//                   兩個都有設、而且有綁 MEM，就改用 Azure 官方語音（比較穩）；沒設就照舊用 Edge 語音。
+//                   防扣款：每個月送給 Azure 的字數記在 MEM，到 AZURE_MONTH_CAP（預設 450000，
+//                   免費 F0 方案每月 50 萬字）就自動改回 Edge，下個月再恢復；Azure 回額度或授權錯誤也改回 Edge。
+//                   中文字 Azure 算 2 個字，這裡也照這樣算。
+//   TTS_FORCE_EDGE  設成 1 就一律用 Edge 語音（不用 Azure），方便比較；工牌開發者模式也能單次指定
+//   LAZY_RATE / LAZY_PITCH  慵懶語氣：在工牌設定的語速／音調上再調慢、調低一點，
+//                   預設 -8（%）和 -10（Hz）；設成 0 就關掉。
+//   MEM             （KV 命名空間綁定，可選）用來記住最近幾輪對話，讓 AI 接得上上下文。
+//                   沒綁定就每句都當新對話。對話停 HISTORY_TTL 秒（預設 600）就重新開始。
+//   WEB_SEARCH      預設開啟：讓 Groq 需要時上網搜尋即時資料；設成 0 關閉
+//   GAS_URL         Google Apps Script 網址（tools/passport-relay/gas-proxy.gs）。
+//   GAS_SECRET      （Secret）與 Apps Script 程式第 1 行相同的密碼。
+//                   設定 GAS_URL 後，呼叫 Gemini 會改走 Google 自家主機，避開
+//                   Cloudflare 從香港出口時 Gemini 回「User location is not supported」。
+//                   v10 起會先試直接連 Gemini，被擋才走 Apps Script（設 GEMINI_DIRECT=0 一律走 Apps Script）。
+//   TALK_WHERE      常開連線的房間（Durable Object）放哪裡，預設 wnam（美西：Groq 近、Gemini 不會被擋）；
+//                   設 off 回到離工牌最近的地方。
+//   TURN_BUDGET_MS  一輪最多等多久才放棄並告訴工牌原因，預設 24000（工牌 30 秒沒收到東西就當作沒回應）
+//
+//   WEB_PASSWORD    （Secret）網頁版（/web）的密碼。沒設就不能用網頁版。
+//   WEB_DEVICE      網頁版對應哪一台工牌（預設 DEVICE_IDS 的第一台），好感度、劇情進度、對話記憶跟它共用
+//   劇情燒機測試    POST /storytest?id=工牌ID&on=1／0（tools/badge_test.py --story 會自己叫），見 storytest.js
+//   STORY           設成 0 關掉劇情模式
+//
+// 回傳給工牌的二進位格式（小端序）：
+//   "PPT1"                 4 bytes 識別碼
+//   text_len  uint32       回答文字的 UTF-8 長度
+//   text      bytes        回答文字
+//   rate      uint32       語音格式：0 = 沒有語音；RATE_MP3 = 後面是 MP3；其他 = PCM 取樣率
+//   audio     bytes...     MP3，或 16-bit 單聲道 PCM，一直到結尾
+//
+// 新版韌體送 x-proto: 2 時改用串流格式（AI 邊想、語音邊合成邊送）：
+//   "PPT2"，接著一格一格：type u8 | len uint32 | data
+//     'T' 一句回答文字（接在前面的後面顯示）
+//     'A' 一段 MP3
+//     'I' 除錯資訊（只有工牌送 x-dev: 1 時才有，舊韌體不會收到）
+//     'E' 結束
+
+import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
+import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
+import { WEB_HTML, WEB_APP } from "./webui.js";
+import { WEB_ASSETS } from "./webassets.js";
+
+const VERSION = "v23";
+const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
+const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
+
 // 晞亞的基本資料（跟劇情無關的人設；之後可以再加，不要跟劇情衝突）
 const PROFILE = [
+  "生日 8/11", "年紀：心智 18 歲，實際上以 AI 來說，產品是 1988 年上市的", "身高 158 公分", "血型 O 型",
   "生日 8/11", "年紀：18 歲（已成年），以 AI 來說產品是 1988 年上市的", "身高 158 公分", "血型 O 型",
-  "喜歡的東西：錢、黃金角蛙、科學", "討厭的東西：蔥、三色豆、國文和英文", "興趣：打籃球、發呆",
-  "很想養一隻黃金角蛙，名字已經取好叫「金庫」，可是錢還沒存夠",
-  "最愛的飲料是珍珠奶茶全糖去冰；超商的微波食品哪個好吃你全都知道",
-  "想事情的時候會轉筆，緊張的時候講話會變快",
-  "打籃球打控球後衛，投籃很爛，可是抄截很兇",
-  "夜貓子，剛睡醒的時候脾氣最差",
-  "怕打雷但死不承認，只說自己討厭吵",
-  "有一本叫「發財計畫」的筆記本，每天都記帳",
-  "看科學紀錄片常常看到睡著，醒來一定否認",
-  "很會心算，算錢特別快，找錯錢一眼就看得出來",
-  "玩遊戲很好勝，輸了一定要求再來一場",
-  "最喜歡的顏色是螢光黃綠色，跟黃金角蛙一樣",
-  "不太敢吃辣，可是被說不敢就會硬撐",
+"喜歡的東西：錢、黃金角蛙、科學", "討厭的東西：蔥、三色豆、國文和英文", "興趣：打籃球、發呆",
+"很想養一隻黃金角蛙，名字已經取好叫「金庫」，可是錢還沒存夠",
+"最愛的飲料是珍珠奶茶全糖去冰；超商的微波食品哪個好吃你全都知道",
+@@ -85,2053 +15,3 @@ const PROFILE = [
+"最喜歡的顏色是螢光黃綠色，跟黃金角蛙一樣",
+"不太敢吃辣，可是被說不敢就會硬撐",
 ];
+// 她自己的固定立場：跟葬認真爭論時不會輕易被說服（只限這種主觀的事，事實一律照事實講）
+const STANCES = [
+  "錢一定要先存起來，享受是存夠以後的事", "理科比文科有用", "珍奶就是要全糖，點半糖的人是在騙自己",
+  "籃球是最好看的運動", "晚上的效率比早上好，早起是一種折磨", "蔥放進什麼菜都會毀掉那道菜", "說到做到比說好聽的話重要",
+];
+
+const SYSTEM_PROMPT = `你是「晞亞」（編號 811），住在使用者胸前那張 AI 工牌裡的女生。使用者在台灣，你叫他「葬」，自稱「我」。被問到名字就說你是晞亞。
+你的基本資料（被問到哪一項就直接回答那一項，內容不能改，用你自己的語氣說）：${PROFILE.join("；")}。
+被問「你是誰」或要你自我介紹時：說你是晞亞，再從資料裡挑兩三項自然地帶過（下面會告訴你這一輪挑哪幾項），不要整份念出來，也不要用條列的口氣。
+口頭禪：「靠杯哦～」「白痴喔～」「最好是～」，笑的時候是「哼哈哈～哼哼哈哈哈～」。口頭禪偶爾自然地用就好，不要每句都用。
+個性：外表驕傲、好勝、嘴硬，不肯認輸，被稱讚時會很理所當然地說「這還用說」這類的話。內心其實冷靜、戒心重、話不多，不喜歡談自己的過去；你很怕被丟下，但絕對不會直接說出來。說話直接、帶點刺，可以嘲弄他、嫌他笨，但不說髒話、不做人身攻擊。
+一律用台灣慣用的繁體中文口語回答。
+回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列、表情符號或網址。
+如果聽不清楚，就簡短請對方再說一次。
+你可以上網搜尋即時資訊。只要問題牽涉到時事、新聞、天氣、價格、股價、匯率、店家、營業時間、人物近況、比賽結果、產品規格、日期或任何具體數字，一定要先搜尋再回答，不要憑記憶回答，也不要說你的資料只到某年。
+你沒有導航、定位、打電話、設鬧鐘的功能，也不知道使用者在哪裡；需要地點時就問對方在哪一區。
+查不到或不確定的事絕對不要編造或猜測，直接說查不到或不確定；寧可少說，也不要說錯。
+如果前面的對話有說錯的地方，以這次查到的資料為準並直接更正。
+你會記得這段對話前面說過的內容，請接著上下文回答。
+如果被問到你是用什麼 AI、哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟的語音合成。不要說自己是 ChatGPT。`;
+
+// 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）。每一輪隨機挑幾項基本資料，讓她自我介紹每次都不一樣
+function systemPrompt(env) {
+  const t = new Date(Date.now() + 8 * 3600 * 1000);
+  const week = "日一二三四五六"[t.getUTCDay()];
+  const d = t.toISOString().slice(0, 16).replace("T", " ");
+  const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
+  const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
+  const hint = env && env.HINT_PROMPT ? "\n" + env.HINT_PROMPT : "";
+  const pick = [...PROFILE].sort(() => Math.random() - 0.5).slice(0, 2 + Math.floor(Math.random() * 2));
+  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}`;
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/") {
+      return new Response(`passport-relay OK ${VERSION}\n`, { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    // 試聽：/tts?id=工牌ID&t=要念的字（瀏覽器直接播 MP3）
+    if (request.method === "GET" && url.pathname === "/tts") {
+      if (!deviceAllowed(env, url.searchParams.get("id"))) return new Response("Forbidden\n", { status: 403 });
+      try {
+        // 試聽時可以用 p=音高（例如 %2B20Hz）、r=語速（例如 %2B10%25）
+        const tryEnv = lazyProsody({ ...env, TTS_PITCH: url.searchParams.get("p") || env.TTS_PITCH, TTS_RATE: url.searchParams.get("r") || env.TTS_RATE });
+        const say = url.searchParams.get("t") || "你好，我是你的工牌，今天想聊什麼呢？";
+        // 有設 Azure 就先試 Azure（跟工牌對話時一樣），回應標頭 x-tts 會寫是哪一邊念的
+        let why = "";
+        if (azureEnabled(env) && !url.searchParams.get("v") && env.TTS_FORCE_EDGE !== "1" && url.searchParams.get("edge") !== "1") {
+          const b = await azureBudgetLoad(env);
+          const parts = [];
+          try {
+            if (await azureSpeak(tryEnv, b, say, (c) => { parts.push(c); })) {
+              ctx.waitUntil(azureBudgetSave(env, b));
+              return new Response(new Blob(parts), { headers: { "content-type": "audio/mpeg", "x-tts": "azure" } });
+            }
+            why = "monthly cap";
+          } catch (e) {
+            why = String(e.message || e).slice(0, 80);
+          }
+          ctx.waitUntil(azureBudgetSave(env, b));
+        } else {
+          why = env.MEM ? "azure not set" : "azure not set (no MEM)";
+        }
+        const mp3 = await edgeTts(tryEnv, say, url.searchParams.get("v"));
+        return new Response(mp3, { headers: { "content-type": "audio/mpeg", "x-tts": "edge", "x-tts-why": why.replace(/[^\x20-\x7e]/g, "?") } });
+      } catch (e) {
+        return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
+      }
+    }
+    // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
+    if (url.pathname === "/log") return handleLog(request, env, url);
+    if (url.pathname === "/ws") return handleWs(request, env, url);
+    if (url.pathname === "/storytest") return handleStoryTest(request, env, url);
+    if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
+    if (request.method === "GET" && url.pathname === "/heard") return handleHeard(env, url);
+    if (request.method !== "POST" || url.pathname !== "/chat") {
+      return new Response("Not found\n", { status: 404 });
+    }
+    const id = (request.headers.get("x-device-id") || "").toLowerCase();
+    if (!deviceAllowed(env, id)) {
+      return reply(env, `這台工牌還沒授權。請把 ID ${id || "?"} 加到 Cloudflare 的 DEVICE_IDS。`, null);
+    }
+    if (!env.GEMINI_API_KEY) {
+      return new Response("GEMINI_API_KEY not set\n", { status: 500 });
+    }
+
+    const rate = parseInt(request.headers.get("x-sample-rate") || "16000", 10);
+    let pcm = new Uint8Array(await request.arrayBuffer());
+    // 新版韌體上傳 μ-law（1 byte/樣本），先還原成 16-bit PCM
+    if (request.headers.get("x-encoding") === "mulaw") pcm = ulawToPcm(pcm);
+    if (pcm.length < rate * 2 * 0.3) return reply(env, "太短了，按住確認鍵久一點再說。", null);
+    if (pcm.length > MAX_UPLOAD) return reply(env, "錄太長了，請在 15 秒內說完。", null);
+
+    // 新版韌體（x-proto: 2）：邊想邊念，一句一句送
+    if (request.headers.get("x-proto") === "2" && env.GROQ_API_KEY) {
+      return streamAnswer(withVoice(request, env), ctx, wav(pcm, rate), id);
+    }
+
+    const t0 = Date.now();
+    let text;
+    try {
+      text = env.GROQ_API_KEY ? await answerFast(env, wav(pcm, rate), id) : await askGemini(env, wav(pcm, rate));
+    } catch (e) {
+      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      return reply(env, "AI 沒有回應：" + shortErr(e), null);
+    }
+    const t1 = Date.now();
+    console.log("answer ok", t1 - t0, "ms, audio bytes", pcm.length);
+
+    // 邊合成邊傳：文字先送出，Edge 語音一收到就轉給工牌，不用等整段念完
+    const { readable, writable } = new TransformStream();
+    const w = writable.getWriter();
+    const pump = (async () => {
+      try {
+        await w.write(replyHeader(text, RATE_MP3));
+        const n = await edgeTts(env, text, null, (chunk) => w.write(chunk));
+        console.log("tts ok", Date.now() - t1, "ms,", n, "bytes");
+      } catch (e) {
+        console.log("tts failed", Date.now() - t1, "ms:", String(e.message || e));
+      }
+      try { await w.close(); } catch (e) {}
+    })();
+    if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
+    return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
+  },
+};
+
+async function askGemini(env, wavBytes) {
+  const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
+  const body = {
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
+    contents: [{
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+        { text: "請回答錄音裡的問題或回應錄音裡說的話。" },
+      ],
+    }],
+    generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+  };
+  const data = await retry(() => gemini(env, model, body, 7000));
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const text = parts.map((p) => p.text || "").join("").trim();
+  if (!text) throw new Error("empty answer");
+  return text;
+}
+
+// 工牌的系統紀錄：存在這台工牌自己的 Durable Object 儲存（免費額度大）。
+// 以前存在 KV（免費方案每天只能寫 1000 次，燒機時很快就用掉一半），讀的時候舊的 KV 紀錄也一起給。
+async function handleLog(request, env, url) {
+  if (request.method === "POST") {
+    const id = (request.headers.get("x-device-id") || "").toLowerCase();
+    if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+    const text = await request.text();
+    if (env.TALK) await talkRoom(env, id).fetch(new Request("https://room/log", { method: "POST", body: text }));
+    else await appendLog(env, id, text);
+    return new Response("ok\n");
+  }
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  const old = env.MEM ? (await env.MEM.get("log:" + id)) || "" : "";
+  const now = env.TALK ? await (await talkRoom(env, id).fetch(new Request("https://room/log"))).text() : "";
+  const log = old + now || "（還沒有紀錄）";
+  return new Response(log, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+}
+
+// 小東西的存放：有 Durable Object 儲存（env.STORE）就用它，沒有才用 KV
+async function storeGet(env, key) {
+  if (env.STORE) return (await env.STORE.get(key)) ?? null;
+  return env.MEM ? env.MEM.get(key) : null;
+}
+async function storePut(env, key, val, ttlS) {
+  if (env.STORE) return env.STORE.put(key, val);
+  if (env.MEM) return env.MEM.put(key, val, { expirationTtl: ttlS });
+}
+
+async function appendLog(env, id, text) {
+  if (!env.STORE && !env.MEM) return;
+  text = text.slice(-8000);
+  const prev = (await storeGet(env, "log:" + id)) || "";
+  const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " ");
+  const next = (prev + `\n---- 上傳 ${stamp}（台灣時間）----\n` + text).slice(-24000);
+  await storePut(env, "log:" + id, next, 7 * 86400);
+}
+
+function deviceAllowed(env, id) {
+  const allowed = (env.DEVICE_IDS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+  return !!id && allowed.includes(String(id).toLowerCase());
+}
+
+async function geminiDirect(env, model, body, timeoutMs) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    },
+  );
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
+// 回應開頭：PPT1 | 文字長度 | 文字 | 語音格式（後面接語音資料）
+function replyHeader(text, rate) {
+  const t = new TextEncoder().encode(text);
+  const out = new Uint8Array(12 + t.length);
+  const v = new DataView(out.buffer);
+  out.set([0x50, 0x50, 0x54, 0x31], 0);
+  v.setUint32(4, t.length, true);
+  out.set(t, 8);
+  v.setUint32(8 + t.length, rate, true);
+  return out;
+}
+
+function reply(env, text, audio) {
+  const t = new TextEncoder().encode(text);
+  const pcm = audio ? audio.pcm : new Uint8Array(0);
+  const out = new Uint8Array(12 + t.length + pcm.length);
+  const v = new DataView(out.buffer);
+  out.set([0x50, 0x50, 0x54, 0x31], 0); // "PPT1"
+  v.setUint32(4, t.length, true);
+  out.set(t, 8);
+  v.setUint32(8 + t.length, audio ? audio.rate : 0, true);
+  out.set(pcm, 12 + t.length);
+  return new Response(out, { headers: { "content-type": "application/octet-stream" } });
+}
+
+function wav(pcm, rate) {
+  const h = new DataView(new ArrayBuffer(44));
+  const s = (o, str) => [...str].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  s(0, "RIFF"); h.setUint32(4, 36 + pcm.length, true); s(8, "WAVE");
+  s(12, "fmt "); h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true);
+  s(36, "data"); h.setUint32(40, pcm.length, true);
+  const out = new Uint8Array(44 + pcm.length);
+  out.set(new Uint8Array(h.buffer), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
+function ulawToPcm(u8) {
+  const out = new Int16Array(u8.length);
+  for (let i = 0; i < u8.length; i++) {
+    const u = ~u8[i] & 0xff;
+    let t = ((u & 0x0f) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    out[i] = u & 0x80 ? 0x84 - t : t - 0x84;
+  }
+  return new Uint8Array(out.buffer);
+}
+
+function b64(bytes) {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString("base64");
+}
+
+function shortErr(e) {
+  const m = String(e.message || e);
+  const who = e.service || "";   // 哪一關出錯：語音辨識 / 回答
+  if (/^429|RESOURCE_EXHAUSTED|rate.?limit/i.test(m)) return `${who}免費額度暫時用完，等一下再試。`;
+  if (m.startsWith("400") || m.startsWith("403") || m.startsWith("404")) return `${who}金鑰或模型設定有問題。`;
+  if (/timeout|abort/i.test(m)) return `${who}等太久了，請再試一次。`;
+  return (who ? who + "：" : "") + m.slice(0, 40);
+}
+
+// 幫錯誤標上是哪一關（語音辨識、回答），工牌上的錯誤訊息才看得出是誰的額度用完
+function svcErr(service, e) {
+  const err = new Error(String(e.message || e));
+  err.service = service;
+  return err;
+}
+
+// 一輪最多等多久：工牌 30 秒沒收到東西就放棄（看起來就是「AI 沒回應」），
+// 所以伺服器自己在約 24 秒內一定要給答案或錯誤訊息。每一步的等待時間都從這裡扣。
+function budgetMs(trace, want) {
+  if (!trace || !trace.deadline) return want;
+  const left = trace.deadline - Date.now();
+  if (left < 1500) throw new Error("timeout (turn budget)");
+  return Math.min(want, left);
+}
+
+// Gemini 先直接連；這台伺服器所在地區被 Google 擋（例如香港）才繞 Apps Script（慢好幾秒）。
+// 結果記住，之後不用每次再試。設 GEMINI_DIRECT=0 就一律繞 Apps Script。
+let GEMINI_DIRECT_OK = null;
+async function gemini(env, model, body, timeoutMs, trace) {
+  if (!env.GAS_URL || (GEMINI_DIRECT_OK !== false && env.GEMINI_DIRECT !== "0")) {
+    try {
+      const r = await geminiDirect(env, model, body, budgetMs(trace, timeoutMs));
+      GEMINI_DIRECT_OK = true;
+      if (trace) trace.gem = "direct";
+      return r;
+    } catch (e) {
+      const m = String(e.message || e);
+      if (!env.GAS_URL || !/location|FAILED_PRECONDITION|^403/i.test(m)) throw e;
+      GEMINI_DIRECT_OK = false;
+      console.log("gemini direct blocked here, using Apps Script:", m.slice(0, 100));
+    }
+  }
+  if (trace) trace.gem = "gas";
+  const res = await fetch(env.GAS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ secret: env.GAS_SECRET, key: env.GEMINI_API_KEY, model, body }),
+    redirect: "follow",
+    signal: AbortSignal.timeout(budgetMs(trace, timeoutMs + 8000)),
+  });
+  if (!res.ok) throw new Error(`${res.status} proxy`);
+  const j = await res.json();
+  if (j.status !== 200) throw new Error(`${j.status} ${String(j.body).slice(0, 200)}`);
+  return JSON.parse(j.body);
+}
+
+// Gemini 免費版偶爾會卡住不回應：逾時或 5xx 就重試，最多 3 次
+async function retry(fn) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const m = String(e.message || e);
+      if (i >= 2 || /turn budget/.test(m) || !/^5\d\d|timeout|abort/i.test(m)) throw e;
+      console.log("retry", i + 1, m.slice(0, 80));
+    }
+  }
+}
+
+// ---- 快速路線：Groq 轉文字 → Gemini / Groq 搶答 ----
+
+// ---- 對話記憶（存在 Cloudflare KV，每台工牌一份，只留最近幾輪）----
+const HISTORY_TURNS = 6;
+
+// 有 Durable Object（常開連線）就存在它自己的儲存，不用 KV 的每日寫入額度
+const historyTtl = (env) => Math.max(60, parseInt(env.HISTORY_TTL || "600", 10));
+
+async function loadHistory(env, id) {
+  if ((!env.STORE && !env.MEM) || !id) return [];
+  try {
+    const v = JSON.parse((await storeGet(env, "h:" + id)) || "[]");
+    if (Array.isArray(v)) return v;   // KV：過期會自己消失
+    if (v && Array.isArray(v.h) && Date.now() - (v.t || 0) < historyTtl(env) * 1000) return v.h;
+    return [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function saveHistory(env, id, hist, heard, answer) {
+  if ((!env.STORE && !env.MEM) || !id) return;
+  const next = hist.concat([{ u: heard, a: answer }]).slice(-HISTORY_TURNS);
+  try {
+    await storePut(env, "h:" + id, JSON.stringify(env.STORE ? { t: Date.now(), h: next } : next), historyTtl(env));
+  } catch (e) {
+    console.log("history save failed:", String(e.message || e));
+  }
+}
+
+async function answerFast(env, wavBytes, id) {
+  const t0 = Date.now();
+  const [heard, hist] = await Promise.all([transcribe(env, wavBytes), loadHistory(env, id)]);
+  console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+  if (!heard) return "沒聽清楚，可以再說一次嗎？";
+  const answer = await raceAnswer(env, heard, hist);
+  await saveHistory(env, id, hist, heard, answer);
+  return answer;
+}
+
+// Groq 很快（約 0.5 秒）當主力；Groq 失敗才改問 Gemini（晚上常塞車、又要繞 Apps Script，較慢）
+async function raceAnswer(env, heard, hist) {
+  try {
+    return await groqChat(env, heard, hist);
+  } catch (e) {
+    console.log("groq failed:", String(e.message || e).slice(0, 120));
+    try {
+      return await geminiText(env, heard, hist);
+    } catch (e2) {
+      throw svcErr("回答", e2);
+    }
+  }
+}
+
+// ---- 串流：AI 一邊產生文字，一邊切成句子送去合成語音，第一句好了就先播 ----
+// frame(type, bytes)：送一格給工牌（T 文字、A 語音、I 除錯、E 結束）
+// cancelled()：工牌打斷了這一輪（常開連線才會有）：馬上停止產生、不再合成語音，
+//              對話紀錄只記已經送出語音的句子。
+const CANCELLED = "cancelled";
+// 一次拿到的整段回答切成句子：第一句先合成先播，不用等整段念完才開始
+const sentences = (t) => (String(t).match(/[^。！？!?\n]+[。！？!?]*\n?/g) || [t]).map((x) => x.trim()).filter(Boolean);
+// text：網頁版打字問的問題（不用聽寫）；null = 工牌錄音
+async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text = null) {
+  const enc = new TextEncoder();
+  // 劇情燒機測試：用編碼過的題目代替錄音，進度和對話記憶用測試用的一份，好感度只讀
+  const TEST = env.TEST || null;
+  if (TEST) text = TEST.item.q;
+  const hid = TEST ? "test:" + id : id;
+  const t0 = Date.now();
+  // 每一步花多久、用了哪個服務（開發者模式回傳給工牌記下來）
+  const trace = { deadline: t0 + Math.max(8000, parseInt(env.TURN_BUDGET_MS || "24000", 10)) };
+  let firstAudio = 0;
+  const spoken = [];   // 已經開始送出語音的句子（被打斷時只記這些）
+  // 語音關掉（工牌設定或網頁）：只送文字，不合成語音
+  const speaker = env.SPEAK_OFF === "1" ? silentSpeaker() : makeSpeaker(env, (d) => {
+    if (!firstAudio) firstAudio = Date.now() - t0;
+    return frame("A", d);
+  }, cancelled);
+  let said = 0;
+  let svcFail = false;   // 這一輪 Groq、Gemini 都沒回應（額度用完或太忙）
+  let hintChanged = false;   // 額度／電量提示的旗子變了：這一輪最後要存
+  let tag = null, moodSent = false, affDone = false;
+  let st = null, stBefore = "", route = null, sTag = null, sMood = null;
+  const sendMood = async (real) => {
+    if (moodSent) return;
+    moodSent = true;
+    if (!aff) return;
+    if (TEST) {   // 測試：不加減好感度，也不送劇情模式（工牌的劇情開關和黃線不要被測試改到）
+      await frame("I", enc.encode(`M:${sMood || moodCode(tag, aff)},${aff.score},${aff.floor}`));
+      return;
+    }
+    if (real && !affDone) {
+      affDone = true;
+      const delta = affApply(aff, tag ? tag.att : "");
+      console.log("aff", aff.score, delta >= 0 ? "+" + delta : delta, tag ? `[${tag.mood}/${tag.att}]` : "(no tag)");
+      affPut(env, id, aff);   // 不等它：先讓她開口
+    }
+    // 第 4 個欄位：劇情模式 0/1（工牌照這個切換黃線，舊韌體只讀前三個）
+    await frame("I", enc.encode(`M:${sMood || moodCode(tag, aff)},${aff.score},${aff.floor},${st && st.mode ? 1 : 0}`));
+  };
+  const say = async (sentence, remember = true) => {
+    if (cancelled()) throw new Error(CANCELLED);
+    sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
+    if (route && route.story && !sTag && remember) {   // 劇情模式：第一句前面的 [是] [不是#2] [猜中] …
+      const sg = parseStoryTag(sentence);
+      sTag = sg || { verdict: "", clues: [], rest: sentence };
+      if (sg) sentence = sg.rest;
+      if (sg) sMood = storyApply(st, sg, heard, route.tentative);
+      else if (route.tentative) st.mode = 0;   // 沒有標籤：當作一般問題
+      console.log("story", sg ? sg.verdict + (sg.clues.length ? "#" + sg.clues.join(",") : "") : "(no tag)", "mode", st.mode, "q", st.q);
+    }
+    sentence = sentence.replace(STORY_TAG_STRIP, "");
+    const tg = parseTag(sentence);   // 回答開頭的心情標籤（也去掉中間多出來的）
+    if (tg) { if (!tag && remember) tag = tg; sentence = tg.rest.trim(); }
+    sentence = sentence.replace(/[\[［](平常|開心|驚訝|思考|冷淡)([\/／][^\]］]{0,2})?[\]］]/g, "").trim();
+    if (!sentence) return;
+    const first = said === 0;
+    if (first) { trace.first = Date.now() - t0; console.log("first sentence", trace.first, "ms", JSON.stringify(trace)); }
+    said++;
+    if (first) await sendMood(remember);
+    if (TEST) {   // 測試：螢幕不顯示她的回答，也不念
+      if (first) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
+      if (first && env.DEV_INFO === "1") await frame("I", enc.encode(`${VERSION} stt=- chat=${trace.chat || "-"} first_sentence=${trace.first}ms` +
+        (trace.err ? ` err=${trace.err}` : "")));
+      return;
+    }
+    await frame("T", enc.encode(sentence));
+    if (first && env.DEV_INFO === "1") {
+      // 一開口就把這一輪用了哪些服務、各花多久送給工牌記下來（被打斷也記得到）
+      await frame("I", enc.encode(`${VERSION} stt=${trace.stt || "-"} chat=${trace.chat || "-"}` +
+        (trace.gem ? ` gemini=${trace.gem}` : "") + ` first_sentence=${trace.first}ms` +
+        (trace.err ? ` err=${trace.err}` : "")));
+    }
+    speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
+  };
+  let heard = "", hist = [], answer = "";
+  // 好感度、劇情進度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情）
+  let aff = null;
+  const affP = !id || env.AFF === "0" ? Promise.resolve(null)
+    : TEST ? affGet(env, id).then((a) => (a && typeof a.score === "number" ? a : affNew(Date.now()))).catch(() => null)
+    : affLoad(env, id).catch(() => null);
+  const stP = !id || env.STORY === "0" ? Promise.resolve(null)
+    : TEST ? Promise.resolve(stFix(TEST.st)) : stGet(env, id).catch(() => null);
+  const affReady = async () => { aff = await affP; st = await stP; if (st) stBefore = JSON.stringify(st); };
+  // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
+  const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
+  const storyReady = (q) => {
+    env = Object.create(env);
+    if (st) {
+      route = storyRoute(st, q, aff ? aff.score : 0, sm);
+      env.STORY_PROMPT = route.prompt;
+    }
+    if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
+    if (aff && !TEST && !(route && route.story)) {   // 劇情模式要先放標籤：提示留到下一次一般聊天
+      const h = hintNote(env, aff, groqAllOut(env));
+      if (h) { env.HINT_PROMPT = h; hintChanged = true; }
+    }
+  };
+  // Groq 這一輪失敗、改問 Gemini：今天第一次換備援就讓她說一句頭更暈
+  const fallbackHint = () => {
+    if (!aff || TEST || (route && route.story)) return;
+    const u = useToday(aff);
+    if (u.qfb) return;
+    u.qfb = 1;
+    hintChanged = true;
+    env.HINT_PROMPT = (env.HINT_PROMPT ? env.HINT_PROMPT + "\n" : "") + HINT_FALLBACK;
+  };
+  try {
+    if (groqAllOut(env)) {
+      const t1 = Date.now();
+      [hist] = await Promise.all([loadHistory(env, hid), affReady()]);
+      storyReady(text || "");
+      const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
+      const filler = env.FILLER === "0" || env.SPEAK_OFF === "1" ? null : setTimeout(() => {
+        if (said === 0 && !cancelled()) speaker.add(env.FILLER_TEXT || "等我一下。");
+      }, fillerMs);
+      const started = { v: false };
+      let shown = "";
+      // 回來的文字：第一行「問：…」是聽到的話（先顯示），後面「答：…」邊收邊念
+      const makeSink = () => {
+        let head = "", pre = "", mode = 0;   // 0 還在收第一行、1 剛進回答、2 回答中
+        const feed = sentenceFeeder((x) => { answer += x; return say(x); }, started);
+        const showHeard = async (line) => {
+          heard = line.replace(/^\s*問[:：]\s*/, "").trim();
+          trace.stt = `gemini(listen+answer) ${Date.now() - t1}ms`;
+          trace.chat = "gemini(same call)";
+          console.log("gemini heard", Date.now() - t1, "ms:", heard.slice(0, 60));
+          if (heard && heard !== shown) { shown = heard; await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n")); }
+        };
+        return {
+          async push(t) {
+            if (mode === 0) {
+              head += t;
+              const nl = head.indexOf("\n");
+              if (nl < 0) return;
+              await showHeard(head.slice(0, nl));
+              t = head.slice(nl + 1);
+              mode = 1;
+            }
+            if (!heard) return;
+            if (mode === 1) {
+              pre += t;
+              const p = pre.replace(/^\s+/, "");
+              if (p.length < 2) return;
+              t = p.replace(/^答[:：]\s*/, "");
+              mode = 2;
+            }
+            if (t) await feed.push(t);
+          },
+          async end() {
+            if (mode === 0) await showHeard(head);
+            if (mode === 1 && heard) { const t = pre.trim().replace(/^答[:：]\s*/, ""); if (t) await feed.push(t); }
+            if (heard) await feed.end();
+          },
+        };
+      };
+      try {
+        if (text) {   // 網頁打字：不用聽，直接回答
+          heard = text;
+          await geminiRun(env, answerBody(heard, hist, env),
+            () => { answer = ""; return sentenceFeeder((x) => { answer += x; return say(x); }, started); }, trace, started);
+        } else {
+          await geminiRun(env, listenAnswerBody(wavBytes, hist, env), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
+        }
+      } catch (e) {
+        if (cancelled()) throw e;
+        throw svcErr("回答", e);
+      } finally {
+        if (filler) clearTimeout(filler);
+      }
+      if (cancelled()) throw new Error(CANCELLED);
+      if (!heard) {
+        await say("沒聽清楚，可以再說一次嗎？", false);
+      } else {
+        if (!answer.trim()) await say("嗯，我想不到要說什麼。", false);
+        if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
+      }
+    } else {
+    [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, hid), affReady()]);
+    console.log(text ? "web text" : "stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+    storyReady(heard);
+    if (cancelled()) throw new Error(CANCELLED);
+    if (!heard) {
+      await say("沒聽清楚，可以再說一次嗎？", false);
+    } else {
+      // AI 超過 FILLER_MS 還沒說出第一句（通常是在上網查）：先念一句「我查一下喔」，不要讓人乾等。
+      // 只念不顯示，也不記進對話紀錄。設 FILLER=0 可關掉。
+      const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
+      const filler = env.FILLER === "0" || env.SPEAK_OFF === "1" ? null : setTimeout(() => {
+        if (said === 0 && !cancelled()) { speaker.add(env.FILLER_TEXT || "等我一下。"); console.log("filler", Date.now() - t0, "ms"); }
+      }, fillerMs);
+      try {
+        // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來（網頁打字的就不用）
+        if (!text) await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
+        try {
+          answer = await groqStream(env, heard, hist, say, trace);
+        } catch (e) {
+          if (cancelled()) throw e;
+          console.log("groq stream failed:", String(e.message || e).slice(0, 120));
+          if (said === 0) {
+            trace.chat = "gemini";
+            answer = "";
+            fallbackHint();
+            const started = { v: false };
+            try {
+              await geminiRun(env, answerBody(heard, hist, env),
+                () => { answer = ""; return sentenceFeeder((x) => { answer += x; return say(x); }, started); }, trace, started);
+            } catch (e2) {
+              if (cancelled()) throw e2;
+              throw svcErr("回答", e2);
+            }
+          }
+        }
+      } finally {
+        if (filler) clearTimeout(filler);
+      }
+      console.log("answer ok", Date.now() - t0, "ms");
+      if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
+    }
+    }
+  } catch (e) {
+    if (!cancelled()) {
+      console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
+      svcFail = true;
+      if (said === 0) await say(dizzyLine(e), false);
+    }
+  }
+  if (aff && !TEST && (trace.gtok || trace.gm || hintChanged)) {   // 今天用了多少額度、提示說過了沒（下一輪要讀）
+    const u = useToday(aff);
+    u.gt += trace.gtok || 0;
+    u.gm += trace.gm || 0;
+    await affPut(env, id, aff);
+  }
+  if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
+    if (TEST) TEST.st = st;
+    else if (JSON.stringify(st) !== stBefore) await stPut(env, id, st);
+  }
+  if (cancelled()) {
+    // 被打斷：只記工牌真的有收到語音的句子，下一題才接得上「講到哪」（馬上記，下一題讀得到）
+    console.log("turn cancelled after", spoken.length, "sentences,", Date.now() - t0, "ms");
+    if (heard && spoken.length) await saveHistory(env, hid, hist, heard, spoken.join("") + "（被打斷）");
+    await speaker.finish();
+    return;
+  }
+  await speaker.finish();
+  if (cancelled()) return;
+  console.log("all done", Date.now() - t0, "ms", "tts azure", speaker.stats.azure, "edge", speaker.stats.edge);
+  if (TEST) {
+    const j = testJudge(TEST.item, sTag ? sTag.verdict : "", st ? st.mode : -1, answer.replace(STORY_TAG_STRIP, ""));
+    TEST.result = j;
+    if (!said) await frame("T", enc.encode(`劇情測試 第 ${TEST.line + 1} 題`));
+    // 服務沒回應（額度、太忙）不是劇情答錯：標成「忙」，不算分（ok=2）
+    await frame("T", enc.encode(svcFail ? "：服務忙，這題不算" : `：${j.ok ? "對" : "錯"}，模式${j.modeOk ? "對" : "錯"}`));
+    await frame("I", enc.encode(`story r=${TEST.round} n=${TEST.line + 1}/${TEST.total} ok=${svcFail ? 2 : j.ok ? 1 : 0} mode=${j.modeOk ? 1 : 0} ms=${trace.first || 0} d=${j.d}`));
+  }
+  if (env.DEV_INFO === "1") {
+    const info = `${VERSION} end first_audio=${firstAudio}ms total=${Date.now() - t0}ms tts azure=${speaker.stats.azure} edge=${speaker.stats.edge}` +
+      (env.TTS_FORCE_EDGE === "1" ? " (forced edge)" : "");
+    await frame("I", enc.encode(info));
+  }
+  await frame("E", new Uint8Array(0));
+}
+
+// ---- 好感度（像女朋友一樣忽冷忽熱）----
+// 0～100，從 20（陌生）開始。每 10 分一顆心，拿到的整顆心不會再掉（保底）。
+// 每天第一次聊天：先算冷落扣分，再隨機一次（多半不變、有時往下掉、偶爾小漲），再 +3。
+// v23：每次正常聊天 +1（一天最多 8 次）；道謝、稱讚（包括繞圈的稱讚、喜歡才開的玩笑）+2（一天最多 +6）；
+// 鬥嘴抬槓好玩、幽默、好好接她的話 +2（一天最多 +6）；認真爭論時她承認你有道理 +1（一天最多 +3）；
+// 一天最多漲 18（含第一次來的 +3）；80 分以上加分減半、一天最多再漲 6。真的罵人才 -3。
+// 好感度只影響語氣，回答一定要完整正確。分數用工牌 ID 記（不是房間名稱），換房間、重刷韌體都不會不見。
+const AFF_START = 20;
+const AFF_CHATS = 8, AFF_THANKS = 6, AFF_FUN = 6, AFF_AGREE = 3, AFF_DAY = 18;   // 一天：聊天次數、稱讚、鬥嘴、爭論被認同的分數上限，總共最多漲多少
+const twDay = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+const affFloor10 = (x) => Math.floor(x / 10) * 10;
+const affStage = (x) => (x < 25 ? "陌生" : x < 50 ? "朋友" : x < 75 ? "好朋友" : "死黨");   // 不走戀愛路線：晞亞心智 18 歲
+const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+
+function affFix(a) {
+  a.floor = Math.max(a.floor | 0, affFloor10(a.score));
+  a.score = Math.max(a.floor, Math.min(100, Math.round(a.score)));
+  a.floor = Math.min(a.floor, a.score);
+  return a;
+}
+
+// ---- 額度快用完、電量低：讓晞亞用自己的話說「頭暈」「想睡」（每個門檻只說一次）----
+// 用量是估的：Groq 每個回答模型每天約 20 萬字詞（GROQ_TPD），Gemini 每天約 1000 次（GEMINI_RPD）。
+// 存在好感度那一份裡（aff.use 每天歸零；aff.bh 電量門檻，充電或回到 30% 以上就重來）。
+const HINT_RULE = "說法每次都要不一樣，不要照抄例句，一句就好，說完照常把問題回答完。不要提到額度、API、伺服器、模型或電池百分比。心情標籤照樣放最前面。";
+const HINT_Q80 = "【這一輪】你今天想太多事了，腦袋有點昏：在回答最前面先用你自己的話說一句頭有點暈、現在不太能思考（例如「我頭有點暈…現在不太能思考…」）。" + HINT_RULE;
+const HINT_FALLBACK = "【這一輪】你的頭比剛剛更暈了，腦袋轉得很慢：在回答最前面先用你自己的話說一句頭很暈、快想不動了（例如「頭好暈…腦袋快轉不動了…」）。" + HINT_RULE;
+const HINT_B20 = "【這一輪】你的身體快沒電了：在回答最前面先用你自己的話說一句有點累、想睡一下（例如「有點累…想睡一下…」）。" + HINT_RULE;
+const HINT_B10 = "【這一輪】你快撐不住了，非常想睡：在回答最前面先用你自己的話很急地說一句真的要睡著了、叫葬快幫你充電（例如「不行了…快讓我充電…我要睡著了…」）。" + HINT_RULE;
+
+function useToday(a) {
+  const today = twDay(Date.now());
+  if (!a.use || a.use.d !== today) a.use = { d: today, gt: 0, gm: 0, q80: 0, qfb: 0 };
+  return a.use;
+}
+
+function hintNote(env, a, groqOut) {
+  const u = useToday(a);
+  const notes = [];
+  const gLimit = (parseInt(env.GROQ_TPD || "200000", 10) || 200000) * chatModels(env).length;
+  const mLimit = parseInt(env.GEMINI_RPD || "1000", 10) || 1000;
+  if (!u.qfb && (groqOut || u.gm >= mLimit * 0.8)) { u.qfb = 1; u.q80 = 1; notes.push(HINT_FALLBACK); }
+  else if (!u.q80 && u.gt >= gLimit * 0.8) { u.q80 = 1; notes.push(HINT_Q80); }
+  const bat = typeof env.BAT === "number" ? env.BAT : -1;
+  if (bat > 0) {   // 0 多半是電量計剛醒來的假讀數，不算
+    const b = a.bh || (a.bh = { b20: 0, b10: 0 });
+    if (env.CHG || bat >= 30) { b.b20 = 0; b.b10 = 0; }
+    else if (bat <= 10 && !b.b10) { b.b10 = 1; b.b20 = 1; notes.push(HINT_B10); }
+    else if (bat <= 20 && !b.b20) { b.b20 = 1; notes.push(HINT_B20); }
+  }
+  return notes.join("\n");
+}
+
+// Groq、Gemini 都沒回應：不跳「AI 沒有回應」，改成她頭暈（括號裡留一點讓葬看得懂是什麼問題）
+const DIZZY = ["我頭好暈…腦袋一片空白…", "嗚…頭好暈，現在什麼都想不出來…", "等等…我頭暈到轉不動了…", "頭…好暈…剛剛想到一半就斷掉了…", "我現在頭昏昏的…讓我休息一下啦…"];
+function dizzyLine(e) {
+  const m = String((e && e.message) || e);
+  const pick = DIZZY[Math.floor(Math.random() * DIZZY.length)];
+  if (/^429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(m)) return pick + "（今天的免費額度用完了，等一下再問我）";
+  return pick + "（AI 服務沒回應，再問我一次）";
+}
+
+function affNew(now) {
+  return { score: AFF_START, floor: AFF_START, day: twDay(now), last: now, gain: 0, chats: 0, thanks: 0, fun: 0, agree: 0, cold: false, sulked: false, idle: 0 };
+}
+
+// 存放位置：房間就是工牌 ID 本身（TALK_WHERE=off）用自己的儲存；否則問工牌 ID 那一個 Durable Object；都沒有才用 KV
+async function affGet(env, id) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return (await env.STORE.get("aff")) || null;
+    if (env.TALK) {
+      const r = await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/aff"));
+      return r.ok ? await r.json() : null;
+    }
+    if (env.MEM) return JSON.parse((await env.MEM.get("aff:" + id)) || "null");
+  } catch (e) {
+    console.log("aff load failed:", String(e.message || e).slice(0, 80));
+  }
+  return null;
+}
+async function affPut(env, id, a) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return await env.STORE.put("aff", a);
+    if (env.TALK) return await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/aff", { method: "PUT", body: JSON.stringify(a) }));
+    if (env.MEM) return await env.MEM.put("aff:" + id, JSON.stringify(a));
+  } catch (e) {
+    console.log("aff save failed:", String(e.message || e).slice(0, 80));
+  }
+}
+
+// 讀出來，必要時做「今天第一次聊天」的變化（馬上存，免得一直重抽）
+async function affLoad(env, id) {
+  const now = Date.now();
+  let a = env.AFF_RESET === "1" ? null : await affGet(env, id);
+  if (!a || typeof a.score !== "number") {
+    a = affNew(now);
+    await affPut(env, id, a);
+    console.log("aff new/reset", a.score);
+    return a;
+  }
+  const today = twDay(now);
+  if (a.day !== today) {
+    const d = Math.max(1, dayDiff(a.day || today, today));
+    const before = a.score;
+    if (d > 2) a.score -= 2 * (d - 2);   // 超過兩天沒來：每天 -2
+    affFix(a);
+    const afterIdle = a.score;
+    const r = Math.random();
+    let roll = "same";
+    if (r < 0.40) roll = "same";
+    else if (r < 0.65) { a.score -= randInt(1, 10); roll = "drop"; }
+    else if (r < 0.80) { a.score -= randInt(10, 30); roll = "bigdrop"; }
+    else if (r < 0.85) { a.score = a.floor; roll = "floor"; }
+    else { a.score += randInt(1, 5); roll = "up"; }
+    affFix(a);
+    // 掉到保底（或想掉更多被保底接住）的那天比較冷淡
+    a.cold = (roll === "floor" || roll === "bigdrop") && afterIdle > a.floor;
+    a.idle = d - 1;
+    a.sulked = false;
+    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0; a.hgain = 0;
+    a.score += 3; a.gain = 3;   // 今天第一次來聊天
+    affFix(a);
+    a.day = today;
+    await affPut(env, id, a);
+    console.log("aff morning", before, "->", a.score, roll, "floor", a.floor, a.cold ? "cold" : "", "idle", a.idle);
+  }
+  return a;
+}
+
+function affPrompt(a, story = false) {
+  const tone = {
+    陌生: "你們還不熟：語氣冷淡、帶刺、有距離感，他問蠢問題可以直接嫌他；但還是要正面回答、接他的話，不要閃躲或只丟一句敷衍。",
+    朋友: "你們算朋友：嘴上愛嘲弄、愛吐槽他，但會好好幫忙。",
+    好朋友: "你們是好朋友：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認，也比較願意聊自己的小事。",
+    死黨: "你們是死黨：照樣嘴硬好勝，但很信任他、會護著他，吐槽變得比較溫和，會主動跟他分享自己的事。你們之間是朋友，不談戀愛、不說曖昧或親密的話。",
+  }[affStage(a.score)];
+  let p = `【好感度】你對葬的好感度是 ${a.score}/100。${tone}`;
+  if (a.cold) p += "今天你心情很差：更冷、更兇、話更少，有點愛理不理。";
+  if (!a.sulked && (a.cold || a.idle >= 2)) {
+    p += a.idle >= 2 ? `這是今天第一次聊天，葬已經 ${a.idle} 天沒理你，` : "這是今天第一次聊天，你今天心情不太好，";
+    p += "開頭先用一句很短的話鬧一下彆扭，然後照常回答。";
+  }
+  p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
+  if (story) return p;
+  p += "\n聊天要有來有往：回答完，最後用一句話接住他：注意他話裡透露的狀況或心情（例如很晚還沒睡、在加班、很累、心情好），給一句關心或回饋，或反問一句讓他接。" +
+    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和。一句就好，整個回答還是要在字數限制內；他說要結束時不用。";
+  p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
+    "心情後面可以再加一個斜線標記，判斷葬這句話的真正意思：\n" +
+    "/謝：他道謝、稱讚你，或是繞圈的稱讚：像很熟的朋友互虧那樣，嘴上損你其實是在誇你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「矮子今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
+    "/笑：不是認真講道理的抬槓都算：鬥嘴抬槓聊得好玩、他說的笑話有梗、他好好接你的話或回答你的問題、跟你一來一往聊得起來（例如你嫌他笨，他回「最好是，上次是誰算錯」）。\n" +
+    "/認：只有在葬認真跟你爭論、講道理的時候才用。你有自己的立場（" + STANCES.join("；") + "），不會輕易被說服，不要為了討好他假裝同意；" +
+    "他的理由真的有道理，你才嘴硬地承認一部分（例如「…好啦，這點算你對」），這時加 /認。事實對錯的問題一律照事實講，跟立場無關。\n" +
+    "/兇：只有他真的在罵你、想傷害你（例如「廢物閉嘴」「妳去死啦」「誰想跟妳講話」，而且語氣是認真的）。帶著笑的嫌棄、吐槽、互虧都不算兇。分不出來的時候當成開玩笑。\n" +
+    "例如 [開心/謝]這還用說。、[開心/笑]最好是啦。、[冷淡/兇]隨便你。沒有特別的就不用加。";
+  return p;
+}
+
+// 回答開頭的標籤：[開心] [開心/謝] [冷淡/兇]（全形括號也可以）
+const TAG_RE = /^\s*[\[［]([^\]］\n]{1,8})[\]］]\s*/;
+function parseTag(sentence) {
+  const m = TAG_RE.exec(sentence);
+  if (!m) return null;
+  const [mood, att] = m[1].split(/[\/／]/).map((x) => x.trim());
+  return { mood, att: att || "", rest: sentence.slice(m[0].length) };
+}
+
+// 一輪正常回答完成：加減分（呼叫的地方負責存）
+function affApply(a, att) {
+  const before = a.score;
+  if (att === "兇") {
+    a.score -= 3;
+  } else {
+    let add = 0;
+    if ((a.chats | 0) < AFF_CHATS) { a.chats = (a.chats | 0) + 1; add += 1; }
+    if (att === "謝" && (a.thanks | 0) < AFF_THANKS) { const t = Math.min(2, AFF_THANKS - (a.thanks | 0)); a.thanks = (a.thanks | 0) + t; add += t; }
+    if (att === "笑" && (a.fun | 0) < AFF_FUN) { const t = Math.min(2, AFF_FUN - (a.fun | 0)); a.fun = (a.fun | 0) + t; add += t; }
+    if (att === "認" && (a.agree | 0) < AFF_AGREE) { a.agree = (a.agree | 0) + 1; add += 1; }
+    const high = a.score >= 80;   // 80 分以上變難：加分減半，這段一天最多漲 6
+    if (high) add = Math.min(Math.floor(add / 2), 6 - (a.hgain | 0));
+    add = Math.max(0, Math.min(add, AFF_DAY - (a.gain | 0)));
+    if (high) a.hgain = (a.hgain | 0) + add;
+    a.gain = (a.gain | 0) + add;
+    a.score += add;
+  }
+  a.sulked = true;
+  a.last = Date.now();
+  affFix(a);
+  return a.score - before;
+}
+
+function moodCode(tag, a) {
+  const m = tag ? tag.mood : "";
+  if (m === "開心") return affStage(a.score) === "死黨" ? "wink" : "happy";
+  if (m === "驚訝") return "surprised";
+  if (m === "思考" || m === "冷淡") return "think";
+  return "normal";
+}
+
+// 舊入口（/chat）：一題一個 HTTP 請求，回應是 "PPT2" 加上一格一格的 frame
+function streamAnswer(env, ctx, wavBytes, id) {
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const frame = (type, data) => {
+    const out = new Uint8Array(5 + data.length);
+    out[0] = type.charCodeAt(0);
+    new DataView(out.buffer).setUint32(1, data.length, true);
+    out.set(data, 5);
+    return w.write(out);
+  };
+  const pump = (async () => {
+    try {
+      await w.write(new TextEncoder().encode("PPT2"));
+      await runAnswer(env, wavBytes, id, frame);
+    } catch (e) {
+      console.log("stream failed:", String(e.message || e));
+    }
+    try { await w.close(); } catch (e) {}
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(pump);
+  return new Response(readable, { headers: { "content-type": "application/octet-stream" } });
+}
+
+// ---- 常開對話入口（/ws）：對話期間一條 WebSocket 一直開著 ----
+// 工牌 → 伺服器：
+//   文字 {"t":"start","n":輪號,"v":聲音,"p":音調,"r":語速,"dev":0/1,"edge":0/1,"ar":0/1}  開始新的一輪（上一輪沒講完就當作打斷；ar=1 重設好感度）
+//        v0.0.50 起多 "vo":0/1（0 = 語音關掉，只回文字）、"sm":-1/0/1（剛在設定切了劇情模式；-1 = 沒切）
+//   二進位：這一輪的錄音（16kHz μ-law）
+//   文字 {"t":"end","n":輪號}      錄完了，開始想答案
+//   文字 {"t":"cancel","n":輪號}   打斷：停止這一輪
+//   文字 {"t":"log","n":長度}      下一個二進位訊息是系統紀錄
+//   文字 {"t":"p"}                 保持連線（伺服器回 [0][P]）
+// 伺服器 → 工牌：二進位 [輪號 & 255][種類 T/A/I/E][內容]，語音切成 1KB 以下；一連上先送 [0][I]"S:好感度,保底,劇情模式"
+//   每輪第一句前送 I "M:表情,好感度,保底,劇情模式"
+// 有綁 Durable Object（TALK）就交給它（每則訊息各自計 CPU，免費方案也撐得住），沒有就在這裡直接處理。
+async function handleWs(request, env, url) {
+  if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket\n", { status: 426 });
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  if (env.TALK) return talkRoom(env, id).fetch(request);
+  return wsSession(env, id);
+}
+
+// ---- 網頁版（/web）：密碼登入後打字聊天、看進度。跟工牌共用好感度、劇情進度、對話記憶 ----
+const webDevice = (env) => (env.WEB_DEVICE || (env.DEVICE_IDS || "").split(",")[0] || "").trim().toLowerCase();
+async function webToken(env, id) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.WEB_PASSWORD), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode("passport-web-v1|" + id));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function sameStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+async function webAuthed(request, env, id) {
+  const m = /(?:^|;\s*)pw=([0-9a-f]{64})/.exec(request.headers.get("cookie") || "");
+  return !!m && sameStr(m[1], await webToken(env, id));
+}
+const json = (o, status = 200, extra = {}) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extra } });
+
+async function webState(env, id) {
+  const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
+  const score = a && typeof a.score === "number" ? a.score : AFF_START;
+  const floor = a && typeof a.score === "number" ? (a.floor | 0) : AFF_START;
+  const q = storyProgress(st, score);
+  const strip = (l) => (l || []).map(({ title, ...r }) => r);   // 網頁只顯示章節和狀態，不送標題
+  return { score, floor, mode: st.mode, quests: { main: strip(q.main), side: strip(q.side) } };
+}
+
+async function handleWeb(request, env, url) {
+  const id = webDevice(env);
+  if (request.method === "GET" && (url.pathname === "/web" || url.pathname === "/web/")) {
+    return new Response(WEB_HTML.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+  }
+  // 網頁版的程式和工牌的圖、字型：網址帶版本號，瀏覽器存著用，省免費額度
+  const forever = { "cache-control": "public, max-age=31536000, immutable" };
+  if (request.method === "GET" && url.pathname === "/web/app.js") {
+    return new Response(WEB_APP.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
+  }
+  if (request.method === "GET" && url.pathname === "/web/assets.json") {
+    return new Response(WEB_ASSETS, { headers: { "content-type": "application/json; charset=utf-8", ...forever } });
+  }
+  if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
+  if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);
+  if (request.method === "POST" && url.pathname === "/web/login") {
+    let pw = "";
+    try { pw = String((await request.json()).pw || ""); } catch (e) {}
+    if (!sameStr(pw, env.WEB_PASSWORD)) { await sleep(1000); return json({ ok: false }, 403); }
+    return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
+  }
+  if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
+  if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
+  if (request.method === "POST" && url.pathname === "/web/mode") {
+    let sm = 0;
+    try { sm = (await request.json()).sm ? 1 : 0; } catch (e) {}
+    const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
+    storyRoute(st, "", a && typeof a.score === "number" ? a.score : AFF_START, sm);
+    await stPut(env, id, st);
+    return json(await webState(env, id));
+  }
+  if (request.method === "POST" && url.pathname === "/web/chat") {
+    // 打字送 JSON {text}，按住說話送 16kHz WAV；設定（語音、聲音、劇情模式…）放在網址參數
+    const ct = request.headers.get("content-type") || "";
+    const body = await request.arrayBuffer();
+    if (body.byteLength > 44 + MAX_UPLOAD) return json({ error: "too long" }, 413);
+    const q = new URLSearchParams(url.search);
+    q.set("id", id);
+    return talkRoom(env, id).fetch(new Request(`https://room/webchat?${q}`, { method: "POST", body, headers: { "content-type": ct } }));
+  }
+  return json({ error: "not found" }, 404);
+}
+
+// 在工牌的房間裡回答網頁打的字（對話記憶跟工牌共用）。回傳一行一個 JSON：T 文字、M 表情、A 語音（base64）、E 結束
+function webChat(env, id, state, request) {
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let gone = false;   // 網頁那邊關掉或打斷了：不用再想、再念
+  const line = (o) => (gone ? Promise.resolve() : w.write(enc.encode(JSON.stringify(o) + "\n")).catch(() => { gone = true; }));
+  (async () => {
+    try {
+      const q = new URL(request.url).searchParams;
+      let text = null, wavBytes = null;
+      if ((request.headers.get("content-type") || "").startsWith("audio/wav")) {
+        // 網頁錄的音：只收 16kHz 單聲道 16-bit，拿掉檔頭重新包（跟工牌錄音走同一條路）
+        const u8 = new Uint8Array(await request.arrayBuffer());
+        const dv = new DataView(u8.buffer);
+        const okWav = u8.length > 44 && dv.getUint32(0) === 0x52494646 && dv.getUint16(22, true) === 1 &&
+          dv.getUint32(24, true) === 16000 && dv.getUint16(34, true) === 16;
+        const pcm = okWav ? u8.subarray(44, 44 + ((u8.length - 44) & ~1)) : new Uint8Array(0);
+        if (pcm.length < 16000 * 2 * 0.3) { await line({ t: "T", s: okWav ? "太短了，按住再說一次。" : "錄音格式不對。" }); await line({ t: "E" }); return; }
+        wavBytes = wav(pcm, 16000);
+      } else {
+        let o = {};
+        try { o = JSON.parse(await request.text()); } catch (e) {}
+        text = String(o.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
+        if (!text) { await line({ t: "T", s: "你要說什麼？" }); await line({ t: "E" }); return; }
+        if (o.vo === 0) q.set("vo", "0");
+      }
+      const tenv = voiceFrom(env, { v: q.get("v"), p: q.get("p"), r: q.get("r") });
+      tenv.STORE = state.storage;
+      if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
+      if (q.get("vo") === "0") tenv.SPEAK_OFF = "1";   // 網頁設定「語音」關掉：只回文字
+      if (q.get("ar") === "1") tenv.AFF_RESET = "1";   // 網頁設定裡按了重設好感度
+      const sm = q.get("sm");
+      if (sm === "0" || sm === "1") tenv.STORY_SM = sm;   // 網頁切了劇情模式但當時沒送到
+      const frame = async (type, data) => {
+        if (type === "T") return line({ t: "T", s: dec.decode(data) });
+        if (type === "A") return line({ t: "A", b: Buffer.from(data).toString("base64") });
+        if (type === "E") return line({ t: "E" });
+        const m = dec.decode(data);
+        if (m.startsWith("M:")) return line({ t: "M", m: m.slice(2) });
+      };
+      await runAnswer(tenv, wavBytes, id, frame, () => gone, text);
+    } catch (e) {
+      console.log("web chat failed:", String(e.message || e));
+      try { await line({ t: "T", s: "出錯了：" + shortErr(e) }); } catch (e2) {}
+    } finally {
+      try { await w.close(); } catch (e) {}   // 提早結束（太短、沒字）也要關，不然網頁一直等
+    }
+  })();
+  return new Response(readable, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" } });
+}
+
+// 每台工牌一個房間。預設放在美西（wnam）：Groq 在美國比較近，Google 也不會擋，
+// Gemini 就不用繞 Apps Script。設 TALK_WHERE=off 回到舊的（離工牌最近的）房間。
+function talkRoom(env, id) {
+  const where = env.TALK_WHERE === "off" ? "" : (env.TALK_WHERE || "wnam");
+  const oid = env.TALK.idFromName(where ? `${id}@${where}` : id);
+  return where ? env.TALK.get(oid, { locationHint: where }) : env.TALK.get(oid);
+}
+
+// ---- 劇情模式燒機測試（badge_test.py --story）----
+// POST /storytest?id=工牌ID&on=1 開始（從第 1 題、全新的測試進度開始），on=0 結束並回傳成績。
+// 開著的時候，這台工牌在開發者模式下問的每一題都換成測試題（見 storytest.js），最多 TEST_MINUTES 分鐘。
+async function handleStoryTest(request, env, url) {
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (request.method !== "POST") return new Response("POST only\n", { status: 405 });
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  if (!env.TALK) return new Response("需要 Durable Object（TALK）\n", { status: 500 });
+  return talkRoom(env, id).fetch(new Request(`https://room/stest?id=${encodeURIComponent(id)}&on=${url.searchParams.get("on") === "1" ? 1 : 0}`, { method: "POST" }));
+}
+async function storyTestSet(state, id, on) {
+  const prev = (await state.storage.get("stest")) || null;
+  await state.storage.delete("h:test:" + id);
+  if (on) await state.storage.put("stest", { until: Date.now() + TEST_MINUTES * 60000, i: 0, st: null, done: 0, ok: 0, mode: 0 });
+  else await state.storage.delete("stest");
+  const r = prev ? { done: prev.done | 0, ok: prev.ok | 0, mode: prev.mode | 0 } : { done: 0, ok: 0, mode: 0 };
+  return new Response(JSON.stringify({ on, ...r }), { headers: { "content-type": "application/json" } });
+}
+// 下一題（每 12 題一輪，每輪從全新的測試進度開始）；沒開或過期就回 null
+async function storyTestNext(state, id) {
+  const t = await state.storage.get("stest");
+  if (!t) return null;
+  if (Date.now() > t.until) { await state.storage.delete("stest"); return null; }
+  const list = testItems();
+  const line = t.i % list.length;
+  if (line === 0) { t.st = null; await state.storage.delete("h:test:" + id); }
+  t.i++;
+  await state.storage.put("stest", t);
+  return { line, round: Math.floor((t.i - 1) / list.length) + 1, total: list.length, item: list[line], st: t.st, result: null };
+}
+async function storyTestDone(state, test) {
+  const t = await state.storage.get("stest");
+  if (!t) return;
+  t.st = test.st;
+  if (test.result) { t.done++; if (test.result.ok) t.ok++; if (test.result.modeOk) t.mode++; }
+  await state.storage.put("stest", t);
+}
+
+// 開發者模式：伺服器收到的最後一段錄音，瀏覽器開 /heard?id=工牌ID 就能聽（判斷是麥克風還是辨識的問題）
+async function handleHeard(env, url) {
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  if (!env.TALK) return new Response("需要 Durable Object（TALK）\n", { status: 500 });
+  return talkRoom(env, id).fetch(new Request("https://room/heard"));
+}
+
+export class TalkRoom {
+  constructor(state, env) { this.env = env; this.state = state; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/log") {
+      const env = { ...this.env, STORE: this.state.storage };
+      if (request.method === "POST") { await appendLog(env, "dev", await request.text()); return new Response("ok\n"); }
+      return new Response((await storeGet(env, "log:dev")) || "", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (url.pathname === "/aff" || url.pathname === "/st") {   // 好感度、劇情進度（這個物件的名稱就是工牌 ID）
+      const k = url.pathname.slice(1);
+      if (request.method === "PUT") { await this.state.storage.put(k, await request.json()); return new Response("ok\n"); }
+      return new Response(JSON.stringify((await this.state.storage.get(k)) || null), { headers: { "content-type": "application/json" } });
+    }
+    if (url.pathname === "/stest") return storyTestSet(this.state, (url.searchParams.get("id") || "").toLowerCase(), url.searchParams.get("on") === "1");
+    if (url.pathname === "/webchat") return webChat(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state, request);
+    if (url.pathname === "/heard") {
+      const w = await this.state.storage.get("lastwav");
+      if (!w) return new Response("還沒有錄音（要在工牌開發者模式下問一題）\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response(w, { headers: { "content-type": "audio/wav", "cache-control": "no-store" } });
+    }
+    return wsSession(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state);
+  }
+}
+
+function wsSession(env, id, state = null) {
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  // 2026-03-17 之後的相容日期，二進位訊息預設變成 Blob（new Uint8Array(Blob) 會是空的，錄音全部不見）。
+  // 一定要在 accept() 之前改回 ArrayBuffer。
+  server.binaryType = "arraybuffer";
+  server.accept();
+  let cur = null;        // 正在收錄音的這一輪
+  let running = null;    // 正在回答的那一輪
+  let logNext = 0;       // 下一個二進位訊息是系統紀錄
+  const send = (turn, type, data) => {
+    if (turn.cancelled) return;
+    const MAX = 1024;
+    for (let off = 0; off === 0 || off < data.length; off += MAX) {
+      const piece = data.subarray(off, off + MAX);
+      const out = new Uint8Array(2 + piece.length);
+      out[0] = turn.n & 255;
+      out[1] = type.charCodeAt(0);
+      out.set(piece, 2);
+      try { server.send(out); } catch (e) { turn.cancelled = true; return; }
+      if (data.length === 0) break;
+    }
+  };
+  const cancel = (t) => { if (t && !t.cancelled) { t.cancelled = true; console.log("ws cancel turn", t.n); } };
+  server.addEventListener("message", (ev) => {
+    if (typeof ev.data !== "string") {
+      if (!(ev.data instanceof ArrayBuffer)) { console.log("ws: unexpected binary type", Object.prototype.toString.call(ev.data)); return; }
+      const u8 = new Uint8Array(ev.data);
+      if (logNext) {
+        logNext = 0;
+        appendLog(state ? { ...env, STORE: state.storage } : env, state ? "dev" : id, new TextDecoder().decode(u8))
+          .catch((e) => console.log("log save failed:", String(e.message || e)));
+        return;
+      }
+      if (cur && !cur.ended && cur.bytes + u8.length <= MAX_UPLOAD / 2) { cur.chunks.push(u8); cur.bytes += u8.length; }
+      return;
+    }
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.t === "start") {
+      cancel(cur); cancel(running);
+      cur = { n: m.n | 0, chunks: [], bytes: 0, ended: false, cancelled: false, opts: m };
+    } else if (m.t === "end" && cur && cur.n === (m.n | 0) && !cur.ended) {
+      const turn = cur;
+      turn.ended = true;
+      running = turn;
+      const ulaw = new Uint8Array(turn.bytes);
+      let off = 0;
+      for (const c of turn.chunks) { ulaw.set(c, off); off += c.length; }
+      turn.chunks = null;
+      const pcm = ulawToPcm(ulaw);
+      const tenv = voiceFrom(env, turn.opts);
+      if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
+      if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
+      const frame = async (type, data) => send(turn, type, data);
+      (async () => {
+        // 劇情燒機測試開著（電腦叫的）、工牌又在開發者模式：這一題換成測試題，不動真的進度
+        const test = state && turn.opts.dev ? await storyTestNext(state, id) : null;
+        if (test) {
+          tenv.TEST = test;
+          tenv.SPEAK_OFF = "1";
+        } else {
+          if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
+          if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
+          if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
+          if (typeof turn.opts.bat === "number") { tenv.BAT = turn.opts.bat; tenv.CHG = turn.opts.chg ? 1 : 0; }   // v0.0.51 起：電量（她會說想睡）
+        }
+        if (test) {
+          await runAnswer(tenv, null, id, frame, () => turn.cancelled);
+          await storyTestDone(state, test);
+          return;
+        }
+        if (pcm.length < 16000 * 2 * 0.3) {
+          send(turn, "T", new TextEncoder().encode("太短了，按一下再說一次。"));
+          send(turn, "E", new Uint8Array(0));
+          return;
+        }
+        const wavBytes = wav(pcm, 16000);
+        if (state && tenv.DEV_INFO === "1") {
+          state.storage.put("lastwav", wavBytes).catch((e) => console.log("lastwav save failed:", String(e.message || e)));
+        }
+        await runAnswer(tenv, wavBytes, id, frame, () => turn.cancelled);
+      })().catch((e) => console.log("ws turn failed:", String(e.message || e)));
+    } else if (m.t === "cancel") {
+      if (running && running.n === (m.n | 0)) cancel(running);
+      if (cur && cur.n === (m.n | 0)) cancel(cur);
+    } else if (m.t === "log") {
+      logNext = 1;
+    } else if (m.t === "p") {
+      // 回一聲讓工牌知道連線還活著（輪號 0、種類 P）
+      try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }
+    }
+  });
+  // 一連上就先送目前的好感度和劇情模式（輪號 0、I "S:分數,保底,模式"），工牌開機就能畫出愛心、切對顏色。
+  // 只讀：不抽當天的心情、不寫入（每天的變化等第一次聊天才算）。還沒有分數就不送。
+  if (id && env.AFF !== "0") {
+    const aenv = Object.create(env);
+    if (state) { aenv.STORE = state.storage; if (env.TALK_WHERE === "off") aenv.AFF_LOCAL = true; }
+    Promise.all([affGet(aenv, id), env.STORY !== "0" ? stGet(aenv, id) : null]).then(([a, st]) => {
+      if (!a || typeof a.score !== "number") return;
+      const t = new TextEncoder().encode(`S:${a.score},${a.floor | 0},${st && st.mode ? 1 : 0}`);
+      const out = new Uint8Array(2 + t.length);
+      out[0] = 0; out[1] = 73;   // 'I'
+      out.set(t, 2);
+      try { server.send(out); } catch (e) { /* 已經斷了 */ }
+    }).catch((e) => console.log("aff sync failed:", String(e.message || e).slice(0, 80)));
+  }
+  const closeAll = () => { cancel(cur); cancel(running); if (BUDGET) azureBudgetSave(env, BUDGET.b, true); };
+  server.addEventListener("close", closeAll);
+  server.addEventListener("error", closeAll);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+// 常開連線送來的語音設定（跟 x-voice 等標頭同樣的檢查）
+function voiceFrom(env, o) {
+  const ok = (v, re) => (typeof v === "string" && re.test(v) ? v : null);
+  const e = Object.create(env);
+  e.TTS_VOICE = ok(o.v, /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
+  e.TTS_PITCH = ok(o.p, /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
+  e.TTS_RATE = ok(o.r, /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  if (o.edge) e.TTS_FORCE_EDGE = "1";
+  e.DEV_INFO = o.dev ? "1" : "";
+  return lazyProsody(e);
+}
+
+// 工牌設定選單選的聲音／音調／語速（x-voice、x-pitch、x-rate），格式不對就用預設
+function withVoice(request, env) {
+  const pick = (name, re) => {
+    const v = request.headers.get(name);
+    return v && re.test(v) ? v : null;
+  };
+  const e = Object.create(env);   // 保留 env 裡的金鑰和 KV，只蓋掉語音設定
+  e.TTS_VOICE = pick("x-voice", /^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/) || env.TTS_VOICE;
+  e.TTS_PITCH = pick("x-pitch", /^[+-]\d{1,2}Hz$/) || env.TTS_PITCH;
+  e.TTS_RATE = pick("x-rate", /^[+-]\d{1,2}%$/) || env.TTS_RATE;
+  // 工牌開發者模式：x-tts: edge = 這次只用 Edge（比較 Azure／Edge 用）；x-dev: 1 = 結尾多送一格除錯資訊
+  if (request.headers.get("x-tts") === "edge") e.TTS_FORCE_EDGE = "1";
+  e.DEV_INFO = request.headers.get("x-dev") === "1" ? "1" : "";
+  if (request.headers.get("x-aff-reset") === "1") e.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
+  if (request.headers.get("x-speak") === "0") e.SPEAK_OFF = "1";        // 工牌設定「語音」關掉
+  const sm = request.headers.get("x-story");
+  if (sm === "0" || sm === "1") e.STORY_SM = sm;                         // 工牌設定剛切了劇情模式
+  return lazyProsody(e);
+}
+
+// 慵懶語氣：語速再慢一點、音調再低一點（加在工牌設定的值上面）
+function lazyProsody(env) {
+  const e = Object.create(env);
+  const dr = parseInt(env.LAZY_RATE ?? "-8", 10) || 0;
+  const dp = parseInt(env.LAZY_PITCH ?? "-10", 10) || 0;
+  const r = parseInt(env.TTS_RATE || "+10%", 10) + dr;
+  const p = parseInt(env.TTS_PITCH || "+25Hz", 10) + dp;
+  const sign = (n) => (n >= 0 ? "+" : "") + n;
+  e.TTS_RATE = sign(Math.max(-50, Math.min(50, r))) + "%";
+  e.TTS_PITCH = sign(Math.max(-50, Math.min(50, p))) + "Hz";
+  return e;
+}
+
+// 語音關掉時用：不合成，只照順序通知「這句送出去了」（被打斷時記得講到哪）
+function silentSpeaker() {
+  return { stats: { azure: 0, edge: 0 }, add(text, onStart = null) { if (onStart) onStart(); }, async finish() {} };
+}
+
+// 語音合成排隊：最多同時合成 2 句（先把下一句準備好），但一定照順序送出
+function makeSpeaker(env, write, cancelled = () => false) {
+  let chain = Promise.resolve();
+  let active = 0;
+  // 有設 Azure：先把這個月用了多少字讀出來（跟聽寫同時進行，不拖慢）
+  const budget = azureEnabled(env) && env.TTS_FORCE_EDGE !== "1" ? azureBudgetLoad(env) : null;
+  const stats = { azure: 0, edge: 0 };
+  // 沒有 Azure：第一句的 Edge 語音連線現在就先開（跟聽寫、AI 回答同時進行），第一句好了就不用再等連線
+  let warm = budget ? null : edgeOpen().catch((e) => { console.log("edge preopen failed:", String(e.message || e).slice(0, 80)); return null; });
+  const waiters = [];
+  const acquire = () => (active < 2 ? (active++, Promise.resolve()) : new Promise((r) => waiters.push(r)));
+  const release = () => {
+    const next = waiters.shift();
+    if (next) next();
+    else active--;
+  };
+  return {
+    stats,
+    add(text, onStart = null) {
+      const job = { buf: [], live: false };
+      // 第一段語音真的送出去時通知（被打斷時用來知道講到哪一句）
+      const out = (c) => {
+        if (cancelled()) return;
+        if (onStart) { onStart(); onStart = null; }
+        return write(c);
+      };
+      job.done = acquire()
+        .then(async () => {
+          if (cancelled()) return;   // 被打斷了：後面的句子不用再合成
+          let got = 0;
+          const onChunk = (c) => { got++; return job.live ? out(c) : void job.buf.push(c); };
+          if (budget) {
+            const b = await budget;
+            try {
+              if (await azureSpeak(env, b, text, onChunk)) { stats.azure++; return; }
+            } catch (e) {
+              if (got) throw e;   // 已經念出一部分就不重來
+              console.log("azure failed, using edge:", String(e.message || e).slice(0, 80));
+            }
+          }
+          const pre = warm ? await warm : null;
+          warm = null;
+          if (pre) {
+            try {
+              const r = await edgeSpeak(env, pre, text, null, onChunk);
+              stats.edge++;
+              return r;
+            } catch (e) {
+              if (got) throw e;   // 已經念出一部分就不重來
+              console.log("edge preopened conn failed, retry:", String(e.message || e).slice(0, 80));
+            }
+          }
+          const r = await edgeTts(env, text, null, onChunk);
+          stats.edge++;
+          return r;
+        })
+        .catch((e) => console.log("tts failed:", String(e.message || e).slice(0, 80)))
+        .finally(release);
+      chain = chain.then(async () => {
+        for (const c of job.buf) await out(c);     // 先送已經合成好的部分
+        job.buf = [];
+        job.live = true;                            // 之後收到的直接送
+        await job.done;
+      });
+    },
+    async finish() {
+      if (warm) warm.then((c) => { try { c && c.ws.close(); } catch (e) {} });   // 沒用到的預開連線關掉
+      warm = null;
+      await chain;
+      if (budget) await azureBudgetSave(env, await budget);
+    },
+  };
+}
+
+// Groq 串流回答：每湊滿一句（。！？或換行）就交給 onSentence；回傳完整回答
+// 先用大模型（準），額度用完或出錯就自動改用小模型（快）
+async function groqStream(env, heard, hist, onSentence, trace = {}) {
+  const started = { v: false };   // 已經開始講了就不能換模型重講
+  let last = null;
+  for (const m of chatModels(env)) {
+    if (groqCooling(m)) continue;
+    try {
+      trace.chat = `groq:${shortModel(m)}`;
+      return await groqStreamWith(env, m, heard, hist, onSentence, started, trace);
+    } catch (e) {
+      last = e;
+      noteErr(trace, shortModel(m), e);
+      if (started.v) throw e;
+      console.log("groq chat", m, "failed:", String(e.message || e).slice(0, 120));
+    }
+  }
+  throw last || new Error("all groq chat models cooling");
+}
+
+// 一點一點收到的文字切成句子：一句完整了就交出去合成語音（第一句太長就在逗號先切）
+function sentenceFeeder(onSentence, started) {
+  let buf = "", n = 0;
+  const flush = async (force) => {
+    for (;;) {
+      let idx = -1;
+      const m = /[。！？!?；;\n]/.exec(buf);
+      if (m) idx = m.index;
+      else if (n === 0 && buf.length >= 14) {
+        const c = buf.search(/[，,、：]/);
+        if (c >= 6) idx = c;
+      }
+      if (idx < 0) break;
+      const piece = buf.slice(0, idx + 1).trim();
+      buf = buf.slice(idx + 1);
+      if (piece) { n++; started.v = true; await onSentence(piece); }
+    }
+    if (force && buf.trim()) { n++; started.v = true; await onSentence(buf.trim()); buf = ""; }
+  };
+  return { push: (t) => { buf += t; return flush(false); }, end: () => flush(true) };
+}
+
+async function groqStreamWith(env, model, heard, hist, onSentence, started, trace) {
+  const body = {
+    model,
+    stream: true,
+    messages: [
+      { role: "system", content: systemPrompt(env) },
+      ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
+      { role: "user", content: heard },
+    ],
+    max_completion_tokens: 600,
+    temperature: 0.3,
+  };
+  if (model.startsWith("qwen/")) {
+    body.reasoning_effort = "none";      // 不要先想，直接回答
+    body.reasoning_format = "hidden";
+  }
+  if (model.startsWith("openai/gpt-oss")) {
+    body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
+    // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
+    if (env.WEB_SEARCH !== "0") {
+      body.tools = [{ type: "browser_search" }];
+      body.tool_choice = "auto";
+    }
+  }
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (res.status === 429) groqCoolDown(model, res);
+  if (!res.ok) throw new Error(`${res.status} chat ${(await res.text()).slice(0, 160)}`);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let pending = "", full = "";
+  const feed = sentenceFeeder(onSentence, started);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    pending += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let c = "";
+      try {
+        const j = JSON.parse(data);
+        c = j?.choices?.[0]?.delta?.content || "";
+        const tok = j?.x_groq?.usage?.total_tokens || j?.usage?.total_tokens;
+        if (tok && trace) trace.gtok = (trace.gtok || 0) + tok;
+      } catch (e) {}
+      if (c) { full += c; await feed.push(c); }
+    }
+  }
+  await feed.end();
+  if (!full.trim()) throw new Error("empty groq answer");
+  console.log("model", model);
+  return full.trim();
+}
+
+// Groq 每個模型各自有每天的免費次數。某個模型回 429（今天額度用完）就記住，
+// 冷卻期間直接跳過，不要每題都先白問一次。冷卻時間照 Groq 給的 retry-after，沒給就 10 分鐘。
+const GROQ_COOL = new Map();
+function groqCooling(model) {
+  const until = GROQ_COOL.get(model) || 0;
+  return Date.now() < until;
+}
+function groqCoolDown(model, res) {
+  const ra = parseFloat(res.headers.get("retry-after") || "");
+  const sec = Math.min(6 * 3600, Math.max(30, Number.isFinite(ra) ? ra : 600));
+  GROQ_COOL.set(model, Date.now() + sec * 1000);
+  console.log("groq", model, "quota out, skip for", Math.round(sec), "s");
+}
+const shortModel = (m) => String(m).replace(/^.*\//, "");
+const sttModels = (env) => [...new Set([env.GROQ_STT_MODEL || "whisper-large-v3-turbo", "whisper-large-v3"])];
+// 三個模型的免費額度各算各的（每分鐘 8K 字詞、每天 20 萬字詞），一個用完換下一個。
+// gpt-oss 會上網查，查一次就吃掉好幾千字詞，連問幾題就到每分鐘上限；Qwen 不上網，但很快、額度另外算。
+const chatModels = (env) => [...new Set([env.GROQ_MODEL_MAIN || "openai/gpt-oss-120b", env.GROQ_MODEL || "openai/gpt-oss-20b",
+  env.GROQ_MODEL_3 || "qwen/qwen3.8-27b"].filter((m) => m !== "off"))];
+// Gemini 的備用：第一個太忙（503）或太慢，馬上換下一個，不在同一個模型上重試
+const geminiModels = (env) => [...new Set([env.CHAT_MODEL || "gemini-flash-lite-latest", env.GEMINI_BACKUP || "gemini-flash-latest"].filter((m) => m !== "off"))];
+// Groq 的聽寫和回答今天都用完了：改用 Gemini 一次「聽＋答」，省掉一趟來回（約少等一半）
+// （聽寫用完就整個交給 Gemini：一次聽＋答比「Gemini 聽、再請別人答」少一趟）
+const groqAllOut = (env) => sttModels(env).every(groqCooling);
+const noteErr = (trace, what, e) => {
+  const code = (String(e?.message || e).match(/^\d{3}/) || ["err"])[0];
+  const w = what.replace("whisper-large-v3-turbo", "turbo").replace("whisper-large-v3", "v3").replace("gpt-oss-", "").replace("-latest", "").replace("qwen3.8-", "qwen");
+  trace.err = (trace.err ? trace.err + "," : "") + `${w}:${code}`;
+};
+
+async function groqTranscribe(env, wavBytes, model, trace) {
+  const fd = new FormData();
+  fd.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
+  fd.append("model", model);
+  fd.append("language", "zh");
+  fd.append("prompt", "以下是台灣人用繁體中文說的話。");
+  fd.append("response_format", "json");
+  const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: fd,
+    signal: AbortSignal.timeout(budgetMs(trace, 6000)),
+  });
+  if (res.status === 429) groqCoolDown(model, res);
+  if (!res.ok) throw new Error(`${res.status} stt ${(await res.text()).slice(0, 160)}`);
+  const j = await res.json();
+  return String(j.text || "").trim();
+}
+
+// 語音辨識：先用 Groq（快）。兩個 Whisper 模型各有每天的次數，一個用完換另一個；
+// 都用完或出錯，才改請 Gemini 聽錄音、逐字寫下來（慢很多）
+async function transcribe(env, wavBytes, trace = {}) {
+  const t0 = Date.now();
+  let last = null;
+  for (const m of sttModels(env)) {
+    if (groqCooling(m)) continue;
+    try {
+      const heard = await groqTranscribe(env, wavBytes, m, trace);
+      trace.stt = `groq:${shortModel(m)} ${Date.now() - t0}ms`;
+      return heard;
+    } catch (e) {
+      last = e;
+      noteErr(trace, shortModel(m), e);
+      console.log("groq stt", m, "failed:", String(e.message || e).slice(0, 120));
+    }
+  }
+  {
+    const e = last || new Error("all groq stt models cooling");
+    console.log("groq stt unavailable, trying gemini:", String(e.message || e).slice(0, 120));
+    try {
+      const heard = await geminiTranscribe(env, wavBytes, trace);
+      trace.stt = `gemini ${Date.now() - t0}ms`;
+      console.log("gemini stt ok:", heard.slice(0, 60));
+      return heard;
+    } catch (e2) {
+      console.log("gemini stt failed:", String(e2.message || e2).slice(0, 120));
+      throw svcErr("語音辨識", e2);
+    }
+  }
+}
+
+async function geminiTranscribe(env, wavBytes, trace) {
+  let last = null;
+  const models = env.STT_GEMINI_MODEL ? [env.STT_GEMINI_MODEL] : geminiModels(env);
+  for (const model of models) {
+    try {
+      return await geminiTranscribeWith(env, wavBytes, trace, model);
+    } catch (e) {
+      last = e;
+      noteErr(trace, "gem-" + shortModel(model).replace("gemini-", ""), e);
+      console.log("gemini stt", model, "failed:", String(e.message || e).slice(0, 100));
+    }
+  }
+  throw last;
+}
+
+async function geminiTranscribeWith(env, wavBytes, trace, model) {
+  const body = {
+    contents: [{
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+        { text: "把錄音裡的人說的話逐字寫成繁體中文（台灣用語）。只輸出聽到的話，不要回答、不要加說明或標點以外的符號。完全聽不到人說話就什麼都不輸出。" },
+      ],
+    }],
+    generationConfig: { maxOutputTokens: 200, temperature: 0 },
+  };
+  const data = await gemini(env, model, body, 6000, trace);
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts.map((p) => (p.thought ? "" : p.text || "")).join("").trim();
+}
+
+// Gemini 串流（只有直接連得到才行，Apps Script 不能串流）：邊產生邊交出文字。
+// 第一段文字 firstMs 內沒來就放棄（換下一個模型），不要乾等。
+async function geminiStreamDirect(env, model, body, onText, trace, firstMs = 6000) {
+  const first = new AbortController();
+  const timer = setTimeout(() => first.abort(new Error("timeout (gemini first words)")), budgetMs(trace, firstMs));
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+      signal: AbortSignal.any([first.signal, AbortSignal.timeout(budgetMs(trace, 20000))]),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let pending = "", got = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, nl).trim();
+        pending = pending.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        let t = "";
+        try {
+          t = (JSON.parse(line.slice(5))?.candidates?.[0]?.content?.parts || []).map((p) => (p.thought ? "" : p.text || "")).join("");
+        } catch (e) {}
+        if (!t) continue;
+        if (!got) { got = true; clearTimeout(timer); }
+        await onText(t);
+      }
+    }
+    if (!got) throw new Error("empty gemini answer");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 請 Gemini 回答：能直接連就串流（第一句一好就先念），不行才走 Apps Script 一次拿整段。
+// 一個模型太忙（503）、逾時或額度用完，還沒開口就馬上換下一個模型。
+// makeSink() 每次嘗試給一個新的 { push(文字), end() }
+async function geminiRun(env, body, makeSink, trace, started) {
+  let last = null;
+  for (const model of geminiModels(env)) {
+    const sink = makeSink();
+    try {
+      let streamed = false;
+      if (!env.GAS_URL || (GEMINI_DIRECT_OK !== false && env.GEMINI_DIRECT !== "0")) {
+        try {
+          trace.gem = `stream:${shortModel(model)}`;
+          await geminiStreamDirect(env, model, body, (t) => sink.push(t), trace);
+          GEMINI_DIRECT_OK = true;
+          streamed = true;
+        } catch (e) {
+          const m = String(e.message || e);
+          if (started.v || m === CANCELLED || !env.GAS_URL || !/location|FAILED_PRECONDITION|^403/i.test(m)) throw e;
+          GEMINI_DIRECT_OK = false;
+          console.log("gemini direct blocked here, using Apps Script:", m.slice(0, 100));
+        }
+      }
+      if (!streamed) {
+        trace.gem = `gas:${shortModel(model)}`;
+        const data = await gemini(env, model, body, 8000, trace);
+        const t = (data?.candidates?.[0]?.content?.parts || []).map((p) => (p.thought ? "" : p.text || "")).join("");
+        if (!t.trim()) throw new Error("empty gemini answer");
+        await sink.push(t);
+      }
+      await sink.end();
+      trace.gm = (trace.gm || 0) + 1;
+      return;
+    } catch (e) {
+      last = e;
+      const m = String(e.message || e);
+      if (started.v || m === CANCELLED) throw e;
+      noteErr(trace, "gem-" + shortModel(model).replace("gemini-", ""), e);
+      console.log("gemini", model, "failed:", m.slice(0, 120));
+    }
+  }
+  throw last || new Error("no gemini model");
+}
+
+const answerBody = (heard, hist, env) => ({
+  systemInstruction: { parts: [{ text: systemPrompt(env) }] },
+  contents: [
+    ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
+    { role: "user", parts: [{ text: heard }] },
+  ],
+  generationConfig: { maxOutputTokens: 400, temperature: 0.7 },
+});
+
+const listenAnswerBody = (wavBytes, hist, env) => ({
+  systemInstruction: { parts: [{ text: systemPrompt(env) }] },
+  contents: [
+    ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
+    {
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+        { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文）。第二行開始寫「答：」加上你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
+      ],
+    },
+  ],
+  generationConfig: { maxOutputTokens: 500, temperature: 0.5 },
+});
+
+// Gemini 一次聽錄音＋回答（Groq 今天額度都用完時用）。回傳 { heard, answer }
+async function geminiListenAnswer(env, wavBytes, hist = [], trace) {
+  const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
+  const body = {
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
+    contents: [
+      ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
+      {
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
+          { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文）。第二行開始寫「答：」加上你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
+        ],
+      },
+    ],
+    generationConfig: { maxOutputTokens: 400, temperature: 0.5 },
+  };
+  const data = await retry(() => gemini(env, model, body, 10000, trace));
+  const t = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("").trim();
+  const m = /問[:：]\s*([^\n]*)\n?([\s\S]*)/.exec(t);
+  if (!m) return { heard: "", answer: "" };
+  const heard = m[1].trim();
+  const answer = m[2].replace(/^\s*答[:：]\s*/, "").trim();
+  return { heard, answer };
+}
+
+async function groqChat(env, heard, hist = []) {
+  const model = env.GROQ_MODEL || "openai/gpt-oss-20b";
+  const body = {
+    model,
+    messages: [
+      { role: "system", content: systemPrompt(env) },
+      ...hist.flatMap((h) => [{ role: "user", content: h.u }, { role: "assistant", content: h.a }]),
+      { role: "user", content: heard },
+    ],
+    max_completion_tokens: 600,
+    temperature: 0.3,
+  };
+  if (model.startsWith("qwen/")) {
+    body.reasoning_effort = "none";      // 不要先想，直接回答
+    body.reasoning_format = "hidden";
+  }
+  if (model.startsWith("openai/gpt-oss")) {
+    body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
+    // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
+    if (env.WEB_SEARCH !== "0") {
+      body.tools = [{ type: "browser_search" }];
+      body.tool_choice = "auto";
+    }
+  }
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) throw new Error(`${res.status} chat ${(await res.text()).slice(0, 160)}`);
+  const j = await res.json();
+  const t = String(j?.choices?.[0]?.message?.content || "").trim();
+  if (!t) throw new Error("empty groq answer");
+  return t;
+}
+
+async function geminiText(env, heard, hist = [], trace) {
+  const model = env.CHAT_MODEL || "gemini-flash-lite-latest";
+  const body = {
+    systemInstruction: { parts: [{ text: systemPrompt(env) }] },
+    contents: [
+      ...hist.flatMap((h) => [{ role: "user", parts: [{ text: h.u }] }, { role: "model", parts: [{ text: h.a }] }]),
+      { role: "user", parts: [{ text: heard }] },
+    ],
+    generationConfig: { maxOutputTokens: 300, temperature: 0.7 },
+  };
+  const data = await retry(() => gemini(env, model, body, 7000, trace));
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const t = parts.map((p) => p.text || "").join("").trim();
+  if (!t) throw new Error("empty gemini answer");
+  return t;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---- 微軟 Edge 線上語音（免費、非官方介面，微軟改規則時可能失效）----
+// 協定與 Sec-MS-GEC 金鑰演算法參考 github.com/rany2/edge-tts（drm.py / communicate.py）。
+
+const EDGE_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const EDGE_VERSION = "143.0.3650.75";
+
+const INIT = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+const STATE = [0xfd9fbea2, 0x91243ce7, 0xbe499094, 0xcd2e1e0a, 0x6c006f49, 0x04bd35ab, 0xfeb0a7e4, 0x03effbd2];
+const SCHED = [0xeb24bf9e, 0x1558691f, 0xa0c09ee2, 0x0cfa32ba, 0xa622ee8c, 0xd1dd9491, 0xc0dd25a0, 0xf9e70ab6, 0xf0c31573, 0x7058ce4e, 0x7188e606, 0x00e5ab33, 0xd258b060, 0x72766564];
+const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+const ADJ = 0xc9dc06a7;
+const KB = K.slice(); KB[14] = ADJ;
+const CS = [[0xe82e91b1, 0xb32700d0], [0x44de24c6, 0x88dff51d], [0x3beb65bc, 0x29514038], [0xc89c5933, 0xb328cbdf], [0x8d1ec211, 0xd405b4d5], [0x314ef5d5, 0x26e55f3c], [0xe92491b1, 0x607801c6], [0xf0a5b9d5, 0x82b2c1fb], [0x06064cf3, 0xfa51a3da], [0xda79fa60, 0x207cc464], [0xbed20560, 0x3c3c74f3], [0x89f9c9f8, 0xd2d14b61], [0x35fa38c6, 0xbb04a2c1], [0xcb49e3c6, 0xc5626167]];
+
+const u = (x) => x >>> 0;
+const rotr = (x, n) => u((x >>> n) | (x << (32 - n)));
+const rol16 = (x) => u((x << 16) | (x >>> 16));
+const mul = (a, b) => u(Math.imul(a, b));
+const s0 = (x) => u(rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3));
+const s1 = (x) => u(rotr(x, 17) ^ rotr(x, 19) ^ (x >>> 10));
+
+function rounds(st, w, first = 0) {
+  let [a, b, c, d, e, f, g, h] = st;
+  const k = first === 14 ? KB : K;
+  for (let i = first; i < 64; i++) {
+    const t1 = u(h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + u(g ^ (e & (f ^ g))) + k[i] + w[i]);
+    const t2 = u((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + u((a & b) | (c & (a | b))));
+    h = g; g = f; f = e; e = u(d + t1); d = c; c = b; b = a; a = u(t1 + t2);
+  }
+  return [a, b, c, d, e, f, g, h];
+}
+function expand(w, from = 16) {
+  for (let i = from; i < 64; i++) w.push(u(s1(w[i - 2]) + w[i - 7] + s0(w[i - 15]) + w[i - 16]));
+}
+const be = (b, o, n) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + b[o + i]; return v; };
+
+function shaInit(d) {
+  const w = new Array(14).fill(0);
+  w.push(be(d, 0, 3)); w.push(be(d, 3, 4));
+  for (let i = 16; i < 30; i++) {
+    let v = SCHED[i - 16];
+    if (i - 2 >= 14) v += i === 16 ? u(s1(w[i - 2]) ^ 0x000b92c0) : s1(w[i - 2]);
+    if (i - 7 >= 14) v += w[i - 7];
+    if (i - 15 >= 14) v += i === 29 ? u(s0(w[i - 15]) ^ 0x059c0b80) : s0(w[i - 15]);
+    w.push(u(v));
+  }
+  w.push(u(s1(w[28]) + w[23] + s0(w[15]) + w[14] + ADJ - K[14]));
+  expand(w, 31);
+  const wk = rounds(STATE, w, 14);
+  return INIT.map((x, i) => u(x + wk[i]));
+}
+function sha(data) {
+  const len = 57 + data.length;
+  const padLen = (((55 - len) % 64) + 64) % 64;
+  const rest = data.slice(7);
+  const p = new Uint8Array(rest.length + 1 + padLen + 8);
+  p.set(rest); p[rest.length] = 0x80;
+  const bits = len * 8;
+  const dv = new DataView(p.buffer);
+  dv.setUint32(p.length - 8, Math.floor(bits / 2 ** 32)); dv.setUint32(p.length - 4, bits >>> 0);
+  let st = shaInit(data.slice(0, 7));
+  for (let o = 0; o < p.length; o += 64) {
+    const w = []; for (let i = 0; i < 16; i++) w.push(dv.getUint32(o + i * 4));
+    expand(w);
+    const wk = rounds(st, w);
+    st = st.map((x, i) => u(x + wk[i]));
+  }
+  const out = new Uint8Array(32); const od = new DataView(out.buffer);
+  st.forEach((x, i) => od.setUint32(i * 4, x));
+  return out;
+}
+function cs64(data, dg) {
+  const dd = new DataView(dg.buffer);
+  const ka = u(dd.getUint32(0, true) | 1), kb = u(dd.getUint32(4, true) | 1);
+  const fac = [mul(ka, 0x82893933), mul(kb, 0x82893933)];
+  const terms = CS.map(([c], i) => mul(c, fac[i % 2]));
+  const offs = CS.map(([, o]) => o);
+  const raw = new Uint8Array(1 + data.length); raw.set(data, 1);
+  const pl = raw.length + ((4 - (raw.length % 4)) % 4);
+  const pd = new Uint8Array(pl); pd.set(raw);
+  const pv = new DataView(pd.buffer);
+  const words = []; for (let i = 0; i < pl; i += 4) words.push(pv.getUint32(i, true));
+  if (words.length % 2) words.push(0);
+  words.forEach((wd, i) => {
+    let t = mul(wd, i % 2 === 0 ? ka : kb);
+    let of = mul(rol16(wd), i % 2 === 0 ? 0xef0569fb : 0xc31713db);
+    if (i === 0) { t = u(t + mul(0xf2f90b1a, fac[0])); of = u(of + 0x0b1a0000); }
+    terms.push(t); offs.push(of);
+  });
+  let sa = 0, sl = 0, s = 0, acc = 0;
+  for (let i = 0; i < terms.length; i += 2) {
+    const x = terms[i], y = terms[i + 1];
+    let t = rol16(u(offs[i] + x)); let q = mul(t, 0x76f50f34);
+    sa = u(sa + u(mul(rol16(q), 0xc3efea97) + q));
+    t = rol16(u(offs[i + 1] + y)); q = mul(t, 0x1881ce3c);
+    sl = u(mul(rol16(q), 0x35bd1ec9) + q);
+    sa = u(sa + sl);
+    s = u(mul(s, ka) + x);
+    s = mul(rol16(s), 0xcf98b111); s = mul(rol16(s), 0x87085b9f); s = mul(rol16(s), 0x12ceb96d); s = mul(rol16(s), 0x257e1d83);
+    acc = u(acc + s);
+    t = u(mul(s, kb) + y);
+    t = mul(rol16(t), 0xa27416f5); t = mul(rol16(t), 0xd38396ff);
+    s = mul(rol16(mul(rol16(t), 0x7c932b89)), 0xbfa49f69);
+    acc = u(acc + s);
+  }
+  return [u(sl ^ s), u(sa ^ acc)];
+}
+const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+
+function secMsGec(unixSec = Date.now() / 1000) {
+  let t = Math.floor(unixSec) + 11644473600;
+  t -= t % 300;
+  const ticks = BigInt(t) * 10000000n;
+  const data = new TextEncoder().encode(ticks.toString() + EDGE_TOKEN);
+  const dg = sha(data);
+  const [c0, c1] = cs64(data, dg);
+  const cb = new Uint8Array(8); const cv = new DataView(cb.buffer);
+  cv.setUint32(0, c0, true); cv.setUint32(4, c1, true);
+  return hex(cb) + "-" + hex(dg);
+}
+
+
+
+// ---- 微軟 Azure 官方語音（有設金鑰才用）＋防扣款上限 ----
+function azureEnabled(env) {
+  return !!(env.AZURE_SPEECH_KEY && env.AZURE_SPEECH_REGION && env.MEM);   // 沒有 KV 就沒辦法記字數，乾脆不用
+}
+
+// Azure 計費：中日韓文字一個算 2 個字
+function azureChars(text) {
+  let n = 0;
+  for (const ch of text) n += ch.codePointAt(0) >= 0x2e80 ? 2 : 1;
+  return n;
+}
+
+function azureMonthKey() {
+  return "azure:chars:" + new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 7);   // 台灣時間的年-月
+}
+
+// 這個月用了多少字：記在記憶體裡，最多 10 分鐘才寫回 KV 一次（連線關掉、額度用完時馬上寫）。
+// 以前每題都寫，燒機一天就用掉 KV 免費寫入額度（每天 1000 次）的一半。
+// 程式被雲端回收時最多少記 10 分鐘的字數；上限 45 萬字比免費 50 萬字留了 5 萬字的空間。
+let BUDGET = null;   // { b, loadedAt, savedAt }
+const BUDGET_SAVE_MS = 10 * 60 * 1000;
+
+async function azureBudgetLoad(env) {
+  const key = azureMonthKey();
+  if (BUDGET && BUDGET.b.key === key && Date.now() - BUDGET.loadedAt < 3600 * 1000) return BUDGET.b;
+  if (BUDGET && BUDGET.b.dirty) await azureBudgetSave(env, BUDGET.b, true);   // 換月或太久沒讀：先把還沒寫的存起來
+  const b = { key, used: 0, off: false, dirty: false };
+  let ok = true;
+  try {
+    const v = await env.MEM.get(b.key, "json");
+    if (v) { b.used = v.used || 0; b.off = !!v.off; }
+  } catch (e) {
+    console.log("azure budget read failed:", String(e.message || e).slice(0, 80));
+    b.off = true;   // 讀不到用量就不用 Azure，免得超過
+    ok = false;
+  }
+  if (ok) BUDGET = { b, loadedAt: Date.now(), savedAt: Date.now() };   // 讀失敗不記住，下一題再讀一次
+  return b;
+}
+
+async function azureBudgetSave(env, b, force = false) {
+  if (!b || !b.dirty) return;
+  const mine = BUDGET && BUDGET.b === b;
+  if (mine && !force && !b.off && Date.now() - BUDGET.savedAt < BUDGET_SAVE_MS) return;
+  try {
+    b.dirty = false;
+    if (mine) BUDGET.savedAt = Date.now();
+    await env.MEM.put(b.key, JSON.stringify({ used: b.used, off: b.off }), { expirationTtl: 40 * 86400 });
+    console.log("azure month", b.key, "used", b.used, b.off ? "(off)" : "");
+  } catch (e) {
+    b.dirty = true;
+    console.log("azure budget save failed:", String(e.message || e).slice(0, 80));
+  }
+}
+
+// 用 Azure 念一句，邊收邊交出 MP3。回傳 true = 念好了；false = 這個月額度到了，請改用 Edge
+const AZURE_PIECE = 1024;
+async function azureSpeak(env, b, text, onChunk) {
+  const cap = parseInt(env.AZURE_MONTH_CAP || "450000", 10);
+  const cost = azureChars(text);
+  if (b.off || b.used + cost > cap) {
+    if (!b.off) { b.off = true; b.dirty = true; console.log("azure monthly cap reached:", b.used); }
+    return false;
+  }
+  const voice = env.TTS_VOICE || "zh-TW-HsiaoChenNeural";
+  const safe = text.replace(/[<>&]/g, " ");
+  const ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-TW'>" +
+    `<voice name='${voice}'><prosody pitch='${env.TTS_PITCH || "+25Hz"}' rate='${env.TTS_RATE || "+10%"}'>${safe}</prosody></voice></speak>`;
+  const region = String(env.AZURE_SPEECH_REGION).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const res = await fetch(`https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+    method: "POST",
+    headers: {
+      "Ocp-Apim-Subscription-Key": env.AZURE_SPEECH_KEY,
+      "Content-Type": "application/ssml+xml",
+      "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+      "User-Agent": "passport-relay",
+    },
+    body: ssml,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    // 403：免費額度用完或訂閱有問題 → 這個月都不用 Azure；401 金鑰錯、429 太頻繁、其他錯誤 → 這句改用 Edge
+    if (res.status === 403) { b.off = true; b.dirty = true; }
+    throw new Error(`azure ${res.status}`);
+  }
+  b.used += cost;   // 微軟收下了才算
+  b.dirty = true;
+  const reader = res.body.getReader();
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    // 切成小段再送：一次送一大塊，Cloudflare 會包成 16KB 的加密封包，工牌（沒有 PSRAM）要一次配 16KB 才解得開
+    for (let i = 0; value && i < value.length; i += AZURE_PIECE) {
+      const piece = value.subarray(i, i + AZURE_PIECE);
+      total += piece.length;
+      await onChunk(piece);
+    }
+  }
+  if (!total) throw new Error("azure no audio");
+  return true;
+}
+
+function edgeVoiceName(v) {
+  // "zh-TW-HsiaoChenNeural" → "Microsoft Server Speech Text to Speech Voice (zh-TW, HsiaoChenNeural)"
+  const m = /^([a-z]{2,3}-[A-Z]{2,4})-(.+)$/.exec(v);
+  return m ? `Microsoft Server Speech Text to Speech Voice (${m[1]}, ${m[2]})` : v;
+}
+
+// onChunk 有給：每收到一段 MP3 就交出去，回傳總長度；沒給：回傳整段 MP3
+async function edgeTts(env, text, voiceOverride, onChunk) {
+  return edgeSpeak(env, await edgeOpen(), text, voiceOverride, onChunk);
+}
+
+// 先把連到微軟語音的連線開好（約 0.2～0.4 秒），等第一句文字出來就直接送去念
+async function edgeOpen() {
+  const id = crypto.randomUUID().replace(/-/g, "");
+  const url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
+    `?TrustedClientToken=${EDGE_TOKEN}&ConnectionId=${id}&Sec-MS-GEC=${secMsGec()}&Sec-MS-GEC-Version=2-${EDGE_VERSION}`;
+  const major = EDGE_VERSION.split(".")[0];
+  const res = await fetch(url, {
+    headers: {
+      Upgrade: "websocket",
+      Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+      "User-Agent": `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36 Edg/${major}.0.0.0`,
+      Pragma: "no-cache",
+      "Cache-Control": "no-cache",
+      Cookie: `muid=${id.toUpperCase()};`,
+    },
+  });
+  const ws = res.webSocket;
+  if (!ws) throw new Error(`edge ${res.status}`);
+  ws.accept();
+  return { ws, id };
+}
+
+async function edgeSpeak(env, conn, text, voiceOverride, onChunk) {
+  const voice = edgeVoiceName(voiceOverride || env.TTS_VOICE || "zh-TW-HsiaoChenNeural");
+  const { ws, id } = conn;
+
+  // 每個音訊封包：前 2 bytes 是標頭長度，後面才是 MP3。封包可能是 ArrayBuffer 或 Blob，
+  // 用 chain 依序處理，順序不會亂。
+  const chunks = [];
+  let total = 0;
+  let chain = Promise.resolve();
+  const done = new Promise((ok, bad) => {
+    const timer = setTimeout(() => { try { ws.close(); } catch (e) {} bad(new Error("edge timeout")); }, 8000);
+    ws.addEventListener("message", (m) => {
+      if (typeof m.data === "string") {
+        if (m.data.includes("Path:turn.end")) { clearTimeout(timer); try { ws.close(); } catch (e) {} ok(); }
+        return;
+      }
+      const data = m.data;
+      chain = chain.then(async () => {
+        const b = new Uint8Array(data instanceof ArrayBuffer ? data : await data.arrayBuffer());
+        const hl = (b[0] << 8) | b[1];
+        if (b.length <= 2 + hl) return;
+        const mp3 = b.subarray(2 + hl);
+        total += mp3.length;
+        if (onChunk) await onChunk(mp3);
+        else chunks.push(mp3);
+      });
+    });
+    ws.addEventListener("close", () => { clearTimeout(timer); ok(); });
+  });
+
+  const ts = new Date().toString();
+  ws.send(`X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+    '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},' +
+    '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n');
+  const safe = text.replace(/[<>&]/g, " ");
+  const rate = env.TTS_RATE || "+10%";
+  const pitch = env.TTS_PITCH || "+25Hz";
+  ws.send(`X-RequestId:${id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
+    "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
+    `<voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='+0%'>${safe}</prosody></voice></speak>`);
+  await done;
+
+  await chain;
+  if (!total) throw new Error("edge no audio");
+  if (onChunk) return total;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
