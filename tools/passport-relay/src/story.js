@@ -187,14 +187,14 @@ function storyPrompt(s, tentative, note) {
 }
 
 // 劇情模式的標籤：[是] [不是#2] [不重要] [猜中] [提示] [離開] [確認]
-const STORY_TAG_RE = /^\s*[\[［](是|不是|不重要|猜中|提示|離開|確認)(?:\s*[#＃]\s*([\d,，、 ]+))?[\]］]\s*/;
+const STORY_TAG_RE = /^\s*[\[［](是|不是|不重要|猜中|提示|離開|確認)(?:\s*[#＃]\s*([\d,，、 #＃]+))?[\]］]\s*/;
 export function parseStoryTag(sentence) {
   const m = STORY_TAG_RE.exec(sentence);
   if (!m) return null;
-  const nums = (m[2] || "").split(/[,，、 ]+/).map((x) => parseInt(x, 10)).filter((x) => x > 0);
+  const nums = (m[2] || "").split(/[,，、 #＃]+/).map((x) => parseInt(x, 10)).filter((x) => x > 0);
   return { verdict: m[1], clues: nums, rest: sentence.slice(m[0].length) };
 }
-export const STORY_TAG_STRIP = /[\[［](是|不是|不重要|猜中|提示|離開|確認)([#＃][\d,，、 ]*)?[\]］]/g;
+export const STORY_TAG_STRIP = /[\[［](是|不是|不重要|猜中|提示|離開|確認)([#＃][\d,，、 #＃]*)?[\]］]/g;
 
 // 回答的第一句解析出標籤之後：更新進度。回傳表情代碼
 export function storyApply(s, tag, heard) {
