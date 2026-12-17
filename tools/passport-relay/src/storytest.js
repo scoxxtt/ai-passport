@@ -9,7 +9,10 @@ const SCRIPT = [
   "HApy0byfxcrJjdux5BhFWms+OXhVDxiD9In5pMqGooHxRQQsd0qJke2+5gJce7fcvZ2irjLSwaSgYWVHvqhfRhWi85XFmchngI7Q",
   "rvvWlYGqqEiXzrDswMOHlpsAQT0oRS1TM3ktqIv36P3Cm/P3slkRWxJhT3b2pLwDXDEqB8WhoHuLh4a7KSwxXGAuRERPP2dYEk0r",
   "IN7eHDx7Rhc+YH2KyoWap6207eyNCm10PjNlB31tYvzLpInqwKy+9BExSiAEUhQkamDWjs/qt+7jje72EUx8KhwnUwoqdZaD/pWG",
-  "1JmJ7exsFHRMMWtFPXFvn8rGs6Ok2Ju2+B02vK7T1pmz6A6L8tqyks9Oa3bPl9C/8piRgad82K/JiZdVBSNiP5CN5uLikIWvig==",
+  "1JmJ7exsFHRMMWtFPXFvn8rGs6Ok2Ju2+B02vK7T1pmz6A6L8tqyks9Oa3bPl9C/8piRgad82K/JiZdVBSNiP5CN5uLikIWv+7Ya",
+  "HWBkeIGsn/unfVopBmpAA2AJ+Mbv57y6iZPL51cGZi18DRIDELtLW1I5Og9BBzcnzZwrU3ZNKkf8+QlZdGw5DEFaNysPYwGwt9jF",
+  "vau+WgVmegzLt+GiJTdPX1VIEHGpv09LVeGb9EBeIDvH11dLd0wICCRyvwdNKXZdED4vI8URdj1rakk9IS+Kw5dydgBbLGTLl4ms",
+  "/t2Mnq61XTpdp4LtjNbFL7iCpA==",
 ].join("");
 //
 // 劇情模式燒機測試（badge_test.py --story）：電腦先叫 /storytest 開啟，之後這台工牌在開發者模式下的每一題，
@@ -34,7 +37,8 @@ export const TEST_MINUTES = 30;   // 開啟後最多維持多久（電腦沒叫�
 // 回答完：對不對、模式對不對、給 Claude 的編碼細節
 export function testJudge(item, verdict, mode, answer) {
   const v = verdict || "";
-  const ok = Object.prototype.hasOwnProperty.call(item.a, v);
+  // k：回答裡一定要有其中一個詞（基本資料題用：答案要對）
+  const ok = Object.prototype.hasOwnProperty.call(item.a, v) && (!item.k || item.k.some((w) => String(answer || "").includes(w)));
   const want = ok ? item.a[v] : Object.values(item.a)[0];
   const modeOk = mode === want;
   const raw = Buffer.from(`${v || "-"}|${mode}|${String(answer || "").replace(/\s+/g, " ").trim()}`).subarray(0, 81);
