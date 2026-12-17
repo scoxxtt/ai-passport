@@ -64,7 +64,7 @@ import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 
-const VERSION = "v24";
+const VERSION = "v25";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 

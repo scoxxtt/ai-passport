@@ -31,7 +31,7 @@ let state = ST.IDLE, statusText = "";
 
 // ---- 設定（存在這個瀏覽器）----
 const DEFS = [
-  { k: "bri", name: "亮度", def: 5, labels: ["5%", "20%", "40%", "60%", "80%", "100%"] },
+  { k: "bri", name: "亮度", def: 3, labels: ["40%", "60%", "80%", "100%"] },
   { k: "scr", name: "螢幕關閉", def: 2, labels: ["1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不"] },
   { k: "mode", name: "對話模式", def: 0, labels: ["按住說話", "按一下開始"] },
   { k: "story", name: "劇情模式", def: 0, labels: ["關閉", "開啟"] },
@@ -40,7 +40,7 @@ const DEFS = [
   { k: "pitch", name: "音調", def: 2, labels: ["原聲", "稍高", "高", "更高"] },
   { k: "speed", name: "語速", def: 1, labels: ["慢", "正常", "快"] },
 ];
-const BRIGHT = [5, 20, 40, 60, 80, 100];
+const BRIGHT = [40, 60, 80, 100];   // 網頁版最暗 40%，免得暗到看不見
 const SCREEN_S = [60, 180, 300, 600, 1800, 3600, 7200, 0];
 const VOICES = ["zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"];
 const PITCHES = ["+0Hz", "+15Hz", "+25Hz", "+35Hz"];
