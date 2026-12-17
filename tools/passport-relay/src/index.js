@@ -61,9 +61,10 @@
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
-import { webPage } from "./web.js";
+import { WEB_HTML, WEB_APP } from "./webui.js";
+import { WEB_ASSETS } from "./webassets.js";
 
-const VERSION = "v21";
+const VERSION = "v22";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -960,13 +961,23 @@ async function webState(env, id) {
   const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
   const score = a && typeof a.score === "number" ? a.score : AFF_START;
   const floor = a && typeof a.score === "number" ? (a.floor | 0) : AFF_START;
-  return { score, floor, mode: st.mode, quests: storyProgress(st, score) };
+  const q = storyProgress(st, score);
+  const strip = (l) => (l || []).map(({ title, ...r }) => r);   // 網頁只顯示章節和狀態，不送標題
+  return { score, floor, mode: st.mode, quests: { main: strip(q.main), side: strip(q.side) } };
 }
 
 async function handleWeb(request, env, url) {
   const id = webDevice(env);
   if (request.method === "GET" && (url.pathname === "/web" || url.pathname === "/web/")) {
-    return new Response(webPage(), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+    return new Response(WEB_HTML.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+  }
+  // 網頁版的程式和工牌的圖、字型：網址帶版本號，瀏覽器存著用，省免費額度
+  const forever = { "cache-control": "public, max-age=31536000, immutable" };
+  if (request.method === "GET" && url.pathname === "/web/app.js") {
+    return new Response(WEB_APP.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
+  }
+  if (request.method === "GET" && url.pathname === "/web/assets.json") {
+    return new Response(WEB_ASSETS, { headers: { "content-type": "application/json; charset=utf-8", ...forever } });
   }
   if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
   if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);
@@ -987,8 +998,13 @@ async function handleWeb(request, env, url) {
     return json(await webState(env, id));
   }
   if (request.method === "POST" && url.pathname === "/web/chat") {
-    const body = await request.text();
-    return talkRoom(env, id).fetch(new Request(`https://room/webchat?id=${encodeURIComponent(id)}`, { method: "POST", body }));
+    // 打字送 JSON {text}，按住說話送 16kHz WAV；設定（語音、聲音、劇情模式…）放在網址參數
+    const ct = request.headers.get("content-type") || "";
+    const body = await request.arrayBuffer();
+    if (body.byteLength > 44 + MAX_UPLOAD) return json({ error: "too long" }, 413);
+    const q = new URLSearchParams(url.search);
+    q.set("id", id);
+    return talkRoom(env, id).fetch(new Request(`https://room/webchat?${q}`, { method: "POST", body, headers: { "content-type": ct } }));
   }
   return json({ error: "not found" }, 404);
 }
@@ -998,17 +1014,35 @@ function webChat(env, id, state, request) {
   const { readable, writable } = new TransformStream();
   const w = writable.getWriter();
   const enc = new TextEncoder(), dec = new TextDecoder();
-  const line = (o) => w.write(enc.encode(JSON.stringify(o) + "\n"));
+  let gone = false;   // 網頁那邊關掉或打斷了：不用再想、再念
+  const line = (o) => (gone ? Promise.resolve() : w.write(enc.encode(JSON.stringify(o) + "\n")).catch(() => { gone = true; }));
   (async () => {
     try {
-      let o = {};
-      try { o = await request.json(); } catch (e) {}
-      const text = String(o.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
-      if (!text) { await line({ t: "T", s: "你要說什麼？" }); await line({ t: "E" }); return; }
-      const tenv = voiceFrom(env, {});
+      const q = new URL(request.url).searchParams;
+      let text = null, wavBytes = null;
+      if ((request.headers.get("content-type") || "").startsWith("audio/wav")) {
+        // 網頁錄的音：只收 16kHz 單聲道 16-bit，拿掉檔頭重新包（跟工牌錄音走同一條路）
+        const u8 = new Uint8Array(await request.arrayBuffer());
+        const dv = new DataView(u8.buffer);
+        const okWav = u8.length > 44 && dv.getUint32(0) === 0x52494646 && dv.getUint16(22, true) === 1 &&
+          dv.getUint32(24, true) === 16000 && dv.getUint16(34, true) === 16;
+        const pcm = okWav ? u8.subarray(44, 44 + ((u8.length - 44) & ~1)) : new Uint8Array(0);
+        if (pcm.length < 16000 * 2 * 0.3) { await line({ t: "T", s: okWav ? "太短了，按住再說一次。" : "錄音格式不對。" }); await line({ t: "E" }); return; }
+        wavBytes = wav(pcm, 16000);
+      } else {
+        let o = {};
+        try { o = JSON.parse(await request.text()); } catch (e) {}
+        text = String(o.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
+        if (!text) { await line({ t: "T", s: "你要說什麼？" }); await line({ t: "E" }); return; }
+        if (o.vo === 0) q.set("vo", "0");
+      }
+      const tenv = voiceFrom(env, { v: q.get("v"), p: q.get("p"), r: q.get("r") });
       tenv.STORE = state.storage;
       if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
-      if (o.vo === 0) tenv.SPEAK_OFF = "1";
+      if (q.get("vo") === "0") tenv.SPEAK_OFF = "1";   // 網頁設定「語音」關掉：只回文字
+      if (q.get("ar") === "1") tenv.AFF_RESET = "1";   // 網頁設定裡按了重設好感度
+      const sm = q.get("sm");
+      if (sm === "0" || sm === "1") tenv.STORY_SM = sm;   // 網頁切了劇情模式但當時沒送到
       const frame = async (type, data) => {
         if (type === "T") return line({ t: "T", s: dec.decode(data) });
         if (type === "A") return line({ t: "A", b: Buffer.from(data).toString("base64") });
@@ -1016,12 +1050,13 @@ function webChat(env, id, state, request) {
         const m = dec.decode(data);
         if (m.startsWith("M:")) return line({ t: "M", m: m.slice(2) });
       };
-      await runAnswer(tenv, null, id, frame, () => false, text);
+      await runAnswer(tenv, wavBytes, id, frame, () => gone, text);
     } catch (e) {
       console.log("web chat failed:", String(e.message || e));
       try { await line({ t: "T", s: "出錯了：" + shortErr(e) }); } catch (e2) {}
+    } finally {
+      try { await w.close(); } catch (e) {}   // 提早結束（太短、沒字）也要關，不然網頁一直等
     }
-    try { await w.close(); } catch (e) {}
   })();
   return new Response(readable, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" } });
 }
