@@ -63,7 +63,7 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { webPage } from "./web.js";
 
-const VERSION = "v20";
+const VERSION = "v21";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -88,7 +88,8 @@ function systemPrompt(env) {
   const d = t.toISOString().slice(0, 16).replace("T", " ");
   const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
   const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
-  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}`;
+  const hint = env && env.HINT_PROMPT ? "\n" + env.HINT_PROMPT : "";
+  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}`;
 }
 
 export default {
@@ -466,6 +467,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   }, cancelled);
   let said = 0;
   let svcFail = false;   // 這一輪 Groq、Gemini 都沒回應（額度用完或太忙）
+  let hintChanged = false;   // 額度／電量提示的旗子變了：這一輪最後要存
   let tag = null, moodSent = false, affDone = false;
   let st = null, stBefore = "", route = null, sTag = null, sMood = null;
   const sendMood = async (real) => {
@@ -538,6 +540,19 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       env.STORY_PROMPT = route.prompt;
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
+    if (aff && !TEST && !(route && route.story)) {   // 劇情模式要先放標籤：提示留到下一次一般聊天
+      const h = hintNote(env, aff, groqAllOut(env));
+      if (h) { env.HINT_PROMPT = h; hintChanged = true; }
+    }
+  };
+  // Groq 這一輪失敗、改問 Gemini：今天第一次換備援就讓她說一句頭更暈
+  const fallbackHint = () => {
+    if (!aff || TEST || (route && route.story)) return;
+    const u = useToday(aff);
+    if (u.qfb) return;
+    u.qfb = 1;
+    hintChanged = true;
+    env.HINT_PROMPT = (env.HINT_PROMPT ? env.HINT_PROMPT + "\n" : "") + HINT_FALLBACK;
   };
   try {
     if (groqAllOut(env)) {
@@ -634,6 +649,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
           if (said === 0) {
             trace.chat = "gemini";
             answer = "";
+            fallbackHint();
             const started = { v: false };
             try {
               await geminiRun(env, answerBody(heard, hist, env),
@@ -655,8 +671,14 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     if (!cancelled()) {
       console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
       svcFail = true;
-      if (said === 0) await say("AI 沒有回應：" + shortErr(e), false);
+      if (said === 0) await say(dizzyLine(e), false);
     }
+  }
+  if (aff && !TEST && (trace.gtok || trace.gm || hintChanged)) {   // 今天用了多少額度、提示說過了沒（下一輪要讀）
+    const u = useToday(aff);
+    u.gt += trace.gtok || 0;
+    u.gm += trace.gm || 0;
+    await affPut(env, id, aff);
   }
   if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
     if (TEST) TEST.st = st;
@@ -705,6 +727,47 @@ function affFix(a) {
   a.score = Math.max(a.floor, Math.min(100, Math.round(a.score)));
   a.floor = Math.min(a.floor, a.score);
   return a;
+}
+
+// ---- 額度快用完、電量低：讓晞亞用自己的話說「頭暈」「想睡」（每個門檻只說一次）----
+// 用量是估的：Groq 每個回答模型每天約 20 萬字詞（GROQ_TPD），Gemini 每天約 1000 次（GEMINI_RPD）。
+// 存在好感度那一份裡（aff.use 每天歸零；aff.bh 電量門檻，充電或回到 30% 以上就重來）。
+const HINT_RULE = "說法每次都要不一樣，不要照抄例句，一句就好，說完照常把問題回答完。不要提到額度、API、伺服器、模型或電池百分比。心情標籤照樣放最前面。";
+const HINT_Q80 = "【這一輪】你今天想太多事了，腦袋有點昏：在回答最前面先用你自己的話說一句頭有點暈、現在不太能思考（例如「我頭有點暈…現在不太能思考…」）。" + HINT_RULE;
+const HINT_FALLBACK = "【這一輪】你的頭比剛剛更暈了，腦袋轉得很慢：在回答最前面先用你自己的話說一句頭很暈、快想不動了（例如「頭好暈…腦袋快轉不動了…」）。" + HINT_RULE;
+const HINT_B20 = "【這一輪】你的身體快沒電了：在回答最前面先用你自己的話說一句有點累、想睡一下（例如「有點累…想睡一下…」）。" + HINT_RULE;
+const HINT_B10 = "【這一輪】你快撐不住了，非常想睡：在回答最前面先用你自己的話很急地說一句真的要睡著了、叫葬快幫你充電（例如「不行了…快讓我充電…我要睡著了…」）。" + HINT_RULE;
+
+function useToday(a) {
+  const today = twDay(Date.now());
+  if (!a.use || a.use.d !== today) a.use = { d: today, gt: 0, gm: 0, q80: 0, qfb: 0 };
+  return a.use;
+}
+
+function hintNote(env, a, groqOut) {
+  const u = useToday(a);
+  const notes = [];
+  const gLimit = (parseInt(env.GROQ_TPD || "200000", 10) || 200000) * chatModels(env).length;
+  const mLimit = parseInt(env.GEMINI_RPD || "1000", 10) || 1000;
+  if (!u.qfb && (groqOut || u.gm >= mLimit * 0.8)) { u.qfb = 1; u.q80 = 1; notes.push(HINT_FALLBACK); }
+  else if (!u.q80 && u.gt >= gLimit * 0.8) { u.q80 = 1; notes.push(HINT_Q80); }
+  const bat = typeof env.BAT === "number" ? env.BAT : -1;
+  if (bat > 0) {   // 0 多半是電量計剛醒來的假讀數，不算
+    const b = a.bh || (a.bh = { b20: 0, b10: 0 });
+    if (env.CHG || bat >= 30) { b.b20 = 0; b.b10 = 0; }
+    else if (bat <= 10 && !b.b10) { b.b10 = 1; b.b20 = 1; notes.push(HINT_B10); }
+    else if (bat <= 20 && !b.b20) { b.b20 = 1; notes.push(HINT_B20); }
+  }
+  return notes.join("\n");
+}
+
+// Groq、Gemini 都沒回應：不跳「AI 沒有回應」，改成她頭暈（括號裡留一點讓葬看得懂是什麼問題）
+const DIZZY = ["我頭好暈…腦袋一片空白…", "嗚…頭好暈，現在什麼都想不出來…", "等等…我頭暈到轉不動了…", "頭…好暈…剛剛想到一半就斷掉了…", "我現在頭昏昏的…讓我休息一下啦…"];
+function dizzyLine(e) {
+  const m = String((e && e.message) || e);
+  const pick = DIZZY[Math.floor(Math.random() * DIZZY.length)];
+  if (/^429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(m)) return pick + "（今天的免費額度用完了，等一下再問我）";
+  return pick + "（AI 服務沒回應，再問我一次）";
 }
 
 function affNew(now) {
@@ -1107,6 +1170,7 @@ function wsSession(env, id, state = null) {
           if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
           if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
           if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
+          if (typeof turn.opts.bat === "number") { tenv.BAT = turn.opts.bat; tenv.CHG = turn.opts.chg ? 1 : 0; }   // v0.0.51 起：電量（她會說想睡）
         }
         if (test) {
           await runAnswer(tenv, null, id, frame, () => turn.cancelled);
@@ -1287,7 +1351,7 @@ async function groqStream(env, heard, hist, onSentence, trace = {}) {
     if (groqCooling(m)) continue;
     try {
       trace.chat = `groq:${shortModel(m)}`;
-      return await groqStreamWith(env, m, heard, hist, onSentence, started);
+      return await groqStreamWith(env, m, heard, hist, onSentence, started, trace);
     } catch (e) {
       last = e;
       noteErr(trace, shortModel(m), e);
@@ -1320,7 +1384,7 @@ function sentenceFeeder(onSentence, started) {
   return { push: (t) => { buf += t; return flush(false); }, end: () => flush(true) };
 }
 
-async function groqStreamWith(env, model, heard, hist, onSentence, started) {
+async function groqStreamWith(env, model, heard, hist, onSentence, started, trace) {
   const body = {
     model,
     stream: true,
@@ -1368,7 +1432,12 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started) {
       const data = line.slice(5).trim();
       if (data === "[DONE]") continue;
       let c = "";
-      try { c = JSON.parse(data)?.choices?.[0]?.delta?.content || ""; } catch (e) {}
+      try {
+        const j = JSON.parse(data);
+        c = j?.choices?.[0]?.delta?.content || "";
+        const tok = j?.x_groq?.usage?.total_tokens || j?.usage?.total_tokens;
+        if (tok && trace) trace.gtok = (trace.gtok || 0) + tok;
+      } catch (e) {}
       if (c) { full += c; await feed.push(c); }
     }
   }
@@ -1560,6 +1629,7 @@ async function geminiRun(env, body, makeSink, trace, started) {
         await sink.push(t);
       }
       await sink.end();
+      trace.gm = (trace.gm || 0) + 1;
       return;
     } catch (e) {
       last = e;
