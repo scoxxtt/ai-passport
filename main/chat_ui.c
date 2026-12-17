@@ -50,6 +50,7 @@ extern const int avatar_mood_count;
 // 好感度愛心（見 tools/avatar/make_hearts.py）
 LV_IMAGE_DECLARE(avatar_heart_lock);
 extern const lv_image_dsc_t *const avatar_heart_part[];   // [0] 空心 … [8] 整顆淡粉
+extern const lv_image_dsc_t *const avatar_heart_part_y[]; // 同上，黃色外框（劇情模式）
 extern const int avatar_heart_w, avatar_heart_h;
 extern const int avatar_egg_head;                   // 隱藏表情的替身：用哪一張頭部圖（-1 = 沒有）
 extern const lv_image_dsc_t *const avatar_egg[];    // 隱藏表情：使用者放進 assets/easter_egg/ 的圖（整張）
@@ -84,6 +85,14 @@ static const theme_t THEMES[] = {
         .sel_bg = 0x00F0FF, .sel_ink = 0x05060A, .value = 0x00F0FF,
         .radius = 0, .cyber = true,
     },
+    {   // 賽博・劇情模式：青藍色的線全部換成黃色
+        .bg = 0x05060A, .card = 0x0E1018, .ink = 0xE6F9FF, .dim = 0x4F6A75,
+        .idle = 0xFCEE0A, .rec = 0xFF2A6D, .think = 0xFCEE0A, .speak = 0xFCEE0A,
+        .error = 0xFF2A6D, .offline = 0x4F6A75,
+        .title = 0xFCEE0A, .accent = 0xFCEE0A, .frame = 0xFCEE0A,
+        .sel_bg = 0xFCEE0A, .sel_ink = 0x05060A, .value = 0xFCEE0A,
+        .radius = 0, .cyber = true,
+    },
     {   // 經典
         .bg = 0x0E1731, .card = 0x18233F, .ink = 0xE8EEF2, .dim = 0x7D8A96,
         .idle = 0x3FA97A, .rec = 0xE5484D, .think = 0xF0A63A, .speak = 0x46C2F0,
@@ -110,6 +119,31 @@ void chat_ui_set_theme(int theme)
 {
     s_th = &THEMES[(theme >= 0 && theme < (int)(sizeof(THEMES) / sizeof(THEMES[0]))) ? theme : 0];
 }
+
+// 整個畫面的物件，把舊主題的顏色換成新主題的（不用重建畫面，回答到一半也能換）
+static void recolor_tree(lv_obj_t *o, const theme_t *from, const theme_t *to)
+{
+    static const lv_style_prop_t PROPS[] = {
+        LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, LV_STYLE_TEXT_COLOR, LV_STYLE_LINE_COLOR, LV_STYLE_OUTLINE_COLOR,
+    };
+    const uint32_t pairs[][2] = {
+        { from->speak, to->speak }, { from->ink, to->ink }, { from->dim, to->dim },
+    };
+    for (size_t i = 0; i < sizeof(PROPS) / sizeof(PROPS[0]); i++) {
+        lv_style_value_t v;
+        if (lv_obj_get_local_style_prop(o, PROPS[i], &v, 0) != LV_STYLE_RES_FOUND) continue;
+        uint32_t c = lv_color_to_u32(v.color) & 0xFFFFFF;
+        for (size_t k = 0; k < sizeof(pairs) / sizeof(pairs[0]); k++) {
+            if (pairs[k][0] == pairs[k][1] || c != pairs[k][0]) continue;
+            v.color = lv_color_hex(pairs[k][1]);
+            lv_obj_set_local_style_prop(o, PROPS[i], v, 0);
+            break;
+        }
+    }
+    uint32_t n = lv_obj_get_child_count(o);
+    for (uint32_t i = 0; i < n; i++) recolor_tree(lv_obj_get_child(o, i), from, to);
+}
+
 
 // 卡片／方塊的共用樣式：賽博＝直角＋左側黃條，經典＝圓角無框
 static void style_card(lv_obj_t *o)
@@ -412,11 +446,23 @@ static void refresh_hearts(void)
             int part = s_aff_score - lo;
             if (part < 0) part = 0;
             if (part > 10) part = 10;
-            src = avatar_heart_part[(part * avatar_heart_h + 5) / 10];
+            src = (s_th == &THEMES[1] ? avatar_heart_part_y : avatar_heart_part)[(part * avatar_heart_h + 5) / 10];
         }
         lv_image_set_src(s_heart[i], src);
         lv_obj_remove_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN);
     }
+}
+
+void chat_ui_set_story(bool on)
+{
+    const theme_t *to = &THEMES[on ? 1 : 0];
+    if (s_th == to || !s_th->cyber) return;
+    if (!bsp_lvgl_lock(500)) return;
+    const theme_t *from = s_th;
+    s_th = to;
+    if (s_scr) recolor_tree(s_scr, from, to);
+    refresh_hearts();
+    bsp_lvgl_unlock();
 }
 
 void chat_ui_set_mood(int mood)
@@ -1460,6 +1506,7 @@ void chat_ui_set_battery(int soc, bool charging)
 // 每次變動整個重畫（只有十幾個 label，很快）。上下鍵移動、OK 切換。
 #define MENU_ROW_H  22
 #define MENU_TOP    32
+#define MENU_VIS    12      // 一次看得到幾列；更多就跟著選到的那一列捲動
 
 void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
                        int sel, const char *footer)
@@ -1480,11 +1527,24 @@ void chat_ui_show_menu(const char *title, int n, const char *const *names, const
         dots(s_scr, 196, 9, 4, 2, COL_DIM);
     }
 
-    for (int i = 0; i < n; i++) {
+    int first = 0;
+    if (n > MENU_VIS) {
+        first = sel - MENU_VIS / 2;
+        if (first > n - MENU_VIS) first = n - MENU_VIS;
+        if (first < 0) first = 0;
+        // 右邊細細的捲軸：目前看到的是哪一段
+        int track = MENU_VIS * MENU_ROW_H - 3;
+        hline(s_scr, 234, MENU_TOP, 1, track, COL_DIM);
+        hline(s_scr, 233, MENU_TOP + track * first / n, 3, track * MENU_VIS / n, s_th->frame ? s_th->frame : s_th->title);
+    }
+    for (int j = 0; j < n && j < MENU_VIS + first; j++) {
+        if (j < first) continue;
+        int i = j;
+        int y = MENU_TOP + (j - first) * MENU_ROW_H;
         bool on = i == sel;
         lv_obj_t *row = lv_obj_create(s_scr);
         lv_obj_set_size(row, 220, MENU_ROW_H - 3);
-        lv_obj_set_pos(row, 10, MENU_TOP + i * MENU_ROW_H);
+        lv_obj_set_pos(row, 10, y);
         lv_obj_set_style_radius(row, s_th->cyber ? 0 : 8, 0);
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_pad_all(row, 0, 0);
@@ -1495,7 +1555,7 @@ void chat_ui_show_menu(const char *title, int n, const char *const *names, const
                 hline(row, 0, k, 4 - k, 1, COL_BG);
                 hline(row, 220 - (k + 1), MENU_ROW_H - 3 - 4 + k, k + 1, 1, COL_BG);
             }
-            if (on) hline(s_scr, 4, MENU_TOP + i * MENU_ROW_H + 4, 3, MENU_ROW_H - 11, s_th->sel_bg);   // 選中列左邊的小標記
+            if (on) hline(s_scr, 4, y + 4, 3, MENU_ROW_H - 11, s_th->sel_bg);   // 選中列左邊的小標記
         }
         uint32_t ink = on ? s_th->sel_ink : COL_INK;
         for (int k = 0; k < 2; k++) {   // 粗體：疊兩次

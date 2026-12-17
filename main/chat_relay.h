@@ -22,8 +22,10 @@ typedef struct {
     void (*on_text)(const char *t);  // 收到回答文字
     void (*on_speaking)(void);       // 開始播放語音
     void (*on_level)(int level);     // 播放中的音量 0～100（給嘴巴動畫），可為 NULL
-    void (*on_mood)(const char *m);  // 伺服器送來的表情與好感度 "<表情>,<分數>,<保底>"，可為 NULL
+    void (*on_mood)(const char *m);  // 伺服器送來的表情與好感度 "<表情>,<分數>,<保底>,<劇情模式>"，可為 NULL
     bool aff_reset;                  // 使用者在設定裡重設了好感度：這一輪請伺服器歸零
+    bool speak_off;                  // 設定「語音」關掉：請伺服器只回文字、不合成語音
+    int story;                       // 剛在設定裡切了劇情模式：0/1 告訴伺服器；-1 = 沒切（照伺服器記的）
     const uint8_t *test_clip;        // 自動測試：用這段預錄的聲音（16kHz μ-law）代替麥克風，放完就當放開按鍵；平常是 NULL
     size_t test_clip_len;
     char *error;                     // 失敗原因（給畫面顯示）
@@ -46,3 +48,6 @@ void chat_relay_release(void);
 
 // 上傳系統紀錄到伺服器（遠端除錯用）；正在對話時會直接放棄（回傳 ESP_ERR_TIMEOUT）。
 esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len);
+
+// 常開連線一連上，伺服器會先送目前的好感度 "<分數>,<保底>,<劇情模式>"（只讀，不會抽當天的心情）：開機就能畫出愛心
+void chat_relay_set_aff_cb(void (*cb)(const char *score_floor_mode));

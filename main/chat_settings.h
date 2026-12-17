@@ -9,6 +9,8 @@ typedef enum {
     SET_SCREEN,       // 多久沒動作關螢幕
     SET_SLEEP,        // 多久沒動作進入休眠
     SET_MODE,         // 對話模式：按住說話 / 按一下開始
+    SET_STORY,        // 劇情模式：關閉 / 開啟（晞亞的謎題；也會被語音、伺服器切換）
+    SET_SPEAK,        // 語音：開啟 / 關閉（關閉 = 只顯示文字，不念出來）
     SET_VOICE,        // 聲音
     SET_PITCH,        // 音調
     SET_SPEED,        // 語速
@@ -37,3 +39,5 @@ const char *settings_pitch(void);    // +25Hz
 const char *settings_rate(void);     // +10%
 bool settings_dev_mode(void);        // 開發者模式（記憶體、連線時間等除錯紀錄）
 bool settings_force_edge(void);      // 開發者模式：要求伺服器只用 Edge 語音
+bool settings_story(void);           // 劇情模式開著
+bool settings_speak(void);           // 回答要念出來（語音開著）

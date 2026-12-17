@@ -45,7 +45,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.49"
+#define FW_VERSION        "0.0.50"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -283,6 +283,7 @@ static void volume_save(void)
 // ---- 好感度（分數在伺服器上，用晶片 ID 記；這裡只是記住最後看到的，開機就能先畫出愛心）----
 static int s_aff_score = -1, s_aff_floor;
 static bool s_aff_rst;   // 設定裡按了重設，還沒告訴伺服器
+static bool s_story_pending;   // 設定裡切了劇情模式，還沒告訴伺服器（伺服器記的模式先不採用）
 
 static void aff_load(void)
 {
@@ -293,6 +294,7 @@ static void aff_load(void)
         if (nvs_get_i8(h, "aff_s", &v) == ESP_OK && v >= 0 && v <= 100) s_aff_score = v;
         if (nvs_get_i8(h, "aff_f", &v) == ESP_OK && v >= 0 && v <= 100) s_aff_floor = v;
         if (nvs_get_u8(h, "aff_rst", &u) == ESP_OK) s_aff_rst = u != 0;
+        if (nvs_get_u8(h, "sm_p", &u) == ESP_OK) s_story_pending = u != 0;
         nvs_close(h);
     }
 }
@@ -304,12 +306,25 @@ static void aff_save(void)
         nvs_set_i8(h, "aff_s", (int8_t)s_aff_score);
         nvs_set_i8(h, "aff_f", (int8_t)s_aff_floor);
         nvs_set_u8(h, "aff_rst", s_aff_rst ? 1 : 0);
+        nvs_set_u8(h, "sm_p", s_story_pending ? 1 : 0);
         nvs_commit(h);
         nvs_close(h);
     }
 }
 
-// 伺服器送來 "<表情>,<分數>,<保底>"，例如 "happy,37,30"
+// 劇情模式（伺服器、語音、網頁都可能切換）：記進設定、畫面換顏色
+static void story_apply(int on)
+{
+    on = on ? 1 : 0;
+    if (settings_get(SET_STORY) != on) {
+        settings_set(SET_STORY, on);
+        settings_save();
+        ESP_LOGI(TAG, "story mode %s (from server)", on ? "on" : "off");
+    }
+    chat_ui_set_story(on);
+}
+
+// 伺服器送來 "<表情>,<分數>,<保底>,<劇情模式>"，例如 "happy,37,30,0"
 static void cb_mood(const char *m)
 {
     static const char *const names[] = { "normal", "happy", "surprised", "think", "wink" };
@@ -321,13 +336,33 @@ static void cb_mood(const char *m)
     chat_ui_set_mood(mood);
     const char *c = strchr(m, ',');
     if (!c) return;
-    int score = -1, floor = 0;
-    if (sscanf(c + 1, "%d,%d", &score, &floor) < 1 || score < 0 || score > 100) return;
+    int score = -1, floor = 0, story = -1;
+    if (sscanf(c + 1, "%d,%d,%d", &score, &floor, &story) < 1 || score < 0 || score > 100) return;
     if (floor < 0 || floor > score) floor = score / 10 * 10;
+    if (story == 0 || story == 1) {   // 這一輪已經把設定送過去了：照伺服器說的（可能被語音切換了）
+        s_story_pending = false;
+        story_apply(story);
+    }
     bool was_rst = s_aff_rst;
     s_aff_rst = false;   // 伺服器回了分數：重設已經送到了
     chat_ui_set_affection(score, floor);
     if (score != s_aff_score || floor != s_aff_floor || was_rst) {
+        s_aff_score = score;
+        s_aff_floor = floor;
+        aff_save();
+    }
+}
+
+// 連上伺服器時送來的好感度 "<分數>,<保底>"（只讀）。設定裡剛按了重設、還沒送出去的話不採用
+static void cb_aff_sync(const char *m)
+{
+    int score = -1, floor = 0, story = -1;
+    if (sscanf(m, "%d,%d,%d", &score, &floor, &story) < 2 || score < 0 || score > 100) return;
+    if ((story == 0 || story == 1) && !s_story_pending) story_apply(story);   // 網頁上可能切過
+    if (s_aff_rst) return;
+    if (floor < 0 || floor > score) floor = score / 10 * 10;
+    chat_ui_set_affection(score, floor);
+    if (score != s_aff_score || floor != s_aff_floor) {
         s_aff_score = score;
         s_aff_floor = floor;
         aff_save();
@@ -409,8 +444,17 @@ static void cb_connecting(void) { chat_ui_set_state(CHAT_UI_THINKING, "連線中
 static void cb_recorded(void) { chat_ui_set_state(CHAT_UI_THINKING, "傳送中…"); }
 static void cb_thinking(void) { s_answering = true; chat_ui_set_state(CHAT_UI_THINKING, "思考中…"); }
 static char *s_test_ans;                // 自動測試時記下最後的回答文字（測試期間才配置）
+static bool s_text_spoke;               // 語音關掉時：回答文字一出來就當作「開始回答」（打字照正常速度跑）
+static void cb_speaking(void);
 static void cb_text(const char *t)
 {
+    if (!settings_speak() && !s_text_spoke) {
+        const char *nl = strchr(t, '\n');
+        if (strncmp(t, "你問：", strlen("你問：")) != 0 || (nl && nl[1])) {
+            s_text_spoke = true;
+            cb_speaking();
+        }
+    }
     chat_ui_set_answer(t);
     if (s_test_ans) snprintf(s_test_ans, 1024, "%s", t);
 }
@@ -472,6 +516,8 @@ static esp_err_t talk_once(bool tap)
         .on_level = cb_level,
         .on_mood = cb_mood,
         .aff_reset = s_aff_rst,
+        .speak_off = !settings_speak(),
+        .story = s_story_pending ? settings_get(SET_STORY) : -1,
         .error = err,
         .error_cap = sizeof(err),
         .test_clip = s_test_clip >= 0 ? s_test_q[s_test_clip][0] : NULL,
@@ -479,6 +525,7 @@ static esp_err_t talk_once(bool tap)
     };
     s_answering = false;
     s_interrupt = false;
+    s_text_spoke = false;
     esp_err_t r = chat_relay_talk(&io);
     snprintf(s_last_err, sizeof(s_last_err), "%s", err);
     s_answering = false;
@@ -644,6 +691,11 @@ static void menu_event(app_event_t e)
         if (s_menu_sel < SET_COUNT) {
             settings_next((chat_setting_t)s_menu_sel);
             if (s_menu_sel == SET_BRIGHT) screen_set(SCR_ON);   // 亮度馬上看得到
+            if (s_menu_sel == SET_STORY) {   // 劇情模式：馬上換顏色，下一句話告訴伺服器
+                s_story_pending = true;
+                aff_save();
+                chat_ui_set_story(settings_story());
+            }
         } else if (s_menu_sel == MENU_WIFI) {
             s_menu_open = false;
             settings_save();
@@ -1259,6 +1311,8 @@ void app_main(void)
 
     chat_ui_init(s_id);
     chat_ui_set_affection(s_aff_score, s_aff_floor);   // 先記好，主畫面一建立就畫出愛心
+    chat_ui_set_story(settings_story());               // 劇情模式：黃線
+    chat_relay_set_aff_cb(cb_aff_sync);                // 連上伺服器時拿最新的分數
     chat_ui_show_main();
     chat_ui_set_volume(s_volume);
 

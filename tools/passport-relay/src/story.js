@@ -1,0 +1,225 @@
+// story.js —— 晞亞的劇情模式（海龜湯／情境猜謎）
+//
+// 一般模式：照常回答問題，偶爾（很少）帶一點跟她過去有關、但不是線索的小細節。
+// 劇情模式：葬問是非題，晞亞只回「是／不是／不重要」，猜中就說出真相。
+//   主線三章（她的身世），要用好感度（愛心）解鎖；支線五題，隨時可以玩。
+//   進度用工牌 ID 記在伺服器（跟好感度同一個地方），重刷韌體不會不見。
+// 劇情內容放在 lore.js（編碼過），每次只把正在玩的那一題交給 AI。
+//
+// 切換：
+//   「來玩謎題」「出題」「海龜湯」→ 進入；「結束」「不玩了」→ 離開；「換一題」→ 下一題
+//   提到「晞亞」或問她自己的過去 → 先試著進入主線；AI 判斷其實是一般問題就標 [離開] 照常回答，
+//   分不出來就標 [確認] 反問「你是在問我的事嗎？」，下一句說「是／對」才進入。
+//   工牌設定或網頁的開關（sm=0/1）直接決定模式。
+import { Buffer } from "node:buffer";
+import { LORE } from "./lore.js";
+
+let lore = null;
+export function loreData() {
+  if (lore) return lore;
+  const key = Buffer.from("xia-811-neon-harbor");
+  const b = Buffer.from(LORE, "base64");
+  for (let i = 0; i < b.length; i++) b[i] = b[i] ^ key[i % key.length] ^ (i * 7 & 255);
+  lore = JSON.parse(b.toString("utf8"));
+  return lore;
+}
+
+const allQuests = () => [...loreData().main, ...loreData().side];
+const questById = (id) => allQuests().find((q) => q.id === id) || null;
+
+export function stNew() {
+  return { mode: 0, q: null, fresh: false, solved: [], clues: {}, ask: null };
+}
+function stFix(s) {
+  const n = stNew();
+  if (!s || typeof s !== "object") return n;
+  return {
+    mode: s.mode ? 1 : 0,
+    q: typeof s.q === "string" && questById(s.q) ? s.q : null,
+    fresh: !!s.fresh,
+    solved: Array.isArray(s.solved) ? s.solved.filter((x) => questById(x)) : [],
+    clues: s.clues && typeof s.clues === "object" ? s.clues : {},
+    ask: typeof s.ask === "string" ? s.ask.slice(0, 120) : null,
+  };
+}
+
+// 存放：跟好感度一樣（房間就是工牌 ID 時用自己的儲存；否則問工牌 ID 那一個 Durable Object；都沒有才用 KV）
+export async function stGet(env, id) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return stFix(await env.STORE.get("st"));
+    if (env.TALK) {
+      const r = await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/st"));
+      return stFix(r.ok ? await r.json() : null);
+    }
+    if (env.MEM) return stFix(JSON.parse((await env.MEM.get("st:" + id)) || "null"));
+  } catch (e) {
+    console.log("story load failed:", String(e.message || e).slice(0, 80));
+  }
+  return stNew();
+}
+export async function stPut(env, id, s) {
+  try {
+    if (env.AFF_LOCAL && env.STORE) return await env.STORE.put("st", s);
+    if (env.TALK) return await env.TALK.get(env.TALK.idFromName(id)).fetch(new Request("https://room/st", { method: "PUT", body: JSON.stringify(s) }));
+    if (env.MEM) return await env.MEM.put("st:" + id, JSON.stringify(s));
+  } catch (e) {
+    console.log("story save failed:", String(e.message || e).slice(0, 80));
+  }
+}
+
+const mainOpen = (q, score) => (score | 0) >= (q.gate | 0);
+// 主線現在輪到哪一章（全部解開就是 null）
+function mainNext(s) {
+  return loreData().main.find((q) => !s.solved.includes(q.id)) || null;
+}
+// 下一題：主線能玩就主線，否則隨機一題還沒解開的支線
+function pickQuest(s, score, preferMain = true) {
+  const m = mainNext(s);
+  if (preferMain && m && mainOpen(m, score)) return m.id;
+  const side = loreData().side.filter((q) => !s.solved.includes(q.id) && q.id !== s.q);
+  if (side.length) return side[Math.floor(Math.random() * side.length)].id;
+  if (m && mainOpen(m, score)) return m.id;
+  return null;
+}
+
+const START_RE = /(來|一起|陪我)?玩(個|一下)?(謎題|猜謎|海龜湯)|出(個|一)?題|海龜湯|猜謎遊戲|劇情模式/;
+const END_RE = /(結束|不玩了|不猜了|不要玩了|先不玩|離開(謎題|劇情)|退出|停止遊戲)/;
+const NEXT_RE = /(換一題|下一題|換題|換個謎題|別題)/;
+const NAME_RE = /(晞亞|希亞|西亞|稀亞|夕亞|熙亞|曦亞)/;
+const SELF_RE = /你(的)?(過去|身世|以前|小時候|家人|爸|媽|來歷|秘密|祕密|從哪|是誰|到底是|為什麼叫|名字|害怕|怕什麼|在怕|記得|故事|經歷)|811|八一一/;
+const MAIN_RE = /(主線|你的事|你的過去|你的身世)/;
+const YES_RE = /^\s*(是|對|嗯|沒錯|就是|當然|是啊|對啊|嗯嗯|是的)/;
+
+// 每輪回答前：看聽到的話決定這一輪用哪個模式、給 AI 什麼劇情內容。
+// 回傳 { prompt, search }，會直接改 s（呼叫的地方負責存）。sm = 工牌／網頁開關送來的 0/1（沒送是 undefined）
+export function storyRoute(s, heard, score, sm) {
+  const h = String(heard || "");
+  let note = "";
+  let tentative = false;
+  if (sm === 0 || sm === 1) {
+    if (sm !== s.mode) { s.mode = sm; if (sm === 1 && !s.q) { s.q = pickQuest(s, score); s.fresh = !!s.q; } }
+    s.ask = null;
+  }
+  if (s.mode === 1) {
+    if (END_RE.test(h)) {
+      s.mode = 0; s.ask = null;
+      note = "葬剛說要結束謎題。用一句話照你的個性收尾，不要再提謎題的內容；如果他同時問了別的問題就照常回答。";
+    } else if (NEXT_RE.test(h)) {
+      s.q = pickQuest(s, score, false) || s.q; s.fresh = true;
+    } else if (MAIN_RE.test(h)) {
+      const m = mainNext(s);
+      if (m && mainOpen(m, score)) { s.q = m.id; s.fresh = true; }
+      else if (m) note = "葬想聽你的過去，但下一段你還不想說（好感度不夠）。用一句話嘴硬地拒絕，然後照常回答目前這題。";
+    }
+  } else if (s.ask && YES_RE.test(h)) {   // 上一句問了「你是在問我的事嗎？」，他說是
+    s.mode = 1;
+    const m = mainNext(s);
+    s.q = m && mainOpen(m, score) ? m.id : pickQuest(s, score);
+    s.fresh = true;
+    note = `葬剛才問的是「${s.ask}」，他確認是在問你的事。`;
+    if (m && !mainOpen(m, score)) note += "但你的過去下一段你還不想說（好感度不夠）：用一句話嘴硬地帶過，改出這一題。";
+    s.ask = null;
+  } else if (START_RE.test(h)) {
+    s.mode = 1; s.ask = null;
+    if (!s.q) { s.q = pickQuest(s, score); s.fresh = true; }
+  } else if (NAME_RE.test(h) || SELF_RE.test(h)) {   // 可能在問她的事：先試著進主線，AI 可以改判
+    s.ask = null;
+    tentative = true;
+    const m = mainNext(s);
+    s.mode = 1;
+    if (m && mainOpen(m, score)) { if (s.q !== m.id) { s.q = m.id; s.fresh = true; } }
+    else if (!s.q) { s.q = pickQuest(s, score); s.fresh = !!s.q; }
+    if (m && !mainOpen(m, score)) note = "葬可能想知道你的過去，但下一段你還不想說（好感度不夠）。如果他真的在問你的過去，用一句話嘴硬地帶過，改出目前這題。";
+  } else {
+    s.ask = null;
+  }
+  if (s.mode === 1 && !s.q) { s.q = pickQuest(s, score); s.fresh = !!s.q; }   // 上一題剛解開：換下一題
+  if (s.mode !== 1) return { story: false, prompt: normalPrompt() + (note ? "\n" + note : ""), search: true };
+  if (!s.q) {
+    s.mode = 0;
+    if (tentative) return { story: false, prompt: normalPrompt(), search: true };
+    return { story: false, prompt: normalPrompt() + "\n葬想玩謎題，但所有謎題都已經解開了（或還沒解鎖）。用一句話告訴他，照你的個性。", search: true };
+  }
+  return { story: true, tentative, prompt: storyPrompt(s, tentative, note), search: tentative };
+}
+
+function normalPrompt() {
+  const L = loreData();
+  return `【你的過去】${L.city}\n你偶爾（大約每十次回答才一次）可以順口帶一個關於自己的小細節，只能從這些裡面挑、只說半句、不要解釋：${L.hints.join("；")}。` +
+    "絕對不要主動講你的身世或過去發生的事；被追問就嘴硬帶過。";
+}
+
+function storyPrompt(s, tentative, note) {
+  const q = questById(s.q);
+  const got = (s.clues[q.id] || []).map((i) => i + 1);
+  const isMain = q.id.startsWith("m");
+  let p = `【劇情模式：海龜湯】你在跟葬玩情境猜謎。${loreData().city}\n` +
+    `這一題是${isMain ? "你自己的過去（主線）" : "霓港的一個都市傳說（支線）"}「${q.title}」。\n` +
+    `湯面（可以說）：${q.face}\n` +
+    `湯底（秘密，只有你知道，絕對不能直接說出來、也不能暗示答案）：${q.truth}\n` +
+    `關鍵線索（秘密）：${q.clues.map((c, i) => `${i + 1}. ${c}`).join(" ")}\n` +
+    (got.length ? `葬已經問出來的線索：${got.join("、")}。\n` : "") +
+    "規則：葬會問是非題或直接猜答案。是非題只能用「是」「不是」「不重要」回答，後面最多再加一句很短、照你個性的反應，不能多給資訊。\n" +
+    "回答的最前面一定要加一個標籤（不會被念出來）：[是]、[不是] 或 [不重要]。如果他這一問剛好問出某個關鍵線索，就把線索編號加在標籤裡，例如 [是#2]。\n" +
+    "如果他猜出了湯底的核心（大致正確就算），標籤用 [猜中]，然後用兩三句把真相講完整。\n" +
+    "如果他要你重講題目、或卡住要提示，標籤用 [提示]，重講一次湯面，最多再給一個很模糊的方向，不能說出線索。\n" +
+    "如果他說的話跟這個謎題完全無關（例如問天氣、時事、知識、要你幫忙查東西），標籤用 [離開]，然後照平常的方式正常回答他的問題。\n";
+  if (s.fresh) p += "這是這一題的開頭，葬還沒聽過湯面：標籤用 [提示]，先用一兩句說出湯面，請他開始問。如果他的話本身就是一個是非題，說完湯面再順便回答。\n";
+  if (tentative) {
+    p += "注意：葬剛剛提到你或你的事，但不一定是想玩謎題。如果他明顯在問一般的事（例如只是叫你的名字再問天氣、時事、要你幫忙），標籤用 [離開] 照常回答；" +
+      "如果他確實在問你的過去，就照上面的規則（題目還沒說過就先說湯面）；如果你真的分不出來，標籤用 [確認]，整個回答只說「你是在問我的事嗎？」。\n";
+  }
+  if (note) p += note + "\n";
+  p += "主線全部解開之前，不准用其他方式透露你的身世。";
+  return p;
+}
+
+// 劇情模式的標籤：[是] [不是#2] [不重要] [猜中] [提示] [離開] [確認]
+const STORY_TAG_RE = /^\s*[\[［](是|不是|不重要|猜中|提示|離開|確認)(?:\s*[#＃]\s*([\d,，、 ]+))?[\]］]\s*/;
+export function parseStoryTag(sentence) {
+  const m = STORY_TAG_RE.exec(sentence);
+  if (!m) return null;
+  const nums = (m[2] || "").split(/[,，、 ]+/).map((x) => parseInt(x, 10)).filter((x) => x > 0);
+  return { verdict: m[1], clues: nums, rest: sentence.slice(m[0].length) };
+}
+export const STORY_TAG_STRIP = /[\[［](是|不是|不重要|猜中|提示|離開|確認)([#＃][\d,，、 ]*)?[\]］]/g;
+
+// 回答的第一句解析出標籤之後：更新進度。回傳表情代碼
+export function storyApply(s, tag, heard) {
+  if (!tag || s.mode !== 1) return null;
+  const q = questById(s.q);
+  if (tag.verdict === "離開") { s.mode = 0; return null; }
+  if (tag.verdict === "確認") { s.mode = 0; s.ask = String(heard || "").slice(0, 120); return "think"; }
+  s.fresh = false;
+  if (q && tag.clues.length) {
+    const have = new Set(s.clues[q.id] || []);
+    for (const n of tag.clues) if (n >= 1 && n <= q.clues.length) have.add(n - 1);
+    s.clues[q.id] = [...have].sort((a, b) => a - b);
+  }
+  if (tag.verdict === "猜中" && q) {
+    if (!s.solved.includes(q.id)) s.solved.push(q.id);
+    s.clues[q.id] = q.clues.map((_, i) => i);
+    s.q = null;
+    return "surprised";
+  }
+  if (tag.verdict === "是") return "happy";
+  if (tag.verdict === "不是") return "think";
+  return "normal";
+}
+
+// 進度頁：沒解開的題目只顯示 ？？？
+export function storyProgress(s, score) {
+  const L = loreData();
+  const row = (q, i, kind) => {
+    const solved = s.solved.includes(q.id);
+    return {
+      kind, n: i + 1, solved,
+      title: solved ? q.title : null,
+      active: s.mode === 1 && s.q === q.id,
+      clues: (s.clues[q.id] || []).length, total: q.clues.length,
+      locked: kind === "main" && !solved && !mainOpen(q, score),
+      gate: kind === "main" ? Math.ceil((q.gate | 0) / 10) : 0,
+    };
+  };
+  return { main: L.main.map((q, i) => row(q, i, "main")), side: L.side.map((q, i) => row(q, i, "side")) };
+}

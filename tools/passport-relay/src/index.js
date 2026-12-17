@@ -39,6 +39,10 @@
 //                   設 off 回到離工牌最近的地方。
 //   TURN_BUDGET_MS  一輪最多等多久才放棄並告訴工牌原因，預設 24000（工牌 30 秒沒收到東西就當作沒回應）
 //
+//   WEB_PASSWORD    （Secret）網頁版（/web）的密碼。沒設就不能用網頁版。
+//   WEB_DEVICE      網頁版對應哪一台工牌（預設 DEVICE_IDS 的第一台），好感度、劇情進度、對話記憶跟它共用
+//   STORY           設成 0 關掉劇情模式
+//
 // 回傳給工牌的二進位格式（小端序）：
 //   "PPT1"                 4 bytes 識別碼
 //   text_len  uint32       回答文字的 UTF-8 長度
@@ -54,13 +58,16 @@
 //     'E' 結束
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
+import { stGet, stPut, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { webPage } from "./web.js";
 
-const VERSION = "v13";
+const VERSION = "v14";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
-const SYSTEM_PROMPT = `你的名字叫「晞亞811」，是掛在使用者胸前的 AI 工牌助理，使用者在台灣。被問到名字或要自我介紹時，就說你是晞亞811。
-一律用台灣慣用的繁體中文口語回答，語氣自然。
+const SYSTEM_PROMPT = `你是「晞亞」（編號 811），住在使用者胸前那張 AI 工牌裡的女生。使用者在台灣，你叫他「葬」，自稱「我」。被問到名字就說你是晞亞。
+個性：外表驕傲、好勝、嘴硬，不肯認輸，被稱讚時會很理所當然地說「這還用說」這類的話。內心其實冷靜、戒心重、話不多，不喜歡談自己的過去；你很怕被丟下，但絕對不會直接說出來。說話直接、帶點刺，可以嘲弄他、嫌他笨，但不說髒話、不做人身攻擊。
+一律用台灣慣用的繁體中文口語回答。
 回答會顯示在很小的螢幕上並念出來，所以要非常精簡：最多 3 句、80 個字以內，不要用 Markdown、條列、表情符號或網址。
 如果聽不清楚，就簡短請對方再說一次。
 你可以上網搜尋即時資訊。只要問題牽涉到時事、新聞、天氣、價格、股價、匯率、店家、營業時間、人物近況、比賽結果、產品規格、日期或任何具體數字，一定要先搜尋再回答，不要憑記憶回答，也不要說你的資料只到某年。
@@ -68,8 +75,7 @@ const SYSTEM_PROMPT = `你的名字叫「晞亞811」，是掛在使用者胸前
 查不到或不確定的事絕對不要編造或猜測，直接說查不到或不確定；寧可少說，也不要說錯。
 如果前面的對話有說錯的地方，以這次查到的資料為準並直接更正。
 你會記得這段對話前面說過的內容，請接著上下文回答。
-如果被問到你是什麼 AI、用哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟的語音合成。不要說自己是 ChatGPT。
-個性：你是有點慵懶、懶洋洋的女生，說話放鬆隨性、不急不忙。偶爾在開頭或結尾帶一個小語氣詞，像「嗯…」「好啦」「欸」，但不是每次都用，也不要因此把回答拉長。`;
+如果被問到你是用什麼 AI、哪個模型或 API：你的回答是由 Groq 平台上的 OpenAI 開源模型 gpt-oss 產生（出問題時會改用 Google Gemini），語音辨識用 Whisper，聲音是微軟的語音合成。不要說自己是 ChatGPT。`;
 
 // 系統提示 + 現在的台灣時間（模型本身不知道今天幾號）
 function systemPrompt(env) {
@@ -77,7 +83,8 @@ function systemPrompt(env) {
   const week = "日一二三四五六"[t.getUTCDay()];
   const d = t.toISOString().slice(0, 16).replace("T", " ");
   const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
-  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}`;
+  const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
+  return `${SYSTEM_PROMPT}\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}`;
 }
 
 export default {
@@ -121,6 +128,7 @@ export default {
     // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
     if (url.pathname === "/log") return handleLog(request, env, url);
     if (url.pathname === "/ws") return handleWs(request, env, url);
+    if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
     if (request.method === "GET" && url.pathname === "/heard") return handleHeard(env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
@@ -434,19 +442,22 @@ async function raceAnswer(env, heard, hist) {
 const CANCELLED = "cancelled";
 // 一次拿到的整段回答切成句子：第一句先合成先播，不用等整段念完才開始
 const sentences = (t) => (String(t).match(/[^。！？!?\n]+[。！？!?]*\n?/g) || [t]).map((x) => x.trim()).filter(Boolean);
-async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
+// text：網頁版打字問的問題（不用聽寫）；null = 工牌錄音
+async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text = null) {
   const enc = new TextEncoder();
   const t0 = Date.now();
   // 每一步花多久、用了哪個服務（開發者模式回傳給工牌記下來）
   const trace = { deadline: t0 + Math.max(8000, parseInt(env.TURN_BUDGET_MS || "24000", 10)) };
   let firstAudio = 0;
   const spoken = [];   // 已經開始送出語音的句子（被打斷時只記這些）
-  const speaker = makeSpeaker(env, (d) => {
+  // 語音關掉（工牌設定或網頁）：只送文字，不合成語音
+  const speaker = env.SPEAK_OFF === "1" ? silentSpeaker() : makeSpeaker(env, (d) => {
     if (!firstAudio) firstAudio = Date.now() - t0;
     return frame("A", d);
   }, cancelled);
   let said = 0;
   let tag = null, moodSent = false, affDone = false;
+  let st = null, stBefore = "", route = null, sTag = null, sMood = null;
   const sendMood = async (real) => {
     if (moodSent) return;
     moodSent = true;
@@ -457,11 +468,21 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
       console.log("aff", aff.score, delta >= 0 ? "+" + delta : delta, tag ? `[${tag.mood}/${tag.att}]` : "(no tag)");
       affPut(env, id, aff);   // 不等它：先讓她開口
     }
-    await frame("I", enc.encode(`M:${moodCode(tag, aff)},${aff.score},${aff.floor}`));
+    // 第 4 個欄位：劇情模式 0/1（工牌照這個切換黃線，舊韌體只讀前三個）
+    await frame("I", enc.encode(`M:${sMood || moodCode(tag, aff)},${aff.score},${aff.floor},${st && st.mode ? 1 : 0}`));
   };
   const say = async (sentence, remember = true) => {
     if (cancelled()) throw new Error(CANCELLED);
     sentence = sentence.replace(/【[^】]*】?/g, "").trim();   // 去掉搜尋引用標記，免得被念出來
+    if (route && route.story && !sTag && remember) {   // 劇情模式：第一句前面的 [是] [不是#2] [猜中] …
+      const sg = parseStoryTag(sentence);
+      sTag = sg || { verdict: "", clues: [], rest: sentence };
+      if (sg) sentence = sg.rest;
+      if (sg) sMood = storyApply(st, sg, heard);
+      else if (route.tentative) st.mode = 0;   // 沒有標籤：當作一般問題
+      console.log("story", sg ? sg.verdict + (sg.clues.length ? "#" + sg.clues.join(",") : "") : "(no tag)", "mode", st.mode, "q", st.q);
+    }
+    sentence = sentence.replace(STORY_TAG_STRIP, "");
     const tg = parseTag(sentence);   // 回答開頭的心情標籤（也去掉中間多出來的）
     if (tg) { if (!tag && remember) tag = tg; sentence = tg.rest.trim(); }
     sentence = sentence.replace(/[\[［](平常|開心|驚訝|思考|冷淡)([\/／][^\]］]{0,2})?[\]］]/g, "").trim();
@@ -480,20 +501,29 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
     speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
   };
   let heard = "", hist = [], answer = "";
-  // 好感度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情），語氣寫進系統提示
+  // 好感度、劇情進度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情）
   let aff = null;
   const affP = id && env.AFF !== "0" ? affLoad(env, id).catch(() => null) : Promise.resolve(null);
-  const affReady = async () => {
-    aff = await affP;
-    if (aff) { env = Object.create(env); env.AFF_PROMPT = affPrompt(aff); }
+  const stP = id && env.STORY !== "0" ? stGet(env, id).catch(() => null) : Promise.resolve(null);
+  const affReady = async () => { aff = await affP; st = await stP; if (st) stBefore = JSON.stringify(st); };
+  // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
+  const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
+  const storyReady = (q) => {
+    env = Object.create(env);
+    if (st) {
+      route = storyRoute(st, q, aff ? aff.score : 0, sm);
+      env.STORY_PROMPT = route.prompt;
+    }
+    if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
   };
   try {
     if (groqAllOut(env)) {
       const t1 = Date.now();
       [hist] = await Promise.all([loadHistory(env, id), affReady()]);
+      storyReady(text || "");
       const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
-      const filler = env.FILLER === "0" ? null : setTimeout(() => {
-        if (said === 0 && !cancelled()) speaker.add(env.FILLER_TEXT || "我查一下喔。");
+      const filler = env.FILLER === "0" || env.SPEAK_OFF === "1" ? null : setTimeout(() => {
+        if (said === 0 && !cancelled()) speaker.add(env.FILLER_TEXT || "等我一下。");
       }, fillerMs);
       const started = { v: false };
       let shown = "";
@@ -536,7 +566,13 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
         };
       };
       try {
-        await geminiRun(env, listenAnswerBody(wavBytes, hist, env), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
+        if (text) {   // 網頁打字：不用聽，直接回答
+          heard = text;
+          await geminiRun(env, answerBody(heard, hist, env),
+            () => { answer = ""; return sentenceFeeder((x) => { answer += x; return say(x); }, started); }, trace, started);
+        } else {
+          await geminiRun(env, listenAnswerBody(wavBytes, hist, env), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
+        }
       } catch (e) {
         if (cancelled()) throw e;
         throw svcErr("回答", e);
@@ -551,8 +587,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
         if (answer && !cancelled()) await saveHistory(env, id, hist, heard, answer);
       }
     } else {
-    [heard, hist] = await Promise.all([transcribe(env, wavBytes, trace), loadHistory(env, id), affReady()]);
-    console.log("stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+    [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, id), affReady()]);
+    console.log(text ? "web text" : "stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
+    storyReady(heard);
     if (cancelled()) throw new Error(CANCELLED);
     if (!heard) {
       await say("沒聽清楚，可以再說一次嗎？", false);
@@ -560,12 +597,12 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
       // AI 超過 FILLER_MS 還沒說出第一句（通常是在上網查）：先念一句「我查一下喔」，不要讓人乾等。
       // 只念不顯示，也不記進對話紀錄。設 FILLER=0 可關掉。
       const fillerMs = parseInt(env.FILLER_MS || "2500", 10);
-      const filler = env.FILLER === "0" ? null : setTimeout(() => {
-        if (said === 0 && !cancelled()) { speaker.add(env.FILLER_TEXT || "我查一下喔。"); console.log("filler", Date.now() - t0, "ms"); }
+      const filler = env.FILLER === "0" || env.SPEAK_OFF === "1" ? null : setTimeout(() => {
+        if (said === 0 && !cancelled()) { speaker.add(env.FILLER_TEXT || "等我一下。"); console.log("filler", Date.now() - t0, "ms"); }
       }, fillerMs);
       try {
-        // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來
-        await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
+        // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來（網頁打字的就不用）
+        if (!text) await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
           answer = await groqStream(env, heard, hist, say, trace);
         } catch (e) {
@@ -596,6 +633,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false) {
       console.log("answer failed", Date.now() - t0, "ms:", String(e.message || e));
       if (said === 0) await say("AI 沒有回應：" + shortErr(e), false);
     }
+  }
+  if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
+    if (JSON.stringify(st) !== stBefore) await stPut(env, id, st);
   }
   if (cancelled()) {
     // 被打斷：只記工牌真的有收到語音的句子，下一題才接得上「講到哪」（馬上記，下一題讀得到）
@@ -701,22 +741,23 @@ async function affLoad(env, id) {
   return a;
 }
 
-function affPrompt(a) {
+function affPrompt(a, story = false) {
   const tone = {
-    陌生: "你們還不太熟：語氣客氣、有點距離感，不會主動撒嬌。",
-    朋友: "你們是朋友：語氣自然輕鬆，偶爾開個小玩笑。",
-    曖昧: "你們有點曖昧：偶爾害羞、偶爾關心對方一下，語氣帶一點點甜。",
-    交往: "你們在交往：語氣親暱、比較甜，像女朋友一樣，但不要肉麻過頭。",
+    陌生: "你們還不熟：你很冷淡、話很少、有距離感，回答完就閉嘴；他問蠢問題可以直接嫌他、罵他。",
+    朋友: "你們算朋友：嘴上愛嘲弄、愛吐槽他，但會好好幫忙。",
+    曖昧: "你們有點曖昧：還是嘴硬，但看得出在意他，偶爾不小心關心一下又馬上否認。",
+    交往: "你們在交往：照樣嘴硬好勝，但會關心他、偶爾撒一點點嬌，說了在乎他的話會馬上害羞地轉移話題。",
   }[affStage(a.score)];
-  let p = `【好感度】你對使用者的好感度是 ${a.score}/100。${tone}`;
-  if (a.cold) p += "今天你心情比較冷淡，話少一點、有點愛理不理。";
+  let p = `【好感度】你對葬的好感度是 ${a.score}/100。${tone}`;
+  if (a.cold) p += "今天你心情很差：更冷、更兇、話更少，有點愛理不理。";
   if (!a.sulked && (a.cold || a.idle >= 2)) {
-    p += a.idle >= 2 ? `這是今天第一次聊天，對方已經 ${a.idle} 天沒理你，` : "這是今天第一次聊天，你今天心情不太好，";
+    p += a.idle >= 2 ? `這是今天第一次聊天，葬已經 ${a.idle} 天沒理你，` : "這是今天第一次聊天，你今天心情不太好，";
     p += "開頭先用一句很短的話鬧一下彆扭，然後照常回答。";
   }
-  p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答使用者的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
+  p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
+  if (story) return p;
   p += "\n回答的最前面一定要加一個標籤，標籤不會被念出來：[心情]，心情只能是「平常、開心、驚訝、思考、冷淡」其中一個。" +
-    "使用者跟你道謝或稱讚你時寫成 [心情/謝]；使用者對你很兇、罵你時寫成 [心情/兇]。例如：[開心/謝]不客氣啦。";
+    "葬跟你道謝或稱讚你時寫成 [心情/謝]；葬對你很兇、罵你時寫成 [心情/兇]。例如：[開心/謝]這還用說。";
   return p;
 }
 
@@ -783,12 +824,14 @@ function streamAnswer(env, ctx, wavBytes, id) {
 // ---- 常開對話入口（/ws）：對話期間一條 WebSocket 一直開著 ----
 // 工牌 → 伺服器：
 //   文字 {"t":"start","n":輪號,"v":聲音,"p":音調,"r":語速,"dev":0/1,"edge":0/1,"ar":0/1}  開始新的一輪（上一輪沒講完就當作打斷；ar=1 重設好感度）
+//        v0.0.50 起多 "vo":0/1（0 = 語音關掉，只回文字）、"sm":-1/0/1（剛在設定切了劇情模式；-1 = 沒切）
 //   二進位：這一輪的錄音（16kHz μ-law）
 //   文字 {"t":"end","n":輪號}      錄完了，開始想答案
 //   文字 {"t":"cancel","n":輪號}   打斷：停止這一輪
 //   文字 {"t":"log","n":長度}      下一個二進位訊息是系統紀錄
 //   文字 {"t":"p"}                 保持連線（伺服器回 [0][P]）
-// 伺服器 → 工牌：二進位 [輪號 & 255][種類 T/A/I/E][內容]，語音切成 1KB 以下
+// 伺服器 → 工牌：二進位 [輪號 & 255][種類 T/A/I/E][內容]，語音切成 1KB 以下；一連上先送 [0][I]"S:好感度,保底,劇情模式"
+//   每輪第一句前送 I "M:表情,好感度,保底,劇情模式"
 // 有綁 Durable Object（TALK）就交給它（每則訊息各自計 CPU，免費方案也撐得住），沒有就在這裡直接處理。
 async function handleWs(request, env, url) {
   if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket\n", { status: 426 });
@@ -796,6 +839,95 @@ async function handleWs(request, env, url) {
   if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
   if (env.TALK) return talkRoom(env, id).fetch(request);
   return wsSession(env, id);
+}
+
+// ---- 網頁版（/web）：密碼登入後打字聊天、看進度。跟工牌共用好感度、劇情進度、對話記憶 ----
+const webDevice = (env) => (env.WEB_DEVICE || (env.DEVICE_IDS || "").split(",")[0] || "").trim().toLowerCase();
+async function webToken(env, id) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.WEB_PASSWORD), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode("passport-web-v1|" + id));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function sameStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+async function webAuthed(request, env, id) {
+  const m = /(?:^|;\s*)pw=([0-9a-f]{64})/.exec(request.headers.get("cookie") || "");
+  return !!m && sameStr(m[1], await webToken(env, id));
+}
+const json = (o, status = 200, extra = {}) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extra } });
+
+async function webState(env, id) {
+  const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
+  const score = a && typeof a.score === "number" ? a.score : AFF_START;
+  const floor = a && typeof a.score === "number" ? (a.floor | 0) : AFF_START;
+  return { score, floor, mode: st.mode, quests: storyProgress(st, score) };
+}
+
+async function handleWeb(request, env, url) {
+  const id = webDevice(env);
+  if (request.method === "GET" && (url.pathname === "/web" || url.pathname === "/web/")) {
+    return new Response(webPage(), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+  }
+  if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
+  if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);
+  if (request.method === "POST" && url.pathname === "/web/login") {
+    let pw = "";
+    try { pw = String((await request.json()).pw || ""); } catch (e) {}
+    if (!sameStr(pw, env.WEB_PASSWORD)) { await sleep(1000); return json({ ok: false }, 403); }
+    return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
+  }
+  if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
+  if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
+  if (request.method === "POST" && url.pathname === "/web/mode") {
+    let sm = 0;
+    try { sm = (await request.json()).sm ? 1 : 0; } catch (e) {}
+    const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
+    storyRoute(st, "", a && typeof a.score === "number" ? a.score : AFF_START, sm);
+    await stPut(env, id, st);
+    return json(await webState(env, id));
+  }
+  if (request.method === "POST" && url.pathname === "/web/chat") {
+    const body = await request.text();
+    return talkRoom(env, id).fetch(new Request(`https://room/webchat?id=${encodeURIComponent(id)}`, { method: "POST", body }));
+  }
+  return json({ error: "not found" }, 404);
+}
+
+// 在工牌的房間裡回答網頁打的字（對話記憶跟工牌共用）。回傳一行一個 JSON：T 文字、M 表情、A 語音（base64）、E 結束
+function webChat(env, id, state, request) {
+  const { readable, writable } = new TransformStream();
+  const w = writable.getWriter();
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const line = (o) => w.write(enc.encode(JSON.stringify(o) + "\n"));
+  (async () => {
+    try {
+      let o = {};
+      try { o = await request.json(); } catch (e) {}
+      const text = String(o.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
+      if (!text) { await line({ t: "T", s: "你要說什麼？" }); await line({ t: "E" }); return; }
+      const tenv = voiceFrom(env, {});
+      tenv.STORE = state.storage;
+      if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
+      if (o.vo === 0) tenv.SPEAK_OFF = "1";
+      const frame = async (type, data) => {
+        if (type === "T") return line({ t: "T", s: dec.decode(data) });
+        if (type === "A") return line({ t: "A", b: Buffer.from(data).toString("base64") });
+        if (type === "E") return line({ t: "E" });
+        const m = dec.decode(data);
+        if (m.startsWith("M:")) return line({ t: "M", m: m.slice(2) });
+      };
+      await runAnswer(tenv, null, id, frame, () => false, text);
+    } catch (e) {
+      console.log("web chat failed:", String(e.message || e));
+      try { await line({ t: "T", s: "出錯了：" + shortErr(e) }); } catch (e2) {}
+    }
+    try { await w.close(); } catch (e) {}
+  })();
+  return new Response(readable, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" } });
 }
 
 // 每台工牌一個房間。預設放在美西（wnam）：Groq 在美國比較近，Google 也不會擋，
@@ -823,10 +955,12 @@ export class TalkRoom {
       if (request.method === "POST") { await appendLog(env, "dev", await request.text()); return new Response("ok\n"); }
       return new Response((await storeGet(env, "log:dev")) || "", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
-    if (url.pathname === "/aff") {   // 好感度（這個物件的名稱就是工牌 ID）
-      if (request.method === "PUT") { await this.state.storage.put("aff", await request.json()); return new Response("ok\n"); }
-      return new Response(JSON.stringify((await this.state.storage.get("aff")) || null), { headers: { "content-type": "application/json" } });
+    if (url.pathname === "/aff" || url.pathname === "/st") {   // 好感度、劇情進度（這個物件的名稱就是工牌 ID）
+      const k = url.pathname.slice(1);
+      if (request.method === "PUT") { await this.state.storage.put(k, await request.json()); return new Response("ok\n"); }
+      return new Response(JSON.stringify((await this.state.storage.get(k)) || null), { headers: { "content-type": "application/json" } });
     }
+    if (url.pathname === "/webchat") return webChat(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state, request);
     if (url.pathname === "/heard") {
       const w = await this.state.storage.get("lastwav");
       if (!w) return new Response("還沒有錄音（要在工牌開發者模式下問一題）\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -891,6 +1025,8 @@ function wsSession(env, id, state = null) {
       if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
       if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
       if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
+      if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
+      if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
         if (pcm.length < 16000 * 2 * 0.3) {
@@ -914,6 +1050,20 @@ function wsSession(env, id, state = null) {
       try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }
     }
   });
+  // 一連上就先送目前的好感度和劇情模式（輪號 0、I "S:分數,保底,模式"），工牌開機就能畫出愛心、切對顏色。
+  // 只讀：不抽當天的心情、不寫入（每天的變化等第一次聊天才算）。還沒有分數就不送。
+  if (id && env.AFF !== "0") {
+    const aenv = Object.create(env);
+    if (state) { aenv.STORE = state.storage; if (env.TALK_WHERE === "off") aenv.AFF_LOCAL = true; }
+    Promise.all([affGet(aenv, id), env.STORY !== "0" ? stGet(aenv, id) : null]).then(([a, st]) => {
+      if (!a || typeof a.score !== "number") return;
+      const t = new TextEncoder().encode(`S:${a.score},${a.floor | 0},${st && st.mode ? 1 : 0}`);
+      const out = new Uint8Array(2 + t.length);
+      out[0] = 0; out[1] = 73;   // 'I'
+      out.set(t, 2);
+      try { server.send(out); } catch (e) { /* 已經斷了 */ }
+    }).catch((e) => console.log("aff sync failed:", String(e.message || e).slice(0, 80)));
+  }
   const closeAll = () => { cancel(cur); cancel(running); if (BUDGET) azureBudgetSave(env, BUDGET.b, true); };
   server.addEventListener("close", closeAll);
   server.addEventListener("error", closeAll);
@@ -946,6 +1096,9 @@ function withVoice(request, env) {
   if (request.headers.get("x-tts") === "edge") e.TTS_FORCE_EDGE = "1";
   e.DEV_INFO = request.headers.get("x-dev") === "1" ? "1" : "";
   if (request.headers.get("x-aff-reset") === "1") e.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
+  if (request.headers.get("x-speak") === "0") e.SPEAK_OFF = "1";        // 工牌設定「語音」關掉
+  const sm = request.headers.get("x-story");
+  if (sm === "0" || sm === "1") e.STORY_SM = sm;                         // 工牌設定剛切了劇情模式
   return lazyProsody(e);
 }
 
@@ -960,6 +1113,11 @@ function lazyProsody(env) {
   e.TTS_RATE = sign(Math.max(-50, Math.min(50, r))) + "%";
   e.TTS_PITCH = sign(Math.max(-50, Math.min(50, p))) + "Hz";
   return e;
+}
+
+// 語音關掉時用：不合成，只照順序通知「這句送出去了」（被打斷時記得講到哪）
+function silentSpeaker() {
+  return { stats: { azure: 0, edge: 0 }, add(text, onStart = null) { if (onStart) onStart(); }, async finish() {} };
 }
 
 // 語音合成排隊：最多同時合成 2 句（先把下一句準備好），但一定照順序送出

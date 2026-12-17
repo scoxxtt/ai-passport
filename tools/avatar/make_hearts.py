@@ -3,6 +3,7 @@
 
   avatar_heart_lock     拿到的心：頭髮的粉色（從人物圖取樣），永久
   avatar_heart_part[k]  還沒拿到的心：青藍色外框，裡面從下往上填 k 列淡粉（k = 0 就是空心）
+  avatar_heart_part_y[k] 同上，黃色外框（劇情模式）
 
 用法：python3 tools/avatar/make_hearts.py
 """
@@ -19,7 +20,7 @@ HEART = [".##...##.",
          "...###...",
          "....#...."]
 W, H = 9, 8
-LOCK, LIGHT, CYAN = (0xF0, 0x85, 0xA8), (0xF7, 0xC2, 0xD6), (0x00, 0xF0, 0xFF)
+LOCK, LIGHT, CYAN, YELLOW = (0xF0, 0x85, 0xA8), (0xF7, 0xC2, 0xD6), (0x00, 0xF0, 0xFF), (0xFC, 0xEE, 0x0A)
 
 
 def is_h(r, c):
@@ -62,12 +63,13 @@ def main():
     with open(OUT, "w") as f:
         f.write("// 由 tools/avatar/make_hearts.py 產生，請勿手改。好感度愛心（9x8，透明底）\n#include \"lvgl.h\"\n\n")
         emit(f, "avatar_heart_lock", image(lambda r, c: LOCK))
-        names = []
-        for k in range(H + 1):
-            n = f"avatar_heart_part_{k}"
-            emit(f, n, image(lambda r, c, k=k: CYAN if edge(r, c) else (LIGHT if r >= H - k else None)))
-            names.append("&" + n)
-        f.write("const lv_image_dsc_t *const avatar_heart_part[] = { " + ", ".join(names) + " };\n")
+        for suffix, line in (("", CYAN), ("_y", YELLOW)):
+            names = []
+            for k in range(H + 1):
+                n = f"avatar_heart_part{suffix}_{k}"
+                emit(f, n, image(lambda r, c, k=k, line=line: line if edge(r, c) else (LIGHT if r >= H - k else None)))
+                names.append("&" + n)
+            f.write(f"const lv_image_dsc_t *const avatar_heart_part{suffix}[] = {{ " + ", ".join(names) + " };\n")
         f.write(f"const int avatar_heart_w = {W}, avatar_heart_h = {H};\n")
     print("->", OUT.relative_to(ROOT))
 

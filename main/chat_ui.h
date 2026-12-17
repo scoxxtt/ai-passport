@@ -31,7 +31,8 @@ void chat_ui_set_rssi(int rssi);                   // Wi-Fi 訊號強度（dBm�
 void chat_ui_set_level(int level);                 // 播放音量 0～100，給嘴巴動畫（不拿鎖，可在任何 task 呼叫）
 void chat_ui_set_battery(int soc, bool charging);  // soc < 0 表示讀不到
 void chat_ui_set_mood(int mood);                   // 回答時的表情：0 平常、1 開心、2 驚訝、3 思考／冷淡、4 眨眼（對話框收起來就回到平常）
-void chat_ui_set_affection(int score, int floor);  // 好感度 0～100、保底（10 的倍數）；score < 0 = 不顯示愛心
+void chat_ui_set_affection(int score, int floor);
+void chat_ui_set_story(bool on);                   // 劇情模式：畫面上青藍色的線全部換成黃色（關掉換回來）  // 好感度 0～100、保底（10 的倍數）；score < 0 = 不顯示愛心
 
 // 設定選單：n 列「名稱 …… 值」，sel 是目前選到的那一列；footer 顯示在最下面（可為 NULL）
 void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,

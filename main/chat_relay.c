@@ -371,6 +371,9 @@ static int ws_msg_begin(int timeout_ms, uint8_t *turn, uint8_t *type, int *len)
 }
 
 // 把連線上已經到的資料讀掉丟掉（上一輪被打斷後還在路上的語音），不等待。最多處理 max 則
+static void (*s_aff_cb)(const char *);
+void chat_relay_set_aff_cb(void (*cb)(const char *)) { s_aff_cb = cb; }
+
 static void ws_drain(int max)
 {
     while (s_ws_open && max-- > 0 && esp_transport_poll_read(s_ws, 0) > 0) {
@@ -378,6 +381,16 @@ static void ws_drain(int max)
         int len;
         int r = ws_msg_begin(200, &turn, &type, &len);
         if (r <= 0) break;
+        if (turn == 0 && type == 'I' && len > 2 && len < 64) {   // 連上時伺服器送的好感度 "S:<分數>,<保底>,<劇情模式>"
+            char m[64];
+            if (ws_read_exact(m, len) < 0) break;
+            m[len] = '\0';
+            if (m[0] == 'S' && m[1] == ':') {
+                ESP_LOGI(TAG, "affection %s", m + 2);
+                if (s_aff_cb) s_aff_cb(m + 2);
+            }
+            continue;
+        }
         if (ws_skip(len) < 0) break;
     }
 }
@@ -793,6 +806,10 @@ static void talk_headers(esp_http_client_handle_t c, const chat_relay_io_t *io)
     else esp_http_client_delete_header(c, "x-tts");
     if (io->aff_reset) esp_http_client_set_header(c, "x-aff-reset", "1");
     else esp_http_client_delete_header(c, "x-aff-reset");
+    if (io->speak_off) esp_http_client_set_header(c, "x-speak", "0");
+    else esp_http_client_delete_header(c, "x-speak");
+    if (io->story == 0 || io->story == 1) esp_http_client_set_header(c, "x-story", io->story ? "1" : "0");
+    else esp_http_client_delete_header(c, "x-story");
 }
 
 // 整個 client 丟掉（連存著的加密 ticket 一起），重新建一個、設好標頭、完整握手。失敗回傳 NULL。
@@ -928,9 +945,11 @@ static const char *json_safe(const char *v, char *out, size_t cap)
 static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
     char v[48], p[16], r[16];
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d}",
+    // vo：語音開關（0 = 只要文字）；sm：剛切的劇情模式（-1 = 沒切）
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
-                        json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0);
+                        json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0,
+                        io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1);
 }
 
 // 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）
@@ -1113,6 +1132,8 @@ static void ws_keep_warm(int idle_limit_s, bool force)
         heap_check("warm");
         if (!s_dev_id[0]) chat_net_device_id(s_dev_id, sizeof(s_dev_id));
         ws_connect(s_dev_id);
+        // 伺服器一連上就送好感度：稍等一下收進來（沒等到也沒關係，下次保持連線時會收到）
+        if (s_ws_open && esp_transport_poll_read(s_ws, 800) > 0) ws_drain(4);
         heap_check("warm end");
     } else {
         ws_drain(64);
