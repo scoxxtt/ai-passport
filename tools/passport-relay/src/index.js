@@ -63,7 +63,7 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { webPage } from "./web.js";
 
-const VERSION = "v15";
+const VERSION = "v16";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -783,8 +783,8 @@ function affPrompt(a, story = false) {
   }
   p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
   if (story) return p;
-  p += "\n回答的最前面一定要加一個標籤，標籤不會被念出來：[心情]，心情只能是「平常、開心、驚訝、思考、冷淡」其中一個。" +
-    "葬跟你道謝或稱讚你時寫成 [心情/謝]；葬對你很兇、罵你時寫成 [心情/兇]。例如：[開心/謝]這還用說。";
+  p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
+    "葬跟你道謝或稱讚你時，在心情後面加 /謝，例如 [開心/謝]這還用說。；葬對你很兇、罵你時加 /兇，例如 [冷淡/兇]。";
   return p;
 }
 
