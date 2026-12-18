@@ -73,6 +73,8 @@ export const BAL = {
     { c: 1e7, at: 20, w: [0, 0, 40, 50, 10] },
   ],
   gTierShow: 3,           // 選單只列最新開放的幾級
+  gBadgeTiers: 1,         // v35：工牌黑市只留最新開放的一級（使用者選的）。改 3 就恢復三級可選
+  tickUnits: 24,          // v35：工牌跑馬燈一段多寬（中文字算 2；收尾標點可以多 1、2 格）
   sellFixed: 3,           // v34：自動賣出固定 SR 以下（身上穿的不賣）。改 0 就恢復可以切換
   shop: false,            // v34：商店買裝、換貨關掉（錢只拿來抽獎）。改 true 就恢復
   boosts: false,          // v34：加速道具先拿掉（錢只拿來抽獎）。改 true 就恢復
@@ -524,8 +526,10 @@ function gainItem(s, it, now, why, sellRest = false) {   // sellRest：一鍵抽
   const sl = KINDS[it.k].s, cur = s.eq[sl];
   const put = (x) => { if (sellRest && !x.lock) { const v = sellValue(x); s.cr += v.cr; earn(s, "scrap", v.scrap); return "sold"; } stash(s, x, now); return "bag"; };
   const better = !cur || itemCp(s, it, sl) > stats(s).cp;
-  if (it.r >= 3) note(s, now, `${why}獲得 ${RARITY[it.r]}「${KINDS[it.k].n}」`, "loot");
+  // v35：換上更好的才通知（跑馬燈）；沒換上的只有 UR 才通知。黑市一次抽很多件，最後只通知一則
+  if (!sellRest && !(s.auto && better) && it.r >= 4) note(s, now, `${why}獲得 ${RARITY[it.r]}「${KINDS[it.k].n}」`, "loot");
   if (s.auto && better) {
+    if (!sellRest) note(s, now, `${why}換上 ${RARITY[it.r]}「${KINDS[it.k].n}」`, "gear");
     s.eq[sl] = it;
     if (cur) put(cur);
     return "equip";
@@ -719,7 +723,10 @@ export function bossFight(s, ctx, now) {
     gainItem(s, makeItem(s, e, BAL.rarityBoss), now, "BOSS 掉落：");
     if (s.g < MAX_STAGE) { s.g++; s.p = 0; s.rdy = false; enterRegion(s, now); }
     s.bl = 0; s.blocked = "";
-    if (s.g > s.best) s.best = s.g;
+    if (s.g > s.best) {
+      s.best = s.g;
+      for (const x of BAL.gTiers) if (x.at === s.best) { note(s, now, `黑市開放 ${tierName(x.c)}₳ 級`, "shop"); s.gacha.fresh = 1; }   // fresh：黑市那列閃到抽過一次   // v35：開新一級也通知
+    }
     out.msg = `打倒了「${boss.n}」！`;
   } else {
     s.bl = (s.bl | 0) + 1; s.blocked = "boss";
@@ -732,6 +739,7 @@ export function bossFight(s, ctx, now) {
 function gainXp(s, xp, t, rep) {
   s.xp += xp;
   rep.xp += xp;
+  const lv0 = s.lv;
   while (s.xp >= xpNeed(s.lv)) {
     s.xp -= xpNeed(s.lv); s.lv++; rep.lv++;
     const sk = SKILLS.find((x) => x.lv === s.lv);
@@ -740,6 +748,7 @@ function gainXp(s, xp, t, rep) {
       if (s.sk.length < SKILL_SLOTS) s.sk.push(sk.id);
     }
   }
+  if (s.lv > lv0) note(s, t, `晞亞升到 Lv.${s.lv}`, "lv");   // v35：升級也進跑馬燈
 }
 function enterRegion(s, t) {
   const r = regionOf(s.g);
@@ -891,6 +900,7 @@ export function gameAct(s, ctx, a, now) {
       const T = gachaTiers(s), tr = T[a.t | 0];
       if (!tr || !tr.open) return fail("這一級還沒開放");
       if (s.cr < tr.c) return fail(`一抽要 ${bfmt(tr.c)}₳`);
+      s.gacha.fresh = 0;   // v35：抽過了，黑市那列不閃
       const got = [];
       let spent = 0, back = 0, up = 0;
       for (let i = 0; i < BAL.gachaMax; i++) {
@@ -907,6 +917,7 @@ export function gameAct(s, ctx, a, now) {
         back += Math.max(0, s.cr - c0);
         got.push({ ...view(it), where });
       }
+      if (up) note(s, now, `黑市換上 ${up} 件裝備`, "gear");
       return { ok: true, msg: `抽了 ${got.length} 次，花 ${bfmt(spent)}₳、賣回 ${bfmt(back)}₳${up ? `，換上 ${up} 件` : ""}`, got, spent, back, up };
     }
     case "boss": return bossFight(s, ctx, now);
@@ -997,7 +1008,7 @@ export function gameView(s, ctx, now, rep = null) {
       list: VEHICLES.map((x, i) => ({ n: x.n, m: x.m || x.n, pct: Math.round((x.speed - 1) * 100), off: x.off, at: BAL.vehEvery * i, cost: price(s, vehCost(x)).cr || 0, scrap: BAL.oneCur ? 0 : x.scrap })) },
     shop: { items: s.shop.items.map((e) => ({ ...view(e.it), price: e.price, sold: e.sold })), next: (s.shop.slot + 1) * BAL.shopEvery, rr: price(s, { sh: BAL.shopReroll }).cr || BAL.shopReroll },
     boosts: !BAL.boosts ? [] : BOOSTS.map((b) => ({ k: b.k, n: b.n, d: b.d, price: priceOf(s, b.price), until: s.boost[b.k] | 0 })),
-    gacha: { pity: s.gacha.pity, pityMax: BAL.gachaPity, cost: BAL.gachaCost, cost10: BAL.gacha10, rates: BAL.rarityGacha, one: BAL.oneCur, plan: gachaPlan(s), tiers: gachaTiers(s), show: BAL.gTierShow }, oneCur: BAL.oneCur, sellFixed: BAL.sellFixed, skillFree: !!BAL.skillEvery,
+    gacha: { fresh: !!s.gacha.fresh, pity: s.gacha.pity, pityMax: BAL.gachaPity, cost: BAL.gachaCost, cost10: BAL.gacha10, rates: BAL.rarityGacha, one: BAL.oneCur, plan: gachaPlan(s), tiers: gachaTiers(s), show: BAL.gTierShow }, oneCur: BAL.oneCur, sellFixed: BAL.sellFixed, skillFree: !!BAL.skillEvery,
     keys, frags, keyAll: keyAll(s),
     missions: MISSIONS.map((m) => ({ k: m.k, n: m.n, sh: m.sh, cr: BAL.oneCur ? asCr(s, "sh", m.sh) : 0, need: m.need(s), prog: Math.min(m.need(s), m.prog(s, ctx)), done: s.dclaim.includes(m.k) })),
     news: s.news.slice(-15).reverse(),
@@ -1111,9 +1122,9 @@ const BRAR = ["N", "R", "SR", "SSR", "UR"];
 const BSLOT = { gun: "主武器", blade: "近戰", arm: "手臂", neural: "神經", frame: "骨架", chip: "晶片", drone: "無人機" };
 const BSTL = { atk: "攻擊", hp: "生命", def: "防禦", ddps: "無人機", aps: "攻速", crit: "爆擊", cdmg: "爆傷", ram: "RAM", regen: "回復", drop: "掉寶", cr: "₳加成", xp: "經驗", shield: "護盾", aoe: "範圍", brk: "破甲", hack: "駭客", stun: "暈眩" };
 const BSELL = ["關", "N", "N、R", "SR 以下"];
-const BTOAST = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1 };
+const BTOAST = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1, gear: 1, lv: 1, shop: 1 };
 // 顏色代號：a 主色（黃）、i 一般字、d 暗、r 紅、g 綠、c 青、p 粉、0~4 稀有度
-const BKCOL = { veh: "a", loot: "p", boss: "c", key: "g", tut: "g", region: "c", skill: "c", lose: "r", ready: "a" };
+const BKCOL = { veh: "a", loot: "p", boss: "c", key: "g", tut: "g", region: "c", skill: "c", lose: "r", ready: "a", gear: "i", lv: "a", shop: "a" };
 function bfmt(n) {
   n = Math.round(n || 0);
   for (const [v, u] of [[1e16, "京"], [1e12, "兆"], [1e8, "億"], [1e4, "萬"]]) if (Math.abs(n) >= v) { const x = n / v; return (x >= 100 ? Math.round(x) : x.toFixed(x >= 10 ? 1 : 2).replace(/\.?0+$/, "")) + u; }
@@ -1137,10 +1148,28 @@ function bpages(t, max = 48) {
   if (s) out.push(s);
   return out;
 }
+// 跑馬燈一段的寬度：中文字算 2、半形算 1（工牌一行約 26，也就是 13 個中文字）
+function bsplit(t, max = 26) {
+  const out = [], W = (c) => (c.charCodeAt(0) > 0xff ? 2 : 1);
+  let rest = [...bt(t)];
+  while (rest.length) {
+    let w = 0, n = 0, cut = -1;
+    for (; n < rest.length; n++) {
+      if (w + W(rest[n]) > max) break;
+      w += W(rest[n]);
+      if ("，、。：！ 」".includes(rest[n])) cut = n + 1;   // 斷在標點、空白或引號後面比較好讀
+    }
+    while (n < rest.length && "，、。：！」）".includes(rest[n])) n++;   // 收尾的標點不要掉到下一段開頭（可以稍微超出）
+    if (n < rest.length && cut > n / 2 && !"，、。：！」）".includes(rest[n - 1])) n = cut;
+    out.push(rest.slice(0, n).join("").trim());
+    rest = rest.slice(n);
+  }
+  return out.filter(Boolean).slice(0, 3);
+}
 // v：gameView（加上 test）；r：剛做的動作結果（沒有就 null）；since：工牌上次看到的最新消息時間；art：美術包的版本代號
 export function gameBadge(v, r, since, art) {
   const L = [], row = (pg, c, a, t) => L.push(["r", pg, c, a, bt(t)].join("\t"));
-  const toast = (c, t, a) => { for (const p of bpages(t)) L.push(["t", c, a || "-", p].join("\t")); };
+  const toast = (c, t, a, tag) => { for (const p of bpages(t)) L.push(["t", c, a || "-", p, ...(tag ? [tag] : [])].join("\t")); };
   const st = v.stage, newest = v.news.length ? v.news[0].t : v.now;
   const flags = (v.ready ? 1 : 0) | (v.cleared ? 2 : 0) | (st.open ? 4 : 0) | (v.blocked === "boss" ? 8 : 0) | (v.test && v.test.on ? 16 : 0);
   const pm = Math.round(Math.max(0, Math.min(1, v.p)) * 1000), xpm = Math.round(Math.max(0, Math.min(1, v.xp / Math.max(1, v.xpNeed))) * 1000);
@@ -1175,7 +1204,7 @@ export function gameBadge(v, r, since, art) {
   // 新消息（工牌第一次連上時 since = 0，不跳通知，只記時間）
   if (since > 0) {
     const fresh = v.news.filter((n) => n.t > since && BTOAST[n.k]).slice(0, 3).reverse();
-    for (const n of fresh) toast(BKCOL[n.k] || "i", n.m);
+    for (const n of fresh) toast(BKCOL[n.k] || "i", n.m, null, "n");   // v35 韌體改用跑馬燈，跳過這種（舊韌體照樣顯示）
   }
   if (v.rep && v.rep.ms > 5 * 60000 && since > 0) {
     const p = v.rep, bits = [`打倒 ${bfmt(p.kills)} 隻`, `${p.cr >= 0 ? "+" : ""}${bfmt(p.cr)}₳`];
@@ -1185,50 +1214,48 @@ export function gameBadge(v, r, since, art) {
     toast("i", `離開 ${bago(p.ms)} 的期間：${bits.join("、")}`);
   }
   if (!v.region.seen) toast("c", `【${v.region.name}】${v.region.intro}`, JSON.stringify({ a: "seen", r: v.region.id }));
-  // v34：選單只放選項（玩法說明之後另做一頁）。每一頁最底下都有「離開」：冒險頁回對話，其他頁回冒險頁（動作 "<"，工牌自己處理）
-  // 第 0 頁 冒險：最近的消息＋可以做的事
-  let act0 = null;
-  if (v.cleared) act0 = ["a", "-", "已通關"];
-  else if (v.ready && st.open) act0 = ["r", JSON.stringify({ a: "boss" }), `挑戰 BOSS「${st.n}」`];
-  else if (v.ready) act0 = ["r", "-", "BOSS線索未解禁"];
-  const aff = v.ready && !st.open && st.needAff > st.aff;
-  const need0 = 3 - (act0 ? 1 : 0) - (aff ? 1 : 0);
-  const recent = v.news.slice(0, need0).reverse();
-  if (!recent.length) row(0, "a", "-", `第 ${v.g} 關・${st.scene.name}`);
-  for (const n of recent) row(0, BKCOL[n.k] || "i", "-", n.m);
-  if (aff) row(0, "d", "-", `好感度不足 ${st.aff}/${st.needAff}`);
-  if (act0) row(0, act0[0], act0[1], act0[2]);
-  row(0, "i", "<", "離開");
-  // 第 1 頁 戰力：裝備一件一行，按確認看數值
+  // v35：下面框只放選單。▲／▼ 只在「能按的列」之間跑（跨頁），沒按鍵 5 秒游標自己收起來；沒有「離開」列了。
+  //       重要通知改成戰鬥畫面上方的跑馬燈（"n" 行），不再佔下面框。
+  // 第 0 頁 冒險：第幾關・區名、BOSS（打到才能按；沒解鎖顯示原因）、黑市（最新一級）
+  row(0, "a", "-", v.cleared ? "已通關" : `第 ${v.g} 關・${st.scene.name}`);
+  if (!v.cleared && v.ready) {   // 釘一列，跟著狀態變：好感度不夠 → 去劇情解謎 → 可以挑戰
+    if (st.open) row(0, "r", JSON.stringify({ a: "boss" }), `挑戰 BOSS「${st.n}」`);
+    else if (st.needAff > st.aff) row(0, "d", "-", `好感度不足 ${st.aff}/${st.needAff}`);
+    else row(0, "r", "-", "BOSS未解鎖：去劇情解謎");
+  }
+  const G = v.gacha;
+  const TO = (G.tiers || []).filter((x) => x.open).reverse();   // 最高級在前
+  const gRow = (pg, x) => row(pg, x.n > 0 ? (G.fresh && x === TO[0] ? "h" : "i") : "d", x.n > 0 ? "!" + JSON.stringify({ a: "gacha", t: x.i }) : "-", x.n > 0 ? `黑市 抽 ${tierName(x.c)}₳（${x.n} 次）` : `黑市 ${tierName(x.c)}₳ 不夠`);
+  if (TO[0]) gRow(0, TO[0]);
+  // 第 1 頁 戰力：只給看（數值在網頁九宮格）
   row(1, "a", "-", `戰力 ${bfmt(v.stats.cp)}　Lv.${v.lv}　DPS ${bfmt(v.stats.dps)}`);
   row(1, "i", "-", `持有 ${bfmt(v.cr)}₳`);
-  row(1, "d", "-", "自動賣裝");
+  row(1, "d", "-", "自動賣裝 SR 以下");
   for (const sl of Object.keys(BSLOT)) {
     const it = v.eq[sl];
-    if (!it) { row(1, "d", "-", `${BSLOT[sl]}｜無`); continue; }
-    const sts = Object.entries(it.st).map(([k, x]) => `${BSTL[k] || k} ${Math.abs(x) < 1 ? (x > 0 ? "+" : "") + Math.round(x * 100) + "%" : bfmt(x)}`).join("　");
-    row(1, String(it.r), "?" + bt(`${BSLOT[sl]}｜${it.n}（${BRAR[it.r]}，關卡等級 ${it.ilv}）${sts}`), `${BSLOT[sl]}｜${bnm(it.r, it.n)}`);
+    row(1, it ? String(it.r) : "d", "-", it ? `${BSLOT[sl]}｜${bnm(it.r, it.n)}` : `${BSLOT[sl]}｜無`);
   }
-  row(1, "i", "<", "離開");
-  // 第 2 頁 載具（v34：打怪掉落）
+  // 第 2 頁 載具（打怪掉落）
   const VL = v.veh.list, vc = VL[v.veh.i], vn = VL[v.veh.i + 1];
   row(2, "a", "-", `目前載具：${vc.m}${vc.pct ? `　+${vc.pct}%` : ""}`);
   if (vn) row(2, v.veh.can ? "i" : "d", "-", v.veh.can ? `下一台：${vn.m}` : `下一台：第 ${vn.at} 關後`);
-  row(2, "i", "<", "離開");
-  // 第 3 頁 抽獎（v34：分級，每一級一鍵抽完，要按兩次）
-  const G = v.gacha;
+  // 第 3 頁 黑市：持有、保底；最新一級在冒險頁按，這裡列較便宜的幾級（BAL.gBadgeTiers − 1 級可以按，其餘只給看）
   row(3, "a", "-", `持有 ${bfmt(v.cr)}₳　保底 ${G.pity}/${G.pityMax}`);
-  const TO = (G.tiers || []).filter((x) => x.open).slice(-(G.show || 3)).reverse();
-  for (const x of TO) row(3, x.n > 0 ? "i" : "d", x.n > 0 ? "!" + JSON.stringify({ a: "gacha", t: x.i }) : "-", `抽 ${tierName(x.c)}₳${x.n > 0 ? `（${x.n} 次）` : ""}`);
-  row(3, "i", "<", "離開");
+  TO.slice(1, Math.max(1, BAL.gBadgeTiers || 1)).forEach((x) => gRow(3, x));
+  for (const x of TO.slice(0, G.show || 3)) row(3, "d", "-", `${tierName(x.c)}₳ 可抽 ${x.n} 次`);
   // 第 4 頁 線索：這關的鑰匙、碎片、全部關鍵字（拿到的顯示字，沒拿到的只有編號，玩家知道總共幾個）
   if (st.gate) row(4, st.open ? "a" : "r", "-", `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`);
   for (const f of v.frags) row(4, "i", "-", `碎片〈${f.qn}〉${f.n}/${f.need}`);
-  // 工牌每頁最多 48 行（含「離開」）：超過的話只列前面的，最後一行說還有幾個
-  const KA = v.keyAll || [], room = 47 - (st.gate ? 1 : 0) - v.frags.length;
+  // 工牌每頁最多 48 行：超過的話只列前面的，最後一行說還有幾個
+  const KA = v.keyAll || [], room = 48 - (st.gate ? 1 : 0) - v.frags.length;
   const kshow = KA.length > room ? Math.max(0, room - 1) : KA.length;
   KA.slice(0, kshow).forEach((k, i) => row(4, k.w ? "g" : "d", "-", k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`));
   if (kshow < KA.length) row(4, "d", "-", `還有 ${KA.length - kshow} 個 KEY`);
-  row(4, "i", "<", "離開");
+  // 跑馬燈：最近三則重點通知（新的在前），太長的切段；工牌一段一段往上換
+  const TK = [];
+  for (const n of v.news) if (BTOAST[n.k] && !TK.some((x) => x.m === n.m || (n.k === "lv" && x.k === "lv")) && TK.length < 3) TK.push(n);   // 一樣的消息只留一則；升級只留最新一則
+  TK.forEach((n, i) => {
+    for (const p of bsplit(n.m, BAL.tickUnits)) L.push(["n", BKCOL[n.k] || "i", i, p].join("\t"));
+  });
   return L.join("\n");
 }

@@ -47,7 +47,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.54"
+#define FW_VERSION        "0.0.55"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -980,6 +980,16 @@ static void do_test(int n)
     ESP_LOGI("ppt", "TEST begin rounds=%d v%s dev=%d %s%s%s", n, FW_VERSION, settings_get(SET_DEV),
              quiet ? "muted" : "loud", s_test_intr ? " interrupt" : "", s_test_reconn ? " reconnect" : "");
     test_heap("TEST idle");
+    // v35：燒機一律用一般模式問（劇情模式會被海龜湯、劇情規則影響）；結束後切回原本的模式
+    bool was_story = settings_story();
+    if (was_story) {
+        settings_set(SET_STORY, 0);
+        settings_save();
+        s_story_pending = true;   // 下一句話告訴伺服器
+        aff_save();
+        chat_ui_set_story(false);
+        ESP_LOGI("ppt", "TEST story mode off for the test");
+    }
     s_test_ans = malloc(1024);
     for (int i = 1; i <= n && !s_test_stop; i++) {
         touch_activity();
@@ -1036,6 +1046,14 @@ static void do_test(int n)
     }
     free(s_test_ans);
     s_test_ans = NULL;
+    if (was_story) {   // 切回劇情模式（下一句話告訴伺服器）
+        settings_set(SET_STORY, 1);
+        settings_save();
+        s_story_pending = true;
+        aff_save();
+        chat_ui_set_story(true);
+        ESP_LOGI("ppt", "TEST story mode back on");
+    }
     if (quiet) test_mute(false);
     s_test_loud = false;
     s_test_intr = false;

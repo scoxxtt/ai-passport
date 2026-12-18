@@ -45,6 +45,11 @@ static const char *TAG = "adv";
 #define PAGES     5
 #define ROWMAX    48   /* v34：線索頁要列出全部關鍵字（目前 41 個） */
 #define TOASTMAX  8
+#define TICKMAX   9    /* v35：跑馬燈最多幾段（三則通知，每則最多三段） */
+#define TICK_SHOW 3000000
+#define TK_Y      59        /* v35：跑馬燈框的上緣（敵人名牌 30~55 的下面） */
+#define HIDE_US   5000000   /* v35：沒按鍵這麼久，游標自己收起來 */
+#define SCROLL_US 2500000   /* v35：沒有游標、內容超過三行：每隔這麼久往下捲一行 */
 #define NUMS      4
 #define TICK_MS   100
 #define POLL_MS   30000
@@ -99,15 +104,19 @@ typedef struct {
 #define MAXOP 140
 
 typedef struct { const char *t, *act; uint32_t col; } row_t;
+#define C_HOT 0x01000000u   /* v35：不是顏色，是「閃」（黃紅交替）：黑市開新等級、還沒抽過 */
 typedef struct { char *s, *act; uint32_t col; int ms; } toast_t;
+typedef struct { const char *t; uint32_t col; int g; } tick_t;   // v35：跑馬燈一段（g = 第幾則通知）
+static const char *const PNAME[5] = { "冒險", "戰力", "載具", "黑市", "線索" };
 
 // 打開時才配置的東西
 typedef struct {
     lv_obj_t *cont, *img;
     lv_obj_t *lb[ROWS], *tag, *lv, *name, *num[NUMS][2];
+    lv_obj_t *ptag, *tkbox, *tkl;   // v35：頁名、跑馬燈（框＋字）
     lv_timer_t *timer;
     const lv_font_t *font;
-    int lh, tag_w;
+    int lh, tag_w, ptag_w;
     op_t op[MAXOP];
     int nop;
     int shake;
@@ -120,8 +129,11 @@ typedef struct {
     char boss_name[48];
     adv_world_t w;
     row_t row[PAGES][ROWMAX];
-    row_t row2[PAGES][ROWMAX];   // 解析新的一份時先寫這裡
     int nrow[PAGES];
+    tick_t tk[TICKMAX];
+    int ntk, tk_i;
+    int64_t tk_at;             // 這一段開始顯示的時間（往上滑進來）
+    char tk_first[64];         // 最新一則的第一段：變了就從頭播
     // 下面框
     int page, sel, top;
     int confirm_row;
@@ -134,7 +146,9 @@ typedef struct {
     // 按鍵
     int64_t down_at[3];
     bool down[3], held_fired[3], ate[3];
-    bool leave;                // v34：「離開」列按下去：這一輪按鍵處理完就關掉冒險
+    bool leave;                // v34：「離開」列按下去：這一輪按鍵處理完就關掉冒險（目前沒用到：冒險頁的離開改成收起游標）
+    int64_t key_at;            // v35：最後一次按鍵（沒按鍵 5 秒游標收起來）
+    int64_t scroll_at;         // v35：沒有游標時自動往下捲
     int64_t calm_until;        // 提示剛關掉：確認鍵先不做事（連按關提示時不會誤按到下面的列）
     // 演出
     int64_t flash_w, flash_v, flash_s;
@@ -407,6 +421,7 @@ static uint32_t col_of(const char *c)
     case 'a': return C_ACC;
     case 'd': return C_DIM;
     case 'r': return C_REC;
+    case 'h': return C_HOT;
     case 'g': return C_GREEN;
     case 'c': return C_CYAN;
     case 'p': return C_PINK;
@@ -461,6 +476,7 @@ static void toast_tick(int64_t now)
 
 // ---------------- 動作 ----------------
 static void set_page(int pg);
+static bool pressable(int pg, int i);
 static void queue_act(const char *json)
 {
     xSemaphoreTake(s_mx, portMAX_DELAY);
@@ -472,8 +488,7 @@ static void do_act(const char *act, int row)
 {
     if (!act || !act[0] || !strcmp(act, "-")) return;
     if (!strcmp(act, "<")) {   // v34「離開」：其他頁回冒險頁，冒險頁回對話
-        if (U->page) set_page(0);
-        else U->leave = true;
+        U->sel = -1; U->confirm_row = -1;   // v35 起伺服器不送「離開」了（相容用）：收起游標
         return;
     }
     if (act[0] == '?') { toast_push(C_ACC, act + 1, NULL, 3500); return; }
@@ -533,8 +548,11 @@ static void apply(char *txt)
     adv_world_t w = U->w;
     bool got_s = false, got_m = false;
     int old_g = U->g;
-    row_t (*row)[ROWMAX] = U->row2;
+    row_t (*row)[ROWMAX] = malloc(sizeof U->row);   // v35：新的一份先寫這裡（只在解析時借，平常省 2.9 KB）
+    if (!row) { free(txt); return; }
     int nrow[PAGES] = { 0 };
+    tick_t tk[TICKMAX];
+    int ntk = 0;
     for (char *ln = txt; ln && *ln; ) {
         char *nx = strchr(ln, '\n');
         if (nx) *nx++ = 0;
@@ -620,7 +638,11 @@ static void apply(char *txt)
             if (n >= 3) { U->lit = atoi(f[1]); U->keys = atoi(f[2]); }
             break;
         case 't':
+            if (n >= 5 && f[4][0] == 'n') break;   // v35：新消息改用跑馬燈（舊韌體才跳提示）
             if (n >= 4) toast_push(col_of(f[1]), f[3], f[2], f[1][0] == 'r' ? 2500 : 3500);
+            break;
+        case 'n':   // v35：跑馬燈一段：顏色、第幾則、字
+            if (n >= 4 && ntk < TICKMAX) { tk[ntk].col = col_of(f[1]); tk[ntk].g = atoi(f[2]); tk[ntk].t = f[3]; ntk++; }
             break;
         case 'r':
             if (n >= 5) {
@@ -639,8 +661,17 @@ static void apply(char *txt)
         ln = nx;
     }
     if (got_s) {
-        memcpy(U->row, U->row2, sizeof U->row);
+        memcpy(U->row, row, sizeof U->row);
         memcpy(U->nrow, nrow, sizeof nrow);
+        {   // 跑馬燈：最新一則變了就從它開始播
+            int64_t t0 = esp_timer_get_time();
+            const char *f0 = ntk ? tk[0].t : "";
+            bool fresh = strncmp(U->tk_first, f0, sizeof U->tk_first - 1) != 0;
+            memcpy(U->tk, tk, sizeof tk);
+            U->ntk = ntk;
+            snprintf(U->tk_first, sizeof U->tk_first, "%s", f0);
+            if (fresh || U->tk_i >= ntk) { U->tk_i = 0; U->tk_at = t0; }
+        }
         free(U->txt);
         U->txt = txt;
         bool first = !U->have;
@@ -657,42 +688,42 @@ static void apply(char *txt)
         U->last_keys = U->keys;
         U->w = w;
         adv_render_world(&w, first || old_g != U->g);
-        if (U->sel >= U->nrow[U->page]) U->sel = U->nrow[U->page] - 1;
-        if (U->page == 0) {   // 第 0 頁：停在有動作的列
-            bool ok = U->sel >= 0 && U->row[0][U->sel].act && strcmp(U->row[0][U->sel].act, "-");
-            if (!ok) {
-                U->sel = -1;
-                for (int i = 0; i < U->nrow[0]; i++) if (strcmp(U->row[0][i].act, "-") && strcmp(U->row[0][i].act, "<")) { U->sel = i; break; }   // 不自動停在「離開」：連按確認關提示不會誤跳回對話
-            }
-        } else if (U->sel < 0 && U->nrow[U->page]) U->sel = 0;
+        if (U->sel >= 0 && !pressable(U->page, U->sel)) { U->sel = -1; U->confirm_row = -1; }   // v35：那一列不能按了（例如 BOSS 打完）就收起游標
     } else {
         free(txt);   // 只有提示（例如錯誤訊息），列不變
     }
+    free(row);
 }
 
 // ---------------- 按鍵 ----------------
-static bool selectable(int pg, int i)
+// v35：▲／▼ 只停在「能按的列」，跨頁循環（畫面跟著跳到那一頁）；沒有能按的就不出現游標
+static bool pressable(int pg, int i)
 {
-    if (i < 0 || i >= U->nrow[pg]) return false;
-    return pg != 0 || strcmp(U->row[pg][i].act, "-");
+    if (pg < 0 || pg >= PAGES || i < 0 || i >= U->nrow[pg]) return false;
+    const char *a = U->row[pg][i].act;
+    return a && a[0] && strcmp(a, "-") && strcmp(a, "<");
 }
 static void move_sel(int d)
 {
-    int pg = U->page, i = U->sel;
-    for (;;) {
-        i += d;
-        if (i < 0 || i >= U->nrow[pg]) break;
-        if (selectable(pg, i)) { U->sel = i; break; }
-    }
-    if (pg != 0 && U->sel < 0 && U->nrow[pg]) U->sel = 0;
+    const int tot = PAGES * ROWMAX;
+    int pos = U->sel >= 0 ? U->page * ROWMAX + U->sel : (d > 0 ? U->page * ROWMAX - 1 : U->page * ROWMAX);
     U->confirm_row = -1;
+    for (int k = 0; k < tot; k++) {
+        pos = ((pos + d) % tot + tot) % tot;
+        int pg = pos / ROWMAX, i = pos % ROWMAX;
+        if (!pressable(pg, i)) continue;
+        if (pg != U->page) { U->page = pg; U->top = 0; }
+        U->sel = i;
+        return;
+    }
+    U->sel = -1;
 }
 static void set_page(int pg)
 {
     U->page = pg;
     U->top = 0;
     U->sel = -1;
-    for (int i = 0; i < U->nrow[pg]; i++) if (selectable(pg, i) && (pg != 0 || strcmp(U->row[pg][i].act, "<"))) { U->sel = i; break; }
+    U->scroll_at = esp_timer_get_time();
     U->confirm_row = -1;
 }
 static void close_locked(void);
@@ -709,11 +740,13 @@ static void keys_tick(int64_t now)
             U->down_at[b] = now;
             U->held_fired[b] = false;
             U->ate[b] = false;
+            U->key_at = now;
             if (U->cur.s) { toast_done(); U->ate[b] = true; continue; }   // 任何鍵先關掉提示
             if (b == 0) move_sel(-1);
-            else if (b == 2) move_sel(1);
+            else if (b == 2) {}   // v35：下鍵放開才移動（按住是換頁，不能先跳走）
             else if (now >= U->calm_until && U->sel >= 0 && U->sel < U->nrow[U->page]) do_act(U->row[U->page][U->sel].act, U->sel);
         } else {
+            if (b == 2 && U->down[2] && !U->held_fired[2] && !U->ate[2]) move_sel(1);
             U->down[b] = false;
         }
     }
@@ -722,7 +755,11 @@ static void keys_tick(int64_t now)
         if (U->cur.s) toast_done();
         else if (!U->ate[2]) set_page((U->page + 1) % PAGES);
     }
-    if (U->leave) { close_locked(); return; }   // 「離開」列：回對話（U 沒了：呼叫端要檢查）
+    if (U->sel >= 0 && now - U->key_at > HIDE_US && !(U->confirm_row >= 0 && now < U->confirm_until)) {   // v35：沒按鍵 5 秒：收起游標
+        U->sel = -1;
+        U->confirm_row = -1;
+        U->scroll_at = now;
+    }
     if (U->down[0] && !U->held_fired[0] && now - U->down_at[0] >= 2000000) {   // 按住上鍵 2 秒：回對話
         U->held_fired[0] = true;
         close_locked();   // U 沒了：呼叫端要檢查
@@ -741,6 +778,11 @@ static void build_hud(int64_t now)
     float f = in->enemy_hp < 0 ? 0 : in->enemy_hp > 1 ? 1 : in->enemy_hp;
     rect(10, 49, 136, 3, C_BAR, 32);
     rect(10, 49, (int)(136 * f + 0.5f), 3, f < 0.25f ? C_REC : f < 0.5f ? C_ORANGE : C_ACC, 32);
+    // v35：跑馬燈（最近三則重點通知），跟敵人名牌同一款框，放在名牌下面
+    if (U->have && U->ntk) {
+        rect(6, TK_Y, 228, U->lh + 4, C_CARD, 27);
+        frame(6, TK_Y, 228, U->lh + 4, C_ACC);
+    }
     // 自己的血條
     rect(132, 228, 102, 9, C_CARD, 27);
     frame(132, 228, 102, 9, C_ACC);
@@ -791,6 +833,10 @@ static void build_box(int64_t now, float t)
         rect(BOX_X + 2, BOX_Y + BOX_H - 3, (int)((BOX_W - 4) * k + 0.5f), 1, U->cur.col, 19);
     } else if (U->nrow[pg]) {
         int n = U->nrow[pg];
+        if (U->sel < 0 && n > ROWS && now - U->scroll_at >= SCROLL_US) {   // v35：沒有游標、超過三行：自己慢慢往下捲，到底再回頂
+            U->scroll_at = now;
+            U->top = U->top >= n - ROWS ? 0 : U->top + 1;
+        }
         if (U->sel >= 0) {
             if (U->sel < U->top) U->top = U->sel;
             if (U->sel >= U->top + ROWS) U->top = U->sel - ROWS + 1;
@@ -802,7 +848,7 @@ static void build_box(int64_t now, float t)
             if (ri >= n || ri != U->sel) continue;
             const row_t *r = &U->row[pg][ri];
             bool conf = U->confirm_row == ri && now < U->confirm_until;
-            bool hot = conf || (r->col == C_REC && strcmp(r->act, "-"));
+            bool hot = conf || ((r->col == C_REC || r->col == C_HOT) && strcmp(r->act, "-"));
             bool pulse = hot && ((int)(t * 2) & 1);
             rect(BOX_X + 4, BOX_Y + BOX_PAD + i * LINE_PX - 1, BOX_W - 8, LINE_PX, pulse ? C_REC : C_ACC, 32);
         }
@@ -823,12 +869,16 @@ static void build_box(int64_t now, float t)
     line(BOX_X, BOX_Y + BOX_H - 9, BOX_X, BOX_Y, c);
     line(BOX_X + BOX_W + 2, BOX_Y + 12, BOX_X + BOX_W + 2, BOX_Y + BOX_H - 20, c);
     for (int k = 0; k < 5; k++) line(BOX_X + 150 + k * 6, BOX_Y + BOX_H + 3, BOX_X + 150 + k * 6 + 2, BOX_Y + BOX_H + 1, c);
-    // 名牌「晞亞811」＋五個頁數小格
+    // 名牌「晞亞811」＋頁名（v35，同樣大小，外框款）＋五個頁數小格
     rect(BOX_X + 8, BOX_Y - 9, U->tag_w + 12, U->lh + 2, C_ACC, 32);
-    int px0 = BOX_X + 8 + U->tag_w + 12 + 5;
+    int qx = BOX_X + 8 + U->tag_w + 12 + 4;
+    rect(qx, BOX_Y - 9, U->ptag_w + 12, U->lh + 2, C_CARD, 32);
+    frame(qx, BOX_Y - 9, U->ptag_w + 12, U->lh + 2, c);
+    lv_obj_set_pos(U->ptag, qx + 6, BOX_Y - 8);
+    int px0 = qx + U->ptag_w + 12 + 4;
     for (int p = 0; p < PAGES; p++) {
-        if (p == pg) rect(px0 + p * 7, BOX_Y - 5, 5, 5, C_ACC, 32);
-        else frame(px0 + p * 7, BOX_Y - 5, 5, 5, C_DIM);
+        if (p == pg) rect(px0 + p * 6, BOX_Y - 5, 4, 4, C_ACC, 32);
+        else frame(px0 + p * 6, BOX_Y - 5, 4, 4, C_DIM);
     }
     // 右邊：等級、經驗條
     if (U->have) {
@@ -868,6 +918,20 @@ static void build_box(int64_t now, float t)
 
 static void build_labels(int64_t now)
 {
+    // v35：頁名、跑馬燈（每段 3 秒，往上滑進來）
+    set_text(U->ptag, PNAME[U->page]);
+    bool tk_on = U->have && U->ntk;
+    show(U->tkbox, tk_on);
+    if (tk_on) {
+        if (U->tk_i >= U->ntk) U->tk_i = 0;
+        if (now - U->tk_at >= TICK_SHOW && U->ntk > 1) { U->tk_i = (U->tk_i + 1) % U->ntk; U->tk_at = now; }
+        const tick_t *k = &U->tk[U->tk_i];
+        set_text(U->tkl, k->t);
+        text_color(U->tkl, k->col);
+        int64_t el = now - U->tk_at;
+        int off = el >= 250000 ? 0 : (int)(U->lh * (250000 - el) / 250000);
+        lv_obj_set_pos(U->tkl, 4, off);
+    }
     // 下面框的三行
     int pg = U->page;
     for (int i = 0; i < ROWS; i++) {
@@ -901,7 +965,8 @@ static void build_labels(int64_t now)
         } else {
             set_text(l, r->t);
         }
-        text_color(l, cur ? C_BG : r->col);
+        uint32_t rc = r->col == C_HOT ? (((now / 400000) & 1) ? C_REC : C_ACC) : r->col;
+        text_color(l, cur ? C_BG : rc);
         show(l, true);
     }
     // 敵人名字
@@ -1067,6 +1132,7 @@ bool adv_ui_open(void)
     U->font = chat_ui_font();
     U->lh = lv_font_get_line_height(U->font);
     U->tag_w = text_w("晞亞811");
+    U->ptag_w = text_w("冒險");
     U->confirm_row = -1;
     U->sel = -1;
     U->screen_on = true;
@@ -1113,6 +1179,17 @@ bool adv_ui_open(void)
     U->tag = mk_label(cont, C_BG);
     lv_label_set_text(U->tag, "晞亞811");
     lv_obj_set_pos(U->tag, BOX_X + 14, BOX_Y - 8);
+    U->ptag = mk_label(cont, C_ACC);
+    // 跑馬燈：一個裁切用的小容器，裡面一行字（滑進來時超出的部分看不到）
+    U->tkbox = lv_obj_create(cont);
+    lv_obj_remove_style_all(U->tkbox);
+    lv_obj_remove_flag(U->tkbox, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(U->tkbox, 8, TK_Y + 2);
+    lv_obj_set_size(U->tkbox, 224, U->lh);
+    U->tkl = mk_label(U->tkbox, C_INK);
+    lv_obj_set_width(U->tkl, 216);
+    lv_label_set_long_mode(U->tkl, LV_LABEL_LONG_MODE_CLIP);
+    show(U->tkbox, false);
     U->lv = mk_label(cont, C_ACC);
     show(U->lv, false);
 
