@@ -20,7 +20,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
-#include "src/draw/lv_image_decoder_private.h"
+#include "lvgl_private.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
