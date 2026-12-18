@@ -16,8 +16,9 @@ const say = (s) => console.log(s);
 const CFG = (() => { try { const f = path.join(ART, "art.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")) : {}; } catch (e) { return {}; } })();
 
 // ---------- PNG 讀寫 ----------
-function readPng(file) {
-  const b = fs.readFileSync(file);
+function readPng(file) { return readPngBuf(fs.readFileSync(file), file); }
+// v33：工牌美術包也用（讀 art.json 裡內嵌的圖），所以拆成讀 Buffer 的版本
+export function readPngBuf(b, file = "圖") {
   if (b.length < 8 || b.readUInt32BE(0) !== 0x89504e47) throw new Error(`${path.basename(file)} 不是 PNG（要存成 .png，不能是 webp 或 jpg 改副檔名）`);
   let p = 8, w = 0, h = 0, depth = 8, type = 6, inter = 0, pal = null, trns = null;
   const idat = [];
@@ -75,7 +76,7 @@ function writePng(file, img, colors) {   // 減成最多 colors 色、第 0 色�
   fs.writeFileSync(file, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", hd), chunk("PLTE", pl), chunk("tRNS", Buffer.from([0])), chunk("IDAT", zlib.deflateSync(raw, { level: 9 })), chunk("IEND", Buffer.alloc(0))]));
 }
 // 減色：先 median cut（挑「像素多 × 顏色跨度大」的那群切），再用 k-means 微調幾輪，讓每個顏色貼近原圖、頭髮的飽和色不會被平均成灰灰的；第 0 色留給透明
-function quantize(img, n) {
+export function quantize(img, n) {
   const pts = [];
   for (let i = 0; i < img.w * img.h; i++) if (img.d[i * 4 + 3]) pts.push(i);
   let boxes = [pts];

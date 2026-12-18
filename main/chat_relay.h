@@ -53,3 +53,10 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
 
 // 常開連線一連上，伺服器會先送目前的好感度 "<分數>,<保底>,<劇情模式>"（只讀，不會抽當天的心情）：開機就能畫出愛心
 void chat_relay_set_aff_cb(void (*cb)(const char *score_floor_mode));
+
+// v33 冒險：走常開連線送一個請求（{"t":"g",...} 讀狀態／{"t":"ga",...} 做動作），收回伺服器排好的文字。
+// 成功時 *out 是 malloc 的字串（呼叫端 free）。正在對話時回 ESP_ERR_TIMEOUT（等一下再試）。
+esp_err_t chat_relay_game(const char *json, char **out, size_t *out_len);
+
+// v33 冒險：下載美術包（{"t":"gart"}），每收到一段就呼叫 cb；cb 回 false 就中止。
+esp_err_t chat_relay_game_art(bool (*cb)(const uint8_t *data, int len, void *arg), void *arg);

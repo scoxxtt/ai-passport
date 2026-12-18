@@ -444,6 +444,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=0, help="燒機測試：連續問幾分鐘（有設就不看 --rounds）")
     ap.add_argument("--story", action="store_true", help="劇情模式燒機（伺服器 v15 以後）：不顯示題目和回答，只顯示對錯")
     ap.add_argument("--relay", default="https://passport-relay.scoxxtt.workers.dev", help="伺服器網址（--story 用）")
+    ap.add_argument("--watch", type=float, default=0, help="v0.0.53 冒險測試：不問問題，只看幾分鐘紀錄（記憶體、當機），你自己按工牌")
     ap.add_argument("--log", default="badge-test.txt")
     ap.add_argument("--summarize", metavar="LOG", help="不接工牌，只把舊的紀錄檔重新整理成摘要")
     a = ap.parse_args()
@@ -536,6 +537,26 @@ def main():
         b.send(f"ppt dev {a.dev}")
         b.read_until(r"ppt: OK dev", 5, echo=r"ppt:")
 
+    if a.watch > 0:
+        print(f"開始看紀錄 {a.watch:g} 分鐘：現在按住工牌上鍵 2 秒進冒險，照清單操作。提早結束按 Ctrl+C。")
+        try:
+            b.read_until(r"$^", a.watch * 60, echo=r"adv|alloc failed|Guru|Backtrace|abort|CORRUPT|rst:0x|AI Passport chat v|assert failed")
+        except KeyboardInterrupt:
+            print("\n提早結束")
+        fr = [tuple(int(x) for x in m.groups()) for m in (re.search(r"adv: heap free (\d+) min (\d+) largest (\d+) draw (\d+)%", l) for l in b.lines) if m]
+        op = [m.groups() for m in (re.search(r"opened: ui (\d+) \+ render (\d+) bytes, free (\d+) -> (\d+)", l) for l in b.lines) if m]
+        print("\n===== 冒險摘要 =====")
+        for u, r, x, y in op:
+            print(f"  打開冒險：介面 {u} + 戰鬥 {r} bytes，可用記憶體 {x} -> {y}（用掉 {int(x) - int(y)}）")
+        if fr:
+            print(f"  冒險中可用記憶體：最少 {min(f[0] for f in fr)}，歷來最低 {min(f[1] for f in fr)}，最大一塊最少 {min(f[2] for f in fr)}（{len(fr)} 筆）")
+            print(f"  畫面合成佔 CPU：平均 {sum(f[3] for f in fr) // len(fr)}%，最高 {max(f[3] for f in fr)}%")
+        else:
+            print("  沒看到冒險的記憶體紀錄（有進冒險嗎？）")
+        bad = [l for l in b.lines if re.search(r"alloc failed|Guru|Backtrace|abort|CORRUPT|rst:0x|assert failed", l)]
+        print(f"  重開機或錯誤：{len(bad)} 行" + ("" if not bad else "（最後一行：" + bad[-1][:120] + "）"))
+        b.close()
+        return
     if a.minutes > 0:
         time.sleep(3)  # 讓開機的連線預熱先做完
         end = time.time() + a.minutes * 60

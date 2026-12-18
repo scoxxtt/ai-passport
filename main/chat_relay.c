@@ -1391,3 +1391,134 @@ done:
     heap_check(aborted ? "end (interrupted)" : "end");
     return result;
 }
+
+// ---- v33 冒險：走同一條常開連線（不另開加密連線，省 30～40 KB 記憶體）----
+// 先拿到連線（正在對話就放棄）。成功時 s_lock 還握著，用完要呼叫 game_done()
+static esp_err_t game_begin(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (s_ws_unsupported) return ESP_ERR_NOT_SUPPORTED;
+    if (!chat_net_connected()) return ESP_FAIL;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    radio_fast(true);
+    s_last_talk_us = esp_timer_get_time();
+    ws_drain(64);
+    if (s_ws_open && (chat_net_drop_count() != s_ws_drops || esp_timer_get_time() - s_ws_rx_us > WS_STALE_US)) ws_close();
+    if (!s_ws_open) {
+        if (!s_dev_id[0]) chat_net_device_id(s_dev_id, sizeof(s_dev_id));
+        esp_err_t e = ws_connect(s_dev_id);
+        if (e != ESP_OK) { radio_fast(false); xSemaphoreGive(s_lock); return e; }
+    }
+    return ESP_OK;
+}
+
+static void game_done(void)
+{
+    s_last_talk_us = esp_timer_get_time();
+    radio_fast(false);
+    xSemaphoreGive(s_lock);
+}
+
+// 送一則文字（送出時會原地加密遮罩，所以先複製）
+static esp_err_t game_send(const char *json)
+{
+    int n = (int)strlen(json);
+    char *copy = malloc(n + 1);
+    if (!copy) return ESP_ERR_NO_MEM;
+    memcpy(copy, json, n);
+    esp_err_t r = ws_send(WS_TRANSPORT_OPCODES_TEXT, copy, n);
+    free(copy);
+    return r;
+}
+
+// 等輪號 0 的下一格。回傳 1 = 拿到、0 = 等太久、-1 = 連線壞了
+static int game_frame(int64_t deadline, uint8_t *type, int *len)
+{
+    while (esp_timer_get_time() < deadline) {
+        uint8_t turn;
+        int r = ws_msg_begin(300, &turn, type, len);
+        if (r < 0) return -1;
+        if (r == 0) continue;
+        if (turn != 0 || *type == 'P') { if (ws_skip(*len) < 0) return -1; continue; }
+        if (*type == 'I') {   // 剛連上時伺服器送的好感度：照樣交給畫面
+            char m[64];
+            if (*len > 2 && *len < 64) {
+                if (ws_read_exact(m, *len) < 0) return -1;
+                m[*len] = '\0';
+                if (m[0] == 'S' && m[1] == ':' && s_aff_cb) s_aff_cb(m + 2);
+            } else if (ws_skip(*len) < 0) return -1;
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+esp_err_t chat_relay_game(const char *json, char **out, size_t *out_len)
+{
+    *out = NULL;
+    *out_len = 0;
+    esp_err_t r = game_begin();
+    if (r != ESP_OK) return r;
+    size_t cap = 4096, n = 0;
+    char *buf = malloc(cap);
+    if (!buf) { game_done(); return ESP_ERR_NO_MEM; }
+    r = game_send(json);
+    if (r != ESP_OK && ws_connect(s_dev_id) == ESP_OK) r = game_send(json);   // 看似開著其實斷了：重連一次
+    int64_t deadline = esp_timer_get_time() + 8000000;
+    while (r == ESP_OK) {
+        uint8_t type;
+        int len;
+        int k = game_frame(deadline, &type, &len);
+        if (k <= 0) { r = k == 0 ? ESP_ERR_TIMEOUT : ESP_FAIL; break; }
+        if (type == 'H') { if (len > 0 && ws_skip(len) < 0) r = ESP_FAIL; break; }
+        if (type != 'G') { if (ws_skip(len) < 0) r = ESP_FAIL; continue; }
+        if (n + len + 1 > cap) {
+            size_t nc = cap;
+            while (n + len + 1 > nc) nc *= 2;
+            if (nc > 32768) { r = ESP_ERR_NO_MEM; break; }
+            char *nb = realloc(buf, nc);
+            if (!nb) { r = ESP_ERR_NO_MEM; break; }
+            buf = nb;
+            cap = nc;
+        }
+        if (ws_read_exact(buf + n, len) < 0) { r = ESP_FAIL; break; }
+        n += len;
+    }
+    game_done();
+    if (r != ESP_OK) { free(buf); ESP_LOGW(TAG, "game request failed (%s)", esp_err_to_name(r)); return r; }
+    buf[n] = '\0';
+    *out = buf;
+    *out_len = n;
+    return ESP_OK;
+}
+
+esp_err_t chat_relay_game_art(bool (*cb)(const uint8_t *data, int len, void *arg), void *arg)
+{
+    esp_err_t r = game_begin();
+    if (r != ESP_OK) return r;
+    uint8_t *chunk = malloc(1024);
+    if (!chunk) { game_done(); return ESP_ERR_NO_MEM; }
+    r = game_send("{\"t\":\"gart\"}");
+    int64_t deadline = esp_timer_get_time() + 150000000;   // 整包最多等 150 秒
+    int64_t quiet = esp_timer_get_time() + 15000000;       // 15 秒沒新資料就放棄
+    while (r == ESP_OK) {
+        uint8_t type;
+        int len;
+        int k = game_frame(quiet < deadline ? quiet : deadline, &type, &len);
+        if (k <= 0) { r = k == 0 ? ESP_ERR_TIMEOUT : ESP_FAIL; break; }
+        if (type == 'H') { if (len > 0 && ws_skip(len) < 0) r = ESP_FAIL; break; }
+        if (type != 'A') { if (ws_skip(len) < 0) r = ESP_FAIL; continue; }
+        while (len > 0 && r == ESP_OK) {
+            int k2 = len > 1024 ? 1024 : len;
+            if (ws_read_exact(chunk, k2) < 0) { r = ESP_FAIL; break; }
+            len -= k2;
+            if (!cb(chunk, k2, arg)) { r = ESP_ERR_INVALID_STATE; break; }
+        }
+        quiet = esp_timer_get_time() + 15000000;
+    }
+    if (r == ESP_ERR_INVALID_STATE) ws_close();   // 中途不要了：連線上還有沒讀完的資料，直接關掉重連最乾淨
+    free(chunk);
+    game_done();
+    return r;
+}

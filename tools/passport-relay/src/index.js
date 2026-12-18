@@ -63,12 +63,13 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
-import { gameRoom, gameKeys } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
+import { gameRoom, gameKeys, gameBadge } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
 const GDEV = new Map();   // v28：每台工牌上次看到的開發者模式（記憶體快取，有變才寫進儲存）
 import GAME_HTML from "../web/game.html";
-import { GAME_ART } from "./gameart.js";
+import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
+const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v32";
+const VERSION = "v33";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -1069,6 +1070,16 @@ async function handleWs(request, env, url) {
   return wsSession(env, id);
 }
 
+// ---- v33 工牌冒險的美術包：工牌開冒險時看版本代號不同，就從同一條連線整包下載（{"t":"gart"}），寫進自己的快閃記憶體 ----
+// 美術包只在打包的電腦上產生（gameart.js 的 GAME_BADGE，base64），不進 GitHub。沒有美術包時工牌用程式畫的暫代圖
+let BADGE_BIN = null;
+function badgeArt() {
+  if (!GA.GAME_BADGE) return null;
+  if (!BADGE_BIN) BADGE_BIN = new Uint8Array(Buffer.from(GA.GAME_BADGE, "base64"));
+  return BADGE_BIN;
+}
+const badgeArtTag = () => { const b = badgeArt(); return b ? (GA.GAME_BADGE_HASH || "-") + "\t" + b.length : "-"; };
+
 // ---- 網頁版（/web）：密碼登入後打字聊天、看進度。跟工牌共用好感度、劇情進度、對話記憶 ----
 const webDevice = (env) => (env.WEB_DEVICE || (env.DEVICE_IDS || "").split(",")[0] || "").trim().toLowerCase();
 async function webToken(env, id) {
@@ -1401,6 +1412,33 @@ function wsSession(env, id, state = null) {
       if (cur && cur.n === (m.n | 0)) cancel(cur);
     } else if (m.t === "log") {
       logNext = 1;
+    } else if (m.t === "g" || m.t === "ga") {
+      // v33 工牌冒險：{"t":"g","since":時間} 讀狀態、{"t":"ga","a":{動作},"since":時間} 做一個動作
+      // 回：輪號 0、種類 G 的文字（可能切成好幾段），最後一個空的 H 表示結束
+      const bturn = { n: 0, cancelled: false };
+      (async () => {
+        const path = m.t === "ga" ? "/game/act" : "/game/state";
+        const body = m.t === "ga" && m.a && typeof m.a === "object" ? m.a : null;
+        const req = new Request("https://room" + path, body ? { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {});
+        let txt;
+        if (env.GAME === "0") txt = "t\tr\t-\t冒險目前關閉";
+        else {
+          const res = state ? await gameRoom(state.storage, path, req) : await gameCall(env, id, path, body || undefined);
+          const j = await res.json();
+          txt = j.s ? gameBadge(j.s, j.r || null, +m.since || 0, badgeArtTag()) : "t\tr\t-\t" + String(j.error || (j.r && j.r.msg) || "冒險讀取失敗").replace(/[\t\n]/g, " ");
+        }
+        send(bturn, "G", new TextEncoder().encode(txt));
+        send(bturn, "H", new Uint8Array(0));
+      })().catch((e) => {
+        console.log("ws game failed:", String(e.message || e).slice(0, 120));
+        send(bturn, "G", new TextEncoder().encode("t\tr\t-\t冒險讀取失敗，等一下再試"));
+        send(bturn, "H", new Uint8Array(0));
+      });
+    } else if (m.t === "gart") {
+      // v33：工牌要美術包。回：輪號 0、種類 A 的資料（每段 1024 bytes），最後一個空的 H 表示結束；沒有美術包就只回 H
+      const bturn = { n: 0, cancelled: false }, b = badgeArt();
+      if (b) send(bturn, "A", b);
+      send(bturn, "H", new Uint8Array(0));
     } else if (m.t === "p") {
       // 回一聲讓工牌知道連線還活著（輪號 0、種類 P）
       try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }

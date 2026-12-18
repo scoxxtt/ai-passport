@@ -109,6 +109,12 @@ static const theme_t THEMES[] = {
 };
 static const theme_t *s_th = &THEMES[0];
 
+// v33 冒險畫面（adv_ui.c）：開著的時候人物、對話框、愛心藏起來，主題換成黃色
+static bool s_adv;
+static void (*s_adv_lost)(void);
+static lv_obj_t *s_adv_cont;
+static const theme_t *s_adv_prev;   // 關掉冒險後要回到的主題（冒險中切劇情模式也記在這裡）
+
 #define COL_BG       (s_th->bg)
 #define COL_CARD     (s_th->card)
 #define COL_INK      (s_th->ink)
@@ -356,6 +362,14 @@ static void screen_frame(lv_obj_t *parent, int top, uint32_t c)
 // 先把舊畫面的指標清掉（新畫面載入後才刪舊畫面，不刪正在顯示的 screen）。
 static lv_obj_t *detach_screen(void)
 {
+    if (s_adv) {   // 冒險畫面開著：容器會跟著舊畫面刪掉，通知 adv_ui 收拾
+        void (*cb)(void) = s_adv_lost;
+        s_adv = false;
+        s_adv_lost = NULL;
+        s_adv_cont = NULL;
+        if (s_adv_prev) s_th = s_adv_prev;
+        if (cb) cb();
+    }
     if (s_face_timer) { lv_timer_delete(s_face_timer); s_face_timer = NULL; }
     lv_obj_t *old = s_scr;
     s_scr = NULL;
@@ -447,6 +461,7 @@ static void apply_mood(void)
 // 每顆心 10 分：保底以下 = 粉色（永久）；保底以上 = 青框空心，分數有到的部分從下往上填淡粉
 static void refresh_hearts(void)
 {
+    if (s_adv) return;   // 冒險畫面：愛心藏著，關掉時再畫
     for (int i = 0; i < HEARTS; i++) {
         if (!s_heart[i]) continue;
         if (s_aff_score < 0) { lv_obj_add_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN); continue; }
@@ -468,8 +483,13 @@ static void refresh_hearts(void)
 void chat_ui_set_story(bool on)
 {
     const theme_t *to = &THEMES[on ? 1 : 0];
-    if (s_th == to || !s_th->cyber) return;
     if (!bsp_lvgl_lock(500)) return;
+    if (s_adv) {   // 冒險中：關掉冒險時再換
+        if (s_adv_prev && s_adv_prev->cyber) s_adv_prev = to;
+        bsp_lvgl_unlock();
+        return;
+    }
+    if (s_th == to || !s_th->cyber) { bsp_lvgl_unlock(); return; }
     const theme_t *from = s_th;
     s_th = to;
     if (s_scr) recolor_tree(s_scr, from, to);
@@ -1349,7 +1369,7 @@ void chat_ui_show_main(void)
     lv_obj_set_style_bg_color(s_cursor, lv_color_hex(COL_SPEAK), 0);
     lv_obj_set_style_bg_opa(s_cursor, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_cursor, LV_OBJ_FLAG_HIDDEN);
-    type_set("想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒關螢幕。", true);
+    type_set("想問什麼都可以問我！\n上下鍵調音量；按住下鍵 2 秒打開設定，按住上鍵 2 秒進冒險。", true);
     {   // 對話框外框：右上、左下切角，右側外加一條細線，底下一排短斜線
         static const lv_point_precise_t B[] = {
             {BOX_X, BOX_Y}, {BOX_X + BOX_W - 9, BOX_Y}, {BOX_X + BOX_W - 1, BOX_Y + 8},
@@ -1661,4 +1681,54 @@ void chat_ui_show_message(const char *text)
     lv_obj_center(l);
     load_screen(old);
     bsp_lvgl_unlock();
+}
+
+// ---- v33 冒險畫面（adv_ui.c 拿著鎖呼叫）----
+const lv_font_t *chat_ui_font(void)
+{
+    fonts_init();
+    return &s_font;
+}
+
+lv_obj_t *chat_ui_adv_begin(void (*lost)(void))
+{
+    if (s_adv || !s_scr || !s_face) return NULL;   // 只有對話主畫面能進冒險
+    s_adv = true;
+    s_adv_lost = lost;
+    s_adv_prev = s_th;
+    if (s_face_timer) lv_timer_pause(s_face_timer);   // 人物動畫、對話框計時都停
+    lv_obj_add_flag(s_face, LV_OBJ_FLAG_HIDDEN);
+    if (s_dlg) lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < GLITCH_BARS; i++) if (s_glitch[i]) lv_obj_add_flag(s_glitch[i], LV_OBJ_FLAG_HIDDEN);
+    if (s_egg_fx) lv_obj_add_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < HEARTS; i++) if (s_heart[i]) lv_obj_add_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN);
+    if (s_th->cyber && s_th != &THEMES[1]) {   // 冒險 = 黃色（狀態列、外框跟著換）
+        recolor_tree(s_scr, s_th, &THEMES[1]);
+        s_th = &THEMES[1];
+    }
+    lv_obj_t *c = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_size(c, SCR_W, LV_PCT(100));
+    lv_obj_set_pos(c, 0, 0);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_move_to_index(c, lv_obj_get_index(s_face) + 1);   // 人物上面、狀態列和外框下面
+    s_adv_cont = c;
+    return c;
+}
+
+void chat_ui_adv_end(void)
+{
+    if (!s_adv) return;
+    s_adv = false;
+    s_adv_lost = NULL;
+    if (s_adv_cont) lv_obj_delete(s_adv_cont);
+    s_adv_cont = NULL;
+    const theme_t *to = s_adv_prev ? s_adv_prev : s_th;
+    if (to != s_th && s_scr) recolor_tree(s_scr, s_th, to);
+    s_th = to;
+    if (s_face) lv_obj_remove_flag(s_face, LV_OBJ_FLAG_HIDDEN);
+    if (s_egg_fx && s_egg_i >= 0) lv_obj_remove_flag(s_egg_fx, LV_OBJ_FLAG_HIDDEN);
+    s_idle_ticks = DLG_IDLE_TICKS;   // 回來時對話框先藏著（按確認鍵叫出來）
+    refresh_hearts();
+    if (s_face_timer) lv_timer_resume(s_face_timer);
 }

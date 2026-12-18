@@ -25,6 +25,8 @@
 #include "chat_relay.h"
 #include "chat_settings.h"
 #include "chat_ui.h"
+#include "adv_art.h"
+#include "adv_ui.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
 #include "esp_heap_caps.h"
@@ -45,7 +47,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.52"
+#define FW_VERSION        "0.0.53"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -64,6 +66,8 @@ typedef enum {
     EV_WARM,          // 螢幕剛被叫醒：馬上預熱連線（app task 收到就會跑 bg_check）
     EV_EGG,           // 上下上下快按：隱藏表情
     EV_TEST,          // USB 下指令：自動測試（用預錄的問題連問幾輪）
+    EV_ADV,           // 按住上鍵 2 秒：進冒險畫面
+    EV_ADV_NET,       // 冒險畫面有動作要送：叫醒 app task
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -162,6 +166,7 @@ static void screen_set(screen_t st)
     // 用電池、螢幕變暗或關掉：Wi-Fi 改深度省電（插著線不省，讓電腦測試照常跑）
     chat_net_power_save_deep(st != SCR_ON && !on_cable_now());
     if (st == SCR_OFF) chat_relay_idle_close();   // 螢幕關了：常開連線先關掉省電，按鍵叫醒再連
+    adv_ui_screen(st != SCR_OFF);                 // 冒險畫面：螢幕關著就不畫
 }
 
 static void touch_activity(void)
@@ -175,6 +180,11 @@ static void touch_activity(void)
 static void send_ev(app_event_t e)
 {
     if (s_queue) xQueueSend(s_queue, &e, 0);
+}
+
+static void adv_wake(void)
+{
+    send_ev(EV_ADV_NET);
 }
 
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
@@ -203,6 +213,13 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
             send_ev(EV_WARM);
             return;
         }
+    }
+
+    // 冒險畫面：三個鍵都給冒險（不調音量、不說話；按住上鍵 2 秒回對話由冒險畫面自己處理）
+    if (adv_ui_active()) {
+        if (ev == BSP_BTN_PRESS || ev == BSP_BTN_RELEASE)
+            adv_ui_key(btn == BSP_BTN_UP ? 0 : btn == BSP_BTN_OK ? 1 : 2, ev == BSP_BTN_PRESS);
+        return;
     }
 
     // 設定選單打開時，三個鍵都給選單用
@@ -391,7 +408,7 @@ static void volume_task(void *arg)
         volume_apply(e == VOL_UP ? 10 : -10);
         int delta = s_volume - before;
 
-        // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 關螢幕待命（剛剛調的音量還原）
+        // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 冒險畫面（剛剛調的音量還原）
         if (!s_busy) {
             volatile bool *held = e == VOL_DOWN ? &s_down_held : &s_up_held;
             int ms = 0;
@@ -400,7 +417,7 @@ static void volume_task(void *arg)
                 if (delta) volume_apply(-delta);
             } else if (ms >= MENU_HOLD_MS && *held && !s_busy) {
                 if (delta) volume_apply(-delta);
-                send_ev(e == VOL_DOWN ? EV_MENU_OPEN : EV_SCREEN_OFF);
+                send_ev(e == VOL_DOWN ? EV_MENU_OPEN : EV_ADV);
             }
         }
         volume_save();
@@ -1220,7 +1237,14 @@ static void app_task(void *arg)
             case EV_EGG:
                 if (!s_menu_open && !s_busy) chat_ui_easter_egg();
                 break;
+            case EV_ADV:
+                if (!s_menu_open && !s_busy && !s_in_setup_ui && !adv_ui_active() && !adv_ui_open())
+                    ESP_LOGW(TAG, "adventure: not enough memory");
+                break;
+            case EV_ADV_NET:
+                break;   // 下面的 adv_ui_service 會處理
             case EV_TEST:
+                if (adv_ui_active()) adv_ui_close();   // 自動測試要用對話畫面
                 if (!s_menu_open && !s_busy && s_test_rounds > 0) do_test(s_test_rounds);
                 else ESP_LOGW("ppt", "BUSY");
                 s_test_rounds = 0;
@@ -1229,6 +1253,7 @@ static void app_task(void *arg)
         }
         power_check();
         bg_check();
+        if (adv_ui_active()) adv_ui_service();   // 冒險畫面：拿狀態、送動作、下載美術包
         bool net = chat_net_connected();
         clock_tick(net);
         // 斷線超過 OFFLINE_SETUP_MS 還接不回已儲存的網路（換了環境）→ 自動開設定熱點
@@ -1325,6 +1350,8 @@ void app_main(void)
     aff_load();
 
     chat_ui_init(s_id);
+    adv_art_init();                                    // 冒險美術包（快閃 game 分割區）
+    adv_ui_init(adv_wake);
     chat_ui_set_affection(s_aff_score, s_aff_floor);   // 先記好，主畫面一建立就畫出愛心
     chat_ui_set_story(settings_story());               // 劇情模式：黃線
     chat_relay_set_aff_cb(cb_aff_sync);                // 連上伺服器時拿最新的分數

@@ -1041,3 +1041,130 @@ export async function gameRoom(storage, path, request, now = Date.now()) {
 }
 function keyWord(id) { const [q, i] = id.split(":"); return (gameKeys()[q] || [])[+i] || "?"; }
 const jres = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+
+// ---------------- v33：給工牌的冒險畫面資料（精簡文字，一行一筆、欄位用 Tab 分開）----------------
+// 工牌字型缺的幾個字換掉；Tab、換行不能出現在欄位裡
+const BADGE_SUB = { "▶": ">", "・": "·", "−": "-", "孢": "胞" };
+const bt = (s) => String(s == null ? "" : s).replace(/[▶・−孢]/g, (c) => BADGE_SUB[c]).replace(/[\t\r\n]+/g, " ");
+const BRAR = ["N", "R", "SR", "SSR", "UR"];
+const BSLOT = { gun: "主武器", blade: "近戰", arm: "手臂", neural: "神經", frame: "骨架", chip: "晶片", drone: "無人機" };
+const BSTL = { atk: "攻擊", hp: "生命", def: "防禦", ddps: "無人機", aps: "攻速", crit: "爆擊", cdmg: "爆傷", ram: "RAM", regen: "回復", drop: "掉寶", cr: "信用點", xp: "經驗", shield: "護盾", aoe: "範圍", brk: "破甲", hack: "駭客", stun: "暈眩" };
+const BSELL = ["關", "N", "N、R", "SR 以下"];
+const BTOAST = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1 };
+// 顏色代號：a 主色（黃）、i 一般字、d 暗、r 紅、g 綠、c 青、p 粉、0~4 稀有度
+const BKCOL = { veh: "a", loot: "p", boss: "c", key: "g", tut: "g", region: "c", skill: "c", lose: "r", ready: "a" };
+function bfmt(n) {
+  n = Math.round(n || 0);
+  for (const [v, u] of [[1e16, "京"], [1e12, "兆"], [1e8, "億"], [1e4, "萬"]]) if (Math.abs(n) >= v) { const x = n / v; return (x >= 100 ? Math.round(x) : x.toFixed(x >= 10 ? 1 : 2).replace(/\.?0+$/, "")) + u; }
+  return String(n);
+}
+const bnm = (r, n) => (String(n).includes("「") ? `${BRAR[r]} ${n}` : `${BRAR[r]}「${n}」`);
+const bago = (ms) => { const m = Math.round(ms / 60000); return m < 60 ? m + " 分鐘" : (m / 60).toFixed(1) + " 小時"; };
+// 一則通知太長就切成幾頁（工牌對話框一頁三行，一行大約 17 個中文字）
+function bpages(t, max = 48) {
+  const out = [];
+  let s = bt(t);
+  while (s.length > max) {
+    let k = max;
+    const cut = Math.max(...["，", "、", "。", "：", "！"].map((c) => s.lastIndexOf(c, max - 1)));
+    if (cut > max * 0.5) k = cut + 1;
+    out.push(s.slice(0, k)); s = s.slice(k);
+  }
+  if (s) out.push(s);
+  return out;
+}
+// v：gameView（加上 test）；r：剛做的動作結果（沒有就 null）；since：工牌上次看到的最新消息時間；art：美術包的版本代號
+export function gameBadge(v, r, since, art) {
+  const L = [], row = (pg, c, a, t) => L.push(["r", pg, c, a, bt(t)].join("\t"));
+  const toast = (c, t, a) => { for (const p of bpages(t)) L.push(["t", c, a || "-", p].join("\t")); };
+  const st = v.stage, newest = v.news.length ? v.news[0].t : v.now;
+  const flags = (v.ready ? 1 : 0) | (v.cleared ? 2 : 0) | (st.open ? 4 : 0) | (v.blocked === "boss" ? 8 : 0) | (v.test && v.test.on ? 16 : 0);
+  const pm = Math.round(Math.max(0, Math.min(1, v.p)) * 1000), xpm = Math.round(Math.max(0, Math.min(1, v.xp / Math.max(1, v.xpNeed))) * 1000);
+  L.push(["s", v.g, pm, v.eta | 0, v.lv, xpm, flags, Math.round(v.cr), newest, v.max].join("\t"));
+  L.push(["h", art || "-"].join("\t"));
+  L.push(["b", st.scene.bg, st.scene.city, st.k, bt(st.n), bt(st.scene.name)].join("\t"));
+  const hpRatio = v.fight.taken / Math.max(1, v.stats.hp);
+  L.push(["x", Math.round((v.eliteMob ?? 0.03) * 1000), Math.round((v.infect ?? 0.04) * 1000), Math.round((v.rageAt ?? 0.3) * 1000),
+    Math.round(v.stats.aps * 100), v.stats.crit | 0, Math.round(v.fight.tk * 100), Math.round(hpRatio * 1000), v.veh.list[v.veh.i] ? v.veh.list[v.veh.i].pct | 0 : 0].join("\t"));
+  for (const m of st.scene.mobs) L.push(["m", m[0], bt(m[1]), m[2] ? 1 : 0].join("\t"));
+  // 駭客技能（工牌戰鬥畫面輪流放）：y、技能加速%、每個「代號,冷卻秒」
+  L.push(["y", Math.round(v.stats.util || 100), ...(v.skills || []).filter((k) => k.on && k.learned).map((k) => k.id + "," + Math.round(k.cd))].join("\t"));
+  const one = (it) => (it ? [it.w || "-", it.r] : ["-", 0]);
+  L.push(["w", ...one(v.eq.gun), ...one(v.eq.blade), ...one(v.eq.drone)].join("\t"));
+  // 星星：這關鑰匙謎題的碎片，一片亮一角（跟網頁一樣）
+  const F = v.frags || [], need = (F[0] && F[0].need) || 5;
+  let fn = 0;
+  for (const f of F) if (!st.gate || f.q === st.gate) fn = Math.max(fn, f.n);
+  L.push(["k", Math.min(5, Math.round(fn * 5 / need)), v.keys.length].join("\t"));
+  // 剛做的動作
+  if (r) {
+    if (r.boss && r.ok) {
+      L.push(["f", r.win ? 1 : 0, Math.round((r.left || 0) * 1000), Math.round(Math.max(3, Math.min(8, r.tk * 0.5)) * 1000), r.boss.k, bt(r.boss.n)].join("\t"));
+      toast(r.win ? "a" : "r", r.msg);
+    } else if (r.got && r.ok) {
+      const got = r.got, eq = got.filter((it) => it.where === "equip");
+      let mr = 0; for (const it of got) mr = Math.max(mr, it.r);
+      const best = eq.slice().sort((a, b) => b.r - a.r).slice(0, 2).map((it) => bnm(it.r, it.n));
+      toast(String(mr), `抽了 ${got.length} 次，換上 ${eq.length} 件${best.length ? `：${best.join("、")}${eq.length > 2 ? " 等" : ""}` : ""}。其他賣回 ${bfmt(r.back || 0)} 信用點`);
+    } else if (r.msg) toast(r.ok ? "a" : "r", r.msg);
+  }
+  // 新消息（工牌第一次連上時 since = 0，不跳通知，只記時間）
+  if (since > 0) {
+    const fresh = v.news.filter((n) => n.t > since && BTOAST[n.k]).slice(0, 3).reverse();
+    for (const n of fresh) toast(BKCOL[n.k] || "i", n.m);
+  }
+  if (v.rep && v.rep.ms > 5 * 60000 && since > 0) {
+    const p = v.rep, bits = [`打倒 ${bfmt(p.kills)} 隻`, `信用點 +${bfmt(p.cr)}`];
+    if (p.lv) bits.push(`升了 ${p.lv} 級`);
+    if (p.items) bits.push(`撿到 ${p.items} 件裝備`);
+    if (p.frags) bits.push(`線索碎片 ${p.frags} 片`);
+    toast("i", `離開 ${bago(p.ms)} 的期間：${bits.join("、")}`);
+  }
+  if (!v.region.seen) toast("c", `【${v.region.name}】${v.region.intro}`, JSON.stringify({ a: "seen", r: v.region.id }));
+  // 第 0 頁 冒險：最近的消息＋可以做的事
+  let act0 = null;
+  if (v.cleared) act0 = ["a", "-", `目前開放的 ${v.max} 關都打完了`];
+  else if (v.ready && st.open) act0 = ["r", JSON.stringify({ a: "boss" }), `> 挑戰 BOSS「${st.n}」`];
+  else if (v.ready) act0 = ["r", "?" + bt(`到劇情模式問晞亞〈${st.gateName}〉這題，關鍵字和碎片在「線索」頁。${st.needAff > st.aff ? `這題要好感度 ${st.needAff}（現在 ${st.aff}）。` : ""}`), `BOSS 上鎖：解開海龜湯〈${st.gateName}〉`];
+  const aff = v.ready && !st.open && st.needAff > st.aff;
+  const need0 = 3 - (act0 ? 1 : 0) - (aff ? 1 : 0);
+  const recent = v.news.slice(0, need0).reverse();
+  if (!recent.length) row(0, "a", "-", `第 ${v.g} 關・${st.scene.name}`);
+  for (const n of recent) row(0, BKCOL[n.k] || "i", "-", n.m);
+  if (aff) row(0, "d", "-", `這題要好感度 ${st.needAff}（現在 ${st.aff}）`);
+  if (act0) row(0, act0[0], act0[1], act0[2]);
+  // 第 1 頁 戰力：裝備一件一行，按確認看數值
+  row(1, "a", "-", `戰力 ${bfmt(v.stats.cp)}　Lv.${v.lv}　DPS ${bfmt(v.stats.dps)}`);
+  row(1, "i", "-", `信用點 ${bfmt(v.cr)}`);
+  row(1, "i", JSON.stringify({ a: "sellMode", m: (v.sell + 1) % 4 }), `自動賣出：${BSELL[v.sell]}`);
+  for (const sl of Object.keys(BSLOT)) {
+    const it = v.eq[sl];
+    if (!it) { row(1, "d", "-", `${BSLOT[sl]}｜還沒有裝備`); continue; }
+    const sts = Object.entries(it.st).map(([k, x]) => `${BSTL[k] || k} ${Math.abs(x) < 1 ? (x > 0 ? "+" : "") + Math.round(x * 100) + "%" : bfmt(x)}`).join("　");
+    row(1, String(it.r), "?" + bt(`${BSLOT[sl]}｜${it.n}（${BRAR[it.r]}，關卡等級 ${it.ilv}）${sts}`), `${BSLOT[sl]}｜${bnm(it.r, it.n)}`);
+  }
+  // 第 2 頁 載具
+  row(2, "a", "-", `信用點 ${bfmt(v.cr)}`);
+  v.veh.list.forEach((x, i) => {
+    if (!i) return;
+    const s2 = i === v.veh.i ? "使用中" : i < v.veh.i ? "已擁有" : `${bfmt(x.cost)} 信用點${x.scrap ? `、${bfmt(x.scrap)} 零件` : ""}`;
+    row(2, i === v.veh.i ? "a" : i < v.veh.i ? "i" : "d", "-", `${x.n.replace(/「.*」/, "")}「+${x.pct}%」${s2}`);
+  });
+  for (const b of v.boosts) row(2, "i", JSON.stringify({ a: "boost", k: b.k }), `${b.n}：${b.until > v.now ? `剩 ${bago(b.until - v.now)}` : `${bfmt(b.price)} 信用點`}`);
+  // 第 3 頁 抽獎（一鍵全部抽，要按兩次）
+  const G = v.gacha, P = G.plan;
+  row(3, "a", "-", `信用點 ${bfmt(v.cr)}　保底 ${G.pity}/${G.pityMax}`);
+  row(3, "i", "-", `一抽 ${bfmt(P.cost)}，可抽 ${P.n} 次`);
+  if (P.n < 1) row(3, "d", "-", "錢還不夠抽");
+  else row(3, "i", "!" + JSON.stringify({ a: "gacha", n: "all" }), `全部抽（${P.n} 次）`);
+  if (P.keep) row(3, "d", "-", `先留 ${bfmt(P.keep)} 買下一台載具`);
+  row(3, "d", "-", "比身上好的自動換上，其他直接賣掉");
+  // 第 4 頁 線索
+  if (st.gate) row(4, st.open ? "a" : "r", "-", `這關的鑰匙：〈${st.gateName}〉${st.open ? "已解開" : "還沒解開"}`);
+  else row(4, "a", "-", st.tut ? "第 1 關是教學關，BOSS 不上鎖" : "這關的 BOSS 沒有上鎖");
+  const ks = v.keys.slice().sort((a, b) => a.used - b.used);
+  for (const k of ks) row(4, k.used ? "d" : "g", "-", `關鍵字「${k.w}」〈${k.qn}〉${k.used ? " 用過" : ""}`);
+  for (const f of v.frags) row(4, "i", "-", `碎片〈${f.qn}〉${f.n}/${f.need}`);
+  if (!ks.length && !v.frags.length) { row(4, "d", "-", "打怪會掉線索碎片，集滿合成關鍵字"); row(4, "d", "-", "在劇情模式說出關鍵字，就算問中一條線索"); }
+  return L.join("\n");
+}

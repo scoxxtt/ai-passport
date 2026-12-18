@@ -45,3 +45,12 @@ void chat_ui_show_setup(const char *ap_name, const char *status);
 
 // 畫面主題：0 = 賽博（黑底、黃／青／粉霓虹），1 = 經典（深藍）。下次重畫畫面時生效。
 void chat_ui_set_theme(int theme);
+
+// v33 冒險畫面（adv_ui.c 用；呼叫端要拿著 LVGL 鎖）
+// begin：只能在對話主畫面呼叫。藏起人物、對話框、愛心，換成冒險的黃色主題，回傳一個疊在人物上面、狀態列和外框下面的容器。
+// lost：主畫面被換掉（設定選單、休眠畫面…）時呼叫，容器已經跟著刪掉了（回呼裡不要再拿鎖或呼叫 end）。
+struct _lv_obj_t;
+struct _lv_font_t;
+struct _lv_obj_t *chat_ui_adv_begin(void (*lost)(void));
+void chat_ui_adv_end(void);
+const struct _lv_font_t *chat_ui_font(void);   // 對話框用的中文字型
