@@ -7,14 +7,18 @@
 :root{--c:#FCEE0A;--bg:#05060A;--card:#0E1018;--ink:#E6F9FF;--dim:#4F6A75}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;overscroll-behavior:none}
-.wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:12px 10px calc(12px + env(safe-area-inset-bottom))}
+.wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:12px;padding:12px 10px calc(12px + env(safe-area-inset-bottom))}
 #scr{display:block;background:var(--bg);image-rendering:pixelated;image-rendering:crisp-edges;touch-action:none;border:1px solid #1a2230;border-radius:6px}
 .keys{display:flex;gap:10px;user-select:none;-webkit-user-select:none}
 .key{width:72px;height:46px;background:var(--card);color:var(--c);border:1px solid var(--c);font:700 15px inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:none;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}
 .key.ok{width:110px}
 .key.down{background:var(--c);color:var(--bg)}
-.hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.6}
-.hint a{color:var(--c);text-decoration:none;border:1px solid var(--c);padding:2px 10px;display:inline-block;margin:4px 4px 0}
+.bar{display:flex;gap:8px;width:100%;height:44px;flex:none}
+.bar a{flex:1;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--c);border:1px solid var(--c);font-size:15px;text-decoration:none}
+.hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.5}
+.dev{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;color:#FF7AB6;font-size:13px}
+.dev[hidden]{display:none}
+.dev button{background:var(--card);color:#FF7AB6;border:1px solid #FF7AB6;padding:6px 12px;font:inherit;cursor:pointer}
 #load{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:var(--c);background:#000}
 </style></head><body>
 <div class="wrap">
@@ -24,7 +28,9 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
     <div class="key ok" id="kOk">確認</div>
     <div class="key" id="kDn">▼</div>
   </div>
-  <div class="hint">▲▼ 選擇、確認執行，按住 ▼ 換頁（也可以點名字標籤）<br>按住 ▲ 2 秒回到晞亞（點畫面上的選項也可以）<br><a href="/web">← 回到晞亞</a><a href="/web/game/save">備份存檔</a></div>
+  <div class="bar" id="bar"><a href="/web">← 回到晞亞</a><a href="/web/game/save">備份存檔</a></div>
+  <div class="hint">▲▼ 選擇、確認執行，按住 ▼ 換頁（也可以點名字標籤）<br>按住 ▲ 2 秒回到晞亞（點畫面上的選項也可以）</div>
+  <div class="dev" id="dev" hidden><span id="devTag"></span><button type="button" id="devSpeed"></button><button type="button" id="devSkip"></button></div>
 </div>
 <div id="load">讀取中…</div>
 <script>
@@ -65,7 +71,8 @@ const cv = $("scr");
 const ctx = cv.getContext("2d");
 let S = 2;
 function fit() {
-  const availH = window.innerHeight - (46 + 12) - (60 + 12) - 30;
+  const keysH = 46 + 12, barH = 44 + 12, hintH = 40 + 12;   // 跟對話頁完全一樣，兩頁的框才會一樣大
+  const availH = window.innerHeight - keysH - barH - hintH - 30;
   const availW = Math.min(window.innerWidth - 20, 720);
   const scale = Math.max(1, Math.min(availW / W, availH / H));
   const dpr = window.devicePixelRatio || 1;
@@ -73,6 +80,7 @@ function fit() {
   cv.width = W * S; cv.height = H * S;
   cv.style.width = (W * S / dpr) + "px";
   cv.style.height = (H * S / dpr) + "px";
+  document.getElementById("bar").style.maxWidth = (W * S / dpr) + "px";
   ctx.imageSmoothingEnabled = false;
   const b = parseInt(localStorage.getItem("set_bri") || "3", 10);
   cv.style.filter = "brightness(" + (BRIGHT[b] || 100) / 100 + ")";
@@ -277,6 +285,26 @@ function tinted(src, col) {
   x.globalCompositeOperation = "destination-in"; x.drawImage(im, 0, 0);
   return (TINT[k] = c);
 }
+// 武器圖：保留原本的顏色，外面描一圈稀有度顏色（art.json 寫 "weaponTint": "full" 的話，改成整把染成稀有度顏色）
+const OUTL = {};
+function outlined(src, col) {
+  const k = src + col;
+  if (OUTL[k]) return OUTL[k];
+  const im = aimg(src);
+  if (!im) return null;
+  const w = im.width + 2, h = im.height + 2;
+  const s = document.createElement("canvas"); s.width = w; s.height = h;
+  const sx = s.getContext("2d"); sx.drawImage(im, 1, 1); sx.globalCompositeOperation = "source-in"; sx.fillStyle = col; sx.fillRect(0, 0, w, h);
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const x = c.getContext("2d");
+  for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) x.drawImage(s, dx, dy);
+  x.drawImage(im, 1, 1);
+  c.ox = 1;
+  return (OUTL[k] = c);
+}
+// 稀有度上色後的武器圖；ox = 圖往右下移了幾格（握把、槍口的座標要跟著加）
+function wimg(def, col) { if (!def || !def.src) return null; return def.color ? outlined(def.src, col) : tinted(def.src, col); }
+const wpt = (p, tw) => (p ? [p[0] + (tw.ox || 0), p[1] + (tw.ox || 0)] : null);
 fetch("/web/game/art.json").then((r) => (r.ok ? r.json() : {})).then((j) => { ART = j || {}; }).catch(() => {});
 function heroAttack() {
   const w = weapon(), b = battle;
@@ -360,7 +388,8 @@ function step(dt) {
 }
 
 // ---- 小畫布上的畫圖 ----
-function R(x, y, w, h, c) { g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), w, h); }
+let RG = g;   // R() 畫在哪張畫布（平常是戰鬥畫面；防禦時會暫時改畫在武器的小畫布上）
+function R(x, y, w, h, c) { RG.fillStyle = c; RG.fillRect(Math.round(x), Math.round(y), w, h); }
 const PH_HAND = {
   1: { idle: [[44, 38], [44, 39]], attack: [[49, 15], [48, 16]], hurt: [[43, 42]], special: [[45, 34]] },
   2: { idle: [[40, 36], [40, 37]], attack: [[42, 21], [41, 22]], hurt: [[39, 40]], special: [[43, 32]] },
@@ -375,18 +404,48 @@ function heroPose() {
   else if (b.cast) { anim = "special"; f = 0; }
   else if (b.swing > 0) { anim = "attack"; f = b.swing > 0.24 ? 0 : 1; }
   let A = ART.hero && (ART.hero[base] || (base === 3 && ART.hero[1]) || ART.hero[1] || ART.hero[2] || ART.hero[3]);
+  const set = A;
   const SH = ART.hero && (anim === "hurt" ? ART.hero.guard : anim === "special" ? ART.hero.hack : null);
   const one = !!(SH && SH.src);
   if (one) { A = Object.assign({ fw: SH.w0 || 80, fh: SH.h0 || 80 }, SH); f = anim === "hurt" ? (b.hits || 0) % (A.n || 1) : 0; }
   const off = A ? [Math.round((64 - (A.fw || 64)) / 2), 64 - (A.fh || 64)] : [0, 0];
-  const hl = ((A && A.hand) || PH_HAND[base])[anim] || PH_HAND[base][anim] || PH_HAND[base].idle;
-  let h = hl[Math.min(f, hl.length - 1)], c = (A && A.cast) || PH_CAST;
+  const hl = A && A.hand ? A.hand[anim] || A.hand.idle : PH_HAND[base][anim] || PH_HAND[base].idle;
+  let h = hl && hl[Math.min(f, hl.length - 1)], c = (A && A.cast) || PH_CAST;
+  // 防禦圖有洋紅握把點：拿著當下的武器擋（綠點 = 武器指的方向）
+  const guard = !!(one && anim === "hurt" && h);
+  let aim = guard && A.aim ? A.aim[Math.min(f, A.aim.length - 1)] : null;
+  if (!h) h = PH_HAND[base].hurt[0];
   const fl = A && A.fore && (A.fore[anim] || A.fore.idle);
   let fo = fl ? fl[Math.min(f, fl.length - 1)] : null;
-  if (A && A.flip) { h = [A.fw - 1 - h[0], h[1]]; c = [A.fw - 1 - c[0], c[1]]; if (fo) fo = [A.fw - 1 - fo[0], fo[1]]; }
-  return { base, anim, f, A, one, cur, off, hand: [h[0] + off[0], h[1] + off[1]], cast: [c[0] + off[0], c[1] + off[1]], fore: fo ? [fo[0] + off[0], fo[1] + off[1]] : null };
+  if (A && A.flip) { h = [A.fw - 1 - h[0], h[1]]; c = [A.fw - 1 - c[0], c[1]]; if (fo) fo = [A.fw - 1 - fo[0], fo[1]]; if (aim) aim = [A.fw - 1 - aim[0], aim[1]]; }
+  return { base, anim, f, A, set, one, cur, off, guard, aim: aim ? [aim[0] + off[0], aim[1] + off[1]] : null, hand: [h[0] + off[0], h[1] + off[1]], cast: [c[0] + off[0], c[1] + off[1]], fore: fo ? [fo[0] + off[0], fo[1] + off[1]] : null };
 }
-function heroOrigin() { const b = battle; return [HERO_X + (b.swing > 0 && b.swing <= 0.24 ? -1 : 0) + (b.shake > 0 ? Math.round(Math.random() * 2 - 1) : 0), HERO_Y]; }
+// 只有待機圖、沒有攻擊圖的那套（art.json 寫 auto，或沒有 attack 那一列）：攻擊時用程式做動作——
+// 往前傾一點（往右 lean 格、往上 rise 格）、開火那一下往後頓一格並抖一下、打完再回原位。
+// 預設 lean 2、rise 1；有放掩體圖時改成從掩體後起身（rise 預設格高的 16%、lean 0）。兩個都可以在 art.json 的那一套裡調
+function autoAtk(A) { return !!(A && A.rows && (A.auto || !A.rows.attack)); }
+function riseOf(t) {
+  const b = battle, A = heroPose().A;
+  if (!autoAtk(A)) return 0;
+  const dt = Math.min(0.1, Math.max(0, t - (b.riseT == null ? t : b.riseT))); b.riseT = t;
+  b.hold = b.swing > 0 || b.pend ? 0.35 : Math.max(0, (b.hold || 0) - dt);   // 連續開火時停在上面，停火 0.35 秒後才蹲回
+  const up = b.hold > 0;
+  b.rise = Math.max(0, Math.min(1, (b.rise || 0) + (up ? dt / 0.12 : -dt / 0.28)));
+  const k = b.rise * b.rise * (3 - 2 * b.rise);               // 頭尾慢、中間快
+  const cov = !!coverArt(SV && SV.stage.scene);
+  LEAN = Math.round((A.lean != null ? A.lean : cov ? 0 : 2) * k);
+  return Math.round((A.rise != null ? A.rise : cov ? (A.fh || 64) * 0.16 : 1) * k);
+}
+let RISE = 0, LEAN = 0;
+function heroOrigin() {
+  const b = battle, A = heroPose().A, auto = autoAtk(A), kick = b.swing > 0.16 && b.swing <= 0.24;
+  let x = HERO_X + LEAN + (b.swing > 0 && b.swing <= 0.24 ? -1 : 0), y = HERO_Y - RISE;
+  if (auto && kick) {   // 開火的那一下：槍往後頓、身體往下沉一格，再加一點隨機抖動；近戰是往前踏一格
+    if (heroPose().base === 3) x += 3; else { x -= 1; y += 1; }
+    if (Math.floor(b.swing * 60) % 2) y += 1;
+  }
+  return [x + (b.shake > 0 ? Math.round(Math.random() * 2 - 1) : 0), y];
+}
 function muzzle() {
   const P = heroPose(), o = heroOrigin(), cur = P.cur;
   const def = cur && ART.weapon && ART.weapon[cur.w];
@@ -411,16 +470,18 @@ function heroSheet(src, P, o, row) {
   return true;
 }
 function hero(t) {
+  RISE = riseOf(t);
   const b = battle, P = heroPose(), o = heroOrigin();
   R(HERO_X + 6, HERO_Y + 60, 44, 3, "#00000088");
   if (!(b.hurt > 0 && Math.floor(t * 20) % 2)) {
     let drawn = false;
     const row = P.one ? [0, P.A.n || 1, 1] : P.A && P.A.rows && (P.A.rows[P.anim] || P.A.rows.idle);
-    const free = P.anim === "hurt" || P.anim === "special";
+    const free = (P.anim === "hurt" && !P.guard) || P.anim === "special";
     if (row) drawn = heroSheet(P.A.src, P, o, row);
     if (!drawn) phHero(P, o[0], o[1], t);
-    if (!free && !(b.swap > 0)) drawWeapon(P, o, t);
-    if (drawn && !free && !P.one && P.A.front && P.A.front.src) heroSheet(P.A.front.src, P, o, row);
+    if (drawn && !free && !(b.swap > 0)) drawWeapon(P, o, t);
+    else if (!drawn && P.anim !== "hurt" && P.anim !== "special" && !(b.swap > 0)) drawWeapon(P, o, t);
+    if (drawn && !free && (!P.one || P.guard) && P.A.front && P.A.front.src) heroSheet(P.A.front.src, P, o, row);
     if (P.anim === "special" && b.cast) hackHud(o[0] + P.cast[0], o[1] + P.cast[1], b.cast, t);
   }
   drawDrone(o, t);
@@ -429,8 +490,21 @@ function hero(t) {
 }
 const SKCOL = { ovl: "#00F0FF", frz: "#9FE8FF", brn: "#FF8A3D", fw: "#FCEE0A", chn: "#00FF9C", ice: "#B26BFF" };
 function castPt() { const P = heroPose(), o = heroOrigin(); return [o[0] + P.cast[0], o[1] + P.cast[1]]; }
+// 駭客 HUD：有 HUD 圖（web/art/hero/hack_hud.png，打包後是 ART.hero.hud）就用圖，從手掌往外展開；
+// art.json 的 hero.hud 可以加 skewX / skewY（例如 -0.3）做斜的立體感、dx / dy 微調位置、tint: true 染成技能顏色
 function hackHud(x, y, c, t) {
-  const col = SKCOL[c.id] || "#00F0FF", k = Math.min(1, c.t * 6), w = Math.round(22 * k), h = Math.round(14 * k);
+  const H = ART.hero && ART.hero.hud, him = H && aimg(H.src), col = SKCOL[c.id] || "#00F0FF";
+  if (him) {
+    const fw = H.fw || him.width, fh = H.fh || him.height, n = H.n || 1, f = Math.floor(t * 8) % n, an = H.anchor || [0, fh >> 1];
+    const k = Math.min(1, c.t * 6), sw = Math.max(1, Math.round(fw * k)), src = H.tint ? tinted(H.src, col) || him : him;
+    g.save(); g.translate(x + (H.dx != null ? H.dx : 2), y + (H.dy || 0)); g.transform(1, H.skewY || 0, H.skewX || 0, 1, 0, 0);
+    g.globalAlpha = Math.floor(t * 30) % 9 ? 0.92 : 0.6;
+    g.drawImage(src, f * fw, 0, sw, fh, -an[0], -an[1], sw, fh);
+    g.restore();
+    R(x - 1, y - 1, 3, 3, col);
+    return;
+  }
+  const k = Math.min(1, c.t * 6), w = Math.round(22 * k), h = Math.round(14 * k);
   const hx = x + 3, hy = y - h / 2;
   g.globalAlpha = 0.25; R(hx, hy, w, h, col); g.globalAlpha = 1;
   R(hx, hy, w, 1, col); R(hx, hy + h - 1, w, 1, col); R(hx, hy, 1, h, col); R(hx + w - 1, hy, 1, h, col);
@@ -475,13 +549,24 @@ function drawWeapon(P, o, t) {
   const cur = P.cur;
   if (!cur) return;
   const L = cur.L || {}, c = RCOL[cur.r], hx = o[0] + P.hand[0], hy = o[1] + P.hand[1];
-  const def = ART.weapon && ART.weapon[cur.w], tw = def && tinted(def.src, c);
+  const def = ART.weapon && ART.weapon[cur.w], tw = wimg(def, c);
+  if (P.guard) { guardWeapon(P, cur, def, tw, hx, hy, t); return; }
   if (tw) {
-    const gp = def.grip || [0, tw.height], a = gripAngle(P, def);
-    if (a) { g.save(); g.translate(hx, hy); g.rotate(a); g.drawImage(tw, -gp[0], -gp[1]); g.restore(); }
+    const gp = wpt(def.grip, tw) || [0, tw.height], a = gripAngle(P, def);
+    if (a) {   // 長槍轉角度去對前手：一個像素一個像素轉（不模糊）
+      const ra = Math.round(a / 0.02) * 0.02, k = cur.w + "|" + cur.r + "|" + ra.toFixed(2);
+      const r = ROTC[k] || (ROTC[k] = rotNN(tw, gp, ra));
+      g.drawImage(r.cv, hx - r.gp[0], hy - r.gp[1]);
+    }
     else g.drawImage(tw, hx - gp[0], hy - gp[1]);
   }
-  else if (L.fist) { R(hx - 3, hy - 3, 6, 5, "#30384A"); R(hx - 2, hy - 2, 4, 1, c); }
+  else codeWeapon(cur, hx, hy, t);
+  if (cur.r === 4 && Math.floor(t * 6) % 2) R(hx + 4, hy - 6, 1, 1, "#FFFFFF");
+}
+// 沒有武器圖時用程式畫的武器（握把在 hx, hy，往右上指）
+function codeWeapon(cur, hx, hy, t) {
+  const L = cur.L || {}, c = RCOL[cur.r];
+  if (L.fist) { R(hx - 3, hy - 3, 6, 5, "#30384A"); R(hx - 2, hy - 2, 4, 1, c); }
   else if (L.fx === "whip") { R(hx - 1, hy - 1, 3, 3, "#30384A"); R(hx, hy, 1, 1, c); if (Math.floor(t * 4) % 2) R(hx + 2, hy - 2, 1, 1, c); }
   else {
     const len = L.len || 8, tk = L.th || 2, slope = L.blade ? 0.8 : 0.35;
@@ -490,7 +575,52 @@ function drawWeapon(P, o, t) {
     if (L.coil) for (let i = 3; i < len - 2; i += 3) R(hx + i, hy - Math.round(i * slope) - tk - 1, 1, 1, c);
     if (L.dot && Math.floor(t * 3) % 2) R(hx + len + 2, hy - Math.round(len * slope) - 1, 1, 1, "#FF2A6D");
   }
-  if (cur.r === 4 && Math.floor(t * 6) % 2) R(hx + 4, hy - 6, 1, 1, "#FFFFFF");
+}
+// 防禦時拿著武器：握把貼洋紅點，握把到槍口（刀尖）的方向轉去指綠點；沒有綠點就維持待機時的角度。
+// 轉的時候一個像素一個像素對（不模糊），保持像素感
+const ROTC = {};
+function guardWeapon(P, cur, def, tw, hx, hy, t) {
+  const L = cur.L || {};
+  let cv, gp, ax, key = null;
+  if (tw) {
+    gp = wpt(def.grip, tw) || [0, tw.height - 1]; const m = wpt(def.muzzle, tw) || [tw.width - 1, 0];
+    cv = tw; ax = [m[0] - gp[0], m[1] - gp[1]]; key = cur.w + "|" + cur.r;
+  } else {   // 程式畫的武器：先畫在一張小畫布上
+    const n = (L.len || 8) + 8;
+    cv = document.createElement("canvas"); cv.width = cv.height = n * 2; gp = [n, n];
+    RG = cv.getContext("2d"); codeWeapon(cur, n, n, t); RG = g;
+    ax = L.fist || L.fx === "whip" ? null : [1, -(L.blade ? 0.8 : 0.35)];
+  }
+  let a = 0;
+  if (ax && P.aim) a = Math.atan2(P.aim[1] - P.hand[1], P.aim[0] - P.hand[0]) - Math.atan2(ax[1], ax[0]);
+  else if (!P.aim && P.set && P.set.hand) {   // 沒有綠點：跟待機時同一個角度（長槍是對前手算出來的角度）
+    const ih = P.set.hand.idle && P.set.hand.idle[0], fo = P.set.fore && P.set.fore.idle && P.set.fore.idle[0];
+    if (ih) a = gripAngle({ hand: ih, fore: fo || null }, def);
+  }
+  a = Math.round(a / 0.02) * 0.02;
+  const k = key && key + "|" + a.toFixed(2);
+  const r = (k && ROTC[k]) || rotNN(cv, gp, a);
+  if (k) ROTC[k] = r;
+  g.drawImage(r.cv, hx - r.gp[0], hy - r.gp[1]);
+}
+function rotNN(src, gp, a) {
+  if (!a) return { cv: src, gp };
+  const w = src.width, h = src.height, ca = Math.cos(a), sa = Math.sin(a);
+  const pts = [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => [gp[0] + (x - gp[0]) * ca - (y - gp[1]) * sa, gp[1] + (x - gp[0]) * sa + (y - gp[1]) * ca]);
+  const x0 = Math.floor(Math.min(...pts.map((p) => p[0]))), y0 = Math.floor(Math.min(...pts.map((p) => p[1])));
+  const W = Math.ceil(Math.max(...pts.map((p) => p[0]))) - x0, H = Math.ceil(Math.max(...pts.map((p) => p[1]))) - y0;
+  const sd = src.getContext("2d").getImageData(0, 0, w, h).data;
+  const out = document.createElement("canvas"); out.width = W; out.height = H;
+  const oc = out.getContext("2d"), od = oc.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const dx = x0 + x + 0.5 - gp[0], dy = y0 + y + 0.5 - gp[1];
+    const sx = Math.floor(gp[0] + dx * ca + dy * sa), sy = Math.floor(gp[1] - dx * sa + dy * ca);
+    if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+    const i = (sy * w + sx) * 4, j = (y * W + x) * 4;
+    od.data[j] = sd[i]; od.data[j + 1] = sd[i + 1]; od.data[j + 2] = sd[i + 2]; od.data[j + 3] = sd[i + 3];
+  }
+  oc.putImageData(od, 0, 0);
+  return { cv: out, gp: [gp[0] - x0, gp[1] - y0] };
 }
 function drawDrone(o, t) {
   const w = weapon();
@@ -501,17 +631,12 @@ function drawDrone(o, t) {
   if (w.drone.w === "turret") R(dx + 7, dy + 1, 3, 1, "#8A94A6");
   if (Math.floor(t * 10) % 2) R(dx - 1, dy - 1, 9, 1, "#FFFFFF44");
 }
-// 掩體：蓋在她下半身前面。art.json 的 cover: { "<場景編號 0~9>": { src, dx, dy } } 或 "all"；沒有圖就用程式畫的
+// 掩體（預設沒有，她直接站在場景裡）。之後要放掩體圖：art.json 寫 cover: { "<場景編號 0~9>": { file, dx, dy } } 或 "all"，
+// 圖會蓋在她下半身前面，底邊貼第 108 列
+function coverArt(sc) { const ca = sc && ART.cover && (ART.cover[sc.bg] || ART.cover.all); return ca && ca.src ? ca : null; }
 function cover(sc) {
-  const ca = ART.cover && (ART.cover[sc.bg] || ART.cover.all), cim = ca && aimg(ca.src);
-  if (cim) { g.drawImage(cim, HERO_X - 6 + (ca.dx || 0), 112 - cim.height + (ca.dy || 0)); return; }
-  const top = HERO_Y + 44, x = HERO_X - 4, w = 66, h = 112 - top, k = sc.bg % 4;
-  const P = SCPAL[sc.city ? 1 : 0];
-  R(x, top, w, h, P.cover[k]); R(x, top, w, 2, P.edge[k]);
-  if (k === 0) for (let i = 0; i < w; i += 8) R(x + i, top + 6, 4, 3, "#11131C");
-  else if (k === 1) { R(x + w / 2, top, 1, h, "#2C2A24"); R(x, top + 10, w, 1, "#2C2A24"); }
-  else if (k === 2) { R(x + 4, top + 4, w - 8, 2, "#9FB0BF"); }
-  else for (let i = 0; i < 5; i++) R(x + 6 + i * 12, top + 6 + (i % 2) * 4, 6, 2, P.edge[k] + "88");
+  const ca = coverArt(sc), cim = ca && aimg(ca.src);
+  if (cim) g.drawImage(cim, HERO_X - 6 + (ca.dx || 0), 108 - cim.height + (ca.dy || 0));
 }
 function enemy(kind, pal, x, y, t, big) {
   const P = PALS[pal] || PALS[0], b = battle;
@@ -618,10 +743,11 @@ function drawFx(t) {
 }
 
 // ---- 背景：10 套場景輪流（每關一套），第二座城換色。畫在大畫面上（戰鬥區 y 24~248）----
+// 夜景底色比 v29 亮一點：加上掃描線後才不會整片黑灰（對話頁的頭像也是亮底＋掃描線）
 const SCPAL = [
-  { sky: ["#0B0716", "#1B0F2C"], far: "#150F24", near: "#1E1530", ground: "#0B0A14", n1: "#00F0FF", n2: "#FF2A6D", line: "#00F0FF33",
+  { sky: ["#120A24", "#2A1546"], far: "#22163A", near: "#2E1F4A", ground: "#110E20", n1: "#00F0FF", n2: "#FF2A6D", line: "#00F0FF33",
     cover: ["#3A3F52", "#4A3B2A", "#D6DEE6", "#1C1636"], edge: ["#FCEE0A", "#FF8A3D", "#00F0FF", "#00FF9C"] },
-  { sky: ["#0A1012", "#2A1A12"], far: "#16201F", near: "#22261F", ground: "#0D0F0E", n1: "#3FE0C8", n2: "#FF8A3D", line: "#FF8A3D33",
+  { sky: ["#0E191C", "#3D2516"], far: "#203130", near: "#323A2C", ground: "#141816", n1: "#3FE0C8", n2: "#FF8A3D", line: "#FF8A3D33",
     cover: ["#3B3A30", "#5A3B22", "#9FA8A0", "#20302C"], edge: ["#FF8A3D", "#FCEE0A", "#3FE0C8", "#FF8A3D"] },
 ];
 function seeded(n) { let s = n * 9301 + 49297; return () => (s = (s * 9301 + 49297) % 233280) / 233280; }
@@ -669,6 +795,7 @@ function bg(scene, t) {
 // ============ 介面：跟對話頁同一個框（上面狀態列、中間戰鬥畫面、下面對話框＋進度格）============
 let SV = null, TEST = null;
 const PAGES = ["冒險", "戰力", "載具", "抽獎", "線索"];
+const TAG = "晞亞811";   // 名牌跟對話頁一樣
 const KIND_PAGE = { veh: 2, boost: 2, loot: 1, equip: 1, key: 4, frag: 4, tut: 4 };
 const TOASTK = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1 };
 const KCOL = { veh: "#FCEE0A", loot: "#FF7AB6", boss: "#00F0FF", key: "#00FF9C", tut: "#00FF9C", region: "#9FE8FF", skill: "#9FE8FF", lose: "#FF2A6D", ready: "#FCEE0A" };
@@ -754,6 +881,7 @@ function newestT(s) { return s.news.length ? s.news[0].t : s.now; }
 function apply(s) {
   const old = SV, oldTest = TEST && TEST.on;
   SV = s; TEST = s.test || TEST || { m: 1, on: false, dev: false, speeds: [1] };
+  devUI();
   lastNow = s.now;
   if (!old || oldTest !== TEST.on) {
     newMob(0);
@@ -805,7 +933,6 @@ function rows() {
     const aff = s.ready && !st.open && st.needAff > st.aff;
     const need = 3 - (act0 ? 1 : 0) - (aff ? 1 : 0);
     const lines = recent.slice(-need);
-    while (lines.length < need) lines.unshift({ t: "", c: th.ink });
     R.push(...lines.map((x) => ({ t: x.t, c: x.c, log: 1 })));
     if (aff) R.push({ t: `這題要好感度 ${st.needAff}（現在 ${st.aff}）`, c: th.dim, log: 1 });
     if (act0) R.push(act0);
@@ -815,11 +942,6 @@ function rows() {
     R.push({ t: `戰力 ${fmt(s.stats.cp)}　Lv.${s.lv}　DPS ${fmt(s.stats.dps)}`, c: th.accent });
     R.push({ t: "查看裝備（九宮格）", a: () => { insp = { i: 0, last: performance.now() }; } });
     R.push({ t: `自動賣出：${SELL[s.sell]}`, a: () => act({ a: "sellMode", m: (s.sell + 1) % 4 }) });
-    if (TEST.dev || TEST.on) {
-      const sp2 = TEST.speeds || [1], nx = sp2[(sp2.indexOf(TEST.m) + 1) % sp2.length];
-      R.push({ t: `測試加速：x${TEST.m}（按確認換 x${nx}）`, c: "#FF7AB6", a: () => testAct({ a: "testSpeed", m: nx }) });
-      R.push({ t: `跳過鑰匙：${TEST.skip ? "開" : "關"}（只在測試存檔）`, c: "#FF7AB6", a: () => testAct({ a: "testSkip", on: !TEST.skip }) });
-    }
     return R;
   }
   if (pg === 2) {
@@ -851,14 +973,6 @@ function rows() {
   for (const f of s.frags) R.push({ t: `碎片〈${f.qn}〉${f.n}/${f.need}`, c: th.ink });
   if (!ks.length && !s.frags.length) R.push({ t: "打怪會掉線索碎片，集滿合成關鍵字", c: th.dim }, { t: "在劇情模式說出關鍵字，就算問中一條線索", c: th.dim });
   return R;
-}
-function statusText() {
-  if (!SV) return "";
-  if (pg === 0) return SV.ready ? (SV.stage.open ? `第${SV.g}關 BOSS` : `第${SV.g}關 上鎖`) : `第${SV.g}關 ${Math.floor(SV.p * 100)}%`;
-  if (pg === 1) return `Lv.${SV.lv}`;
-  if (pg === 2) return `進度 +${SV.veh.list[SV.veh.i].pct}%`;
-  if (pg === 3) return `霓晶 ${fmt(SV.sh)}`;
-  return `鑰匙 ${SV.gates}`;
 }
 
 // ---- 動作 ----
@@ -1002,12 +1116,12 @@ function nameBox() {
   rect(10, 49, Math.round(hw * f), 3, f < 0.25 ? th.rec : f < 0.5 ? "#FF8A3D" : th.accent);
 }
 function heroBox() {
-  rect(132, 214, 102, 24, th.card, 0.85);
-  rect(132, 214, 102, 1, th.frame); rect(132, 237, 102, 1, th.frame); rect(132, 214, 1, 24, th.frame); rect(233, 214, 1, 24, th.frame);
-  text(FONT.cubic, `晞亞 Lv.${SV.lv}`, 136, 216, th.ink);
+  // 等級移到下面的框，這裡只剩血條
+  rect(132, 228, 102, 9, th.card, 0.85);
+  rect(132, 228, 102, 1, th.frame); rect(132, 236, 102, 1, th.frame); rect(132, 228, 1, 9, th.frame); rect(233, 228, 1, 9, th.frame);
   const f = battle.heroHp;
-  rect(136, 232, 94, 3, "#1A2230");
-  rect(136, 232, Math.round(94 * f), 3, f < 0.3 ? th.rec : "#00FF9C");
+  rect(136, 231, 94, 3, "#1A2230");
+  rect(136, 231, Math.round(94 * f), 3, f < 0.3 ? th.rec : "#00FF9C");
 }
 function iconStrip(t) {
   const w = SV.eq.gun || SV.eq.blade, wic = SV.eq.gun ? "gun" : "blade";
@@ -1019,11 +1133,18 @@ function iconStrip(t) {
     icon8(ic, x + 1, y + 1, 2, on ? th.bg : c);
   });
 }
-function testTag() {
-  if (!TEST || !TEST.on) return;
-  const s = `測試 x${TEST.m}${TEST.skip ? " 跳鑰" : ""}`, w = textW(FONT.cubic, s) + 8;
-  rect(6, 58, w, 16, "#FF2A6D");
-  text(FONT.cubic, s, 10, 59, th.bg);
+// 測試加速和跳過鑰匙只有網頁版有，放在框外（框裡只放工牌會顯示的東西）
+function devUI() {
+  const el = document.getElementById("dev");
+  if (!TEST || !(TEST.dev || TEST.on)) { el.hidden = true; return; }
+  el.hidden = false;
+  const sp = TEST.speeds || [1], nx = sp[(sp.indexOf(TEST.m) + 1) % sp.length];
+  document.getElementById("devTag").textContent = TEST.on ? `測試存檔 x${TEST.m}${TEST.skip ? "・跳過鑰匙" : ""}` : "正式存檔";
+  const bs = document.getElementById("devSpeed"), bk = document.getElementById("devSkip");
+  bs.textContent = `測試加速 x${TEST.m} → x${nx}`;
+  bs.onclick = () => testAct({ a: "testSpeed", m: nx });
+  bk.textContent = `跳過鑰匙：${TEST.skip ? "開" : "關"}`;
+  bk.onclick = () => testAct({ a: "testSkip", on: !TEST.skip });
 }
 function drawNums() {
   for (const e of fx) if (e.k === "num") {
@@ -1068,8 +1189,8 @@ function drawBox(t) {
     [BOX_X + 8, BOX_Y + BOX_H - 1], [BOX_X, BOX_Y + BOX_H - 9], [BOX_X, BOX_Y]], c);
   line(BOX_X + BOX_W + 2, BOX_Y + 12, BOX_X + BOX_W + 2, BOX_Y + BOX_H - 20, c);
   hatch(BOX_X + 150, BOX_Y + BOX_H + 1, 5, 3, 6, c);
-  // 名字標籤＝頁名，旁邊五個小格是頁數（有新東西會閃）
-  const nm = PAGES[pg], nw = textW(FONT.cubic, nm);
+  // 名牌跟對話頁一樣寫晞亞811，旁邊五個小格是頁數（有新東西會閃）
+  const nm = TAG, nw = textW(FONT.cubic, nm);
   rect(BOX_X + 8, BOX_Y - 9, nw + 12, FONT.cubic.lh + 2, th.accent);
   text(FONT.cubic, nm, BOX_X + 14, BOX_Y - 8, th.sel_ink);
   const px0 = BOX_X + 8 + nw + 12 + 5;
@@ -1079,14 +1200,14 @@ function drawBox(t) {
     else if (nw2 && Math.floor(t * 3) % 2) rect(x, y, 5, 5, th.rec);
     else { rect(x, y, 5, 1, nw2 ? th.rec : th.dim); rect(x, y + 4, 5, 1, nw2 ? th.rec : th.dim); rect(x, y, 1, 5, nw2 ? th.rec : th.dim); rect(x + 4, y, 1, 5, nw2 ? th.rec : th.dim); }
   }
-  const st = statusText();
-  if (st) {
-    const sw = textW(FONT.cubic, st), bw = sw + 12, bh = FONT.cubic.lh + 4, right = BOX_X + BOX_W - 8;
-    rect(right - bw, BOX_Y - 9, bw, bh, th.card);
-    rect(right - bw, BOX_Y - 9, bw, 1, c); rect(right - bw, BOX_Y - 9 + bh - 1, bw, 1, c);
-    rect(right - bw, BOX_Y - 9, 1, bh, c); rect(right - 1, BOX_Y - 9, 1, bh, c);
-    const hot = pg === 0 && SV && SV.ready && Math.floor(t * 2) % 2;
-    text(FONT.cubic, st, right - bw + 6, BOX_Y - 7, hot ? th.rec : th.accent);
+  if (SV) {   // 右邊：等級和經驗條（關卡進度看最下面的 10 格）
+    const st = `Lv.${SV.lv}`, sw = textW(FONT.cubic, st), bw = Math.max(52, sw + 12), bh = FONT.cubic.lh + 4, right = BOX_X + BOX_W - 8, bx = right - bw, by = BOX_Y - 9;
+    rect(bx, by, bw, bh, th.card);
+    rect(bx, by, bw, 1, c); rect(bx, by + bh - 1, bw, 1, c); rect(bx, by, 1, bh, c); rect(right - 1, by, 1, bh, c);
+    text(FONT.cubic, st, bx + 6, by, th.accent);
+    const xf = Math.max(0, Math.min(1, SV.xp / Math.max(1, SV.xpNeed)));
+    rect(bx + 4, by + 14, bw - 8, 2, "#1A2230");
+    rect(bx + 4, by + 14, Math.round((bw - 8) * xf), 2, th.accent);
   }
 }
 // 進度：原本愛心那一列，10 個往右斜的平行四邊形（每個 9x8、間隔 2）
@@ -1118,6 +1239,9 @@ function drawProgress(t) {
     } else block(x, PB_Y, 0, null, th.dim);
   }
 }
+// 螢幕感：跟對話頁的頭像一樣，畫面每隔一行暗一點（對話頁頭像從第 22 行開始，奇數行是暗的）。只蓋戰鬥畫面，不蓋文字
+const SCAN_A = 0.38;
+function scanlines() { ctx.fillStyle = "rgba(0,0,0," + SCAN_A + ")"; for (let y = BT + 1 - (BT % 2 ? 1 : 0); y < BT + BH; y += 2) ctx.fillRect(0, y, W, 1); }
 function render(t) {
   ctx.setTransform(S, 0, 0, S, 0, 0);
   ctx.imageSmoothingEnabled = false;
@@ -1132,9 +1256,10 @@ function render(t) {
     const sh = battle.shake > 0 ? Math.round(Math.random() * 2 - 1) * 2 : 0;
     ctx.save(); ctx.beginPath(); ctx.rect(1, BT, W - 2, BH); ctx.clip();
     ctx.drawImage(sp, 0, 0, 120, 112, sh, BT, 240, 224);
+    scanlines();
     drawNums();
     ctx.restore();
-    nameBox(); heroBox(); iconStrip(t); testTag();
+    nameBox(); heroBox(); iconStrip(t);
     if (pg === 1) grid(t);
   }
   drawTopbar();
@@ -1195,7 +1320,7 @@ document.addEventListener("keydown", (e) => {
 cv.addEventListener("pointerdown", (e) => {
   const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;
   if (anyKeyEatsToast()) return;
-  const nw = textW(FONT.cubic, PAGES[pg]), px0 = BOX_X + 8 + nw + 12 + 5;
+  const nw = textW(FONT.cubic, TAG), px0 = BOX_X + 8 + nw + 12 + 5;
   if (y >= BOX_Y - 12 && y < BOX_Y + 6) {
     if (x >= BOX_X + 4 && x < px0) { setPage(pg + 1); return; }
     if (x >= px0 && x < px0 + PAGES.length * 7 + 2) { setPage(Math.floor((x - px0) / 7)); return; }

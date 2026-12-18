@@ -82,7 +82,7 @@ const cv = $("scr");
 const ctx = cv.getContext("2d");
 let S = 2;
 function fit() {
-  const keysH = 46 + 12, barH = 44 + 12, hintH = 40 + 12;
+  const keysH = 46 + 12, barH = 44 + 12, hintH = 40 + 12;   // 冒險頁用同一組數字，兩頁的框才會一樣大
   const availH = window.innerHeight - keysH - barH - hintH - 30;
   const availW = Math.min(window.innerWidth - 20, 720);
   const scale = Math.max(1, Math.min(availW / W, availH / H));
@@ -376,7 +376,8 @@ function drawFace() {
   if (mood > 0) {
     const k = ["happy", "surprised", "think", "wink"][mood - 1];
     img("avatar_mood_" + k + "_eyes", fx + C.mood_eyes_xy[mood - 1][0], fy + C.mood_eyes_xy[mood - 1][1]);
-    img("avatar_mood_" + k + "_mouth", fx + C.mood_mouth_xy[mood - 1][0], fy + C.mood_mouth_xy[mood - 1][1]);
+    // 表情的嘴只在嘴巴閉著時畫；說話張嘴時改用一般的嘴（表情的嘴比較寬，疊著畫會在旁邊留下一截微笑的線）
+    if (mouthImg === "avatar_mouth_closed") img("avatar_mood_" + k + "_mouth", fx + C.mood_mouth_xy[mood - 1][0], fy + C.mood_mouth_xy[mood - 1][1]);
   }
   if (!full && !head && !(mood > 0 && mouthImg === "avatar_mouth_closed")) img(mouthImg, fx + C.mouth_xy[0], fy + C.mouth_xy[1]);
   if (head) {

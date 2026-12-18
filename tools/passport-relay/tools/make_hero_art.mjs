@@ -10,6 +10,9 @@ const ART = path.join(here, "..", "web", "art");
 const HERO = path.join(ART, "hero"), WEAP = path.join(ART, "weapon"), OUT = path.join(ART, "build");
 const FW = 80, FH = 80, FEET = 78;   // 一格 80×80，腳底在第 78 行
 const say = (s) => console.log(s);
+// art.json 裡跟打包有關的設定：weaponScale（武器整體放大倍數，預設 1.5）、weaponSize（單一武器的寬度，例如 { "pistol": 26 }）、
+// weaponTint（"full" = 整把染成稀有度顏色；預設保留原色、外面描稀有度顏色的邊）、hudWidth（駭客 HUD 圖的寬度，預設 32）、heroColors（晞亞的圖最多幾色，預設 64）
+const CFG = (() => { try { const f = path.join(ART, "art.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {}; } catch (e) { return {}; } })();
 
 // ---------- PNG 讀寫 ----------
 function readPng(file) {
@@ -70,28 +73,29 @@ function writePng(file, img, colors) {   // 減成最多 colors 色、第 0 色�
   const pl = Buffer.alloc(pal.length * 3); pal.forEach((c, i) => { pl[i * 3] = c[0]; pl[i * 3 + 1] = c[1]; pl[i * 3 + 2] = c[2]; });
   fs.writeFileSync(file, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", hd), chunk("PLTE", pl), chunk("tRNS", Buffer.from([0])), chunk("IDAT", zlib.deflateSync(raw, { level: 9 })), chunk("IEND", Buffer.alloc(0))]));
 }
-// 減色（median cut）：不透明的像素分成最多 n-1 群，每群取平均色；第 0 色留給透明
+// 減色：先 median cut（挑「像素多 × 顏色跨度大」的那群切），再用 k-means 微調幾輪，讓每個顏色貼近原圖、頭髮的飽和色不會被平均成灰灰的；第 0 色留給透明
 function quantize(img, n) {
   const pts = [];
   for (let i = 0; i < img.w * img.h; i++) if (img.d[i * 4 + 3]) pts.push(i);
   let boxes = [pts];
+  const span = (bx) => { let best = -1, bc = 0; for (let c = 0; c < 3; c++) { let lo = 255, hi = 0; for (const i of bx) { const v = img.d[i * 4 + c]; if (v < lo) lo = v; if (v > hi) hi = v; } if (hi - lo > best) { best = hi - lo; bc = c; } } return [best, bc]; };
   while (boxes.length < n - 1) {
-    let bi = -1, bc = 0, br = -1;
-    boxes.forEach((bx, k) => {
-      if (bx.length < 2) return;
-      for (let c = 0; c < 3; c++) { let lo = 255, hi = 0; for (const i of bx) { const v = img.d[i * 4 + c]; if (v < lo) lo = v; if (v > hi) hi = v; } if (hi - lo > br) { br = hi - lo; bi = k; bc = c; } }
-    });
-    if (bi < 0 || br <= 0) break;
+    let bi = -1, bc = 0, br = 0;
+    boxes.forEach((bx, k) => { if (bx.length < 2) return; const [r, c] = span(bx), sc = r * Math.sqrt(bx.length); if (r > 0 && sc > br) { br = sc; bi = k; bc = c; } });
+    if (bi < 0) break;
     const bx = boxes[bi].sort((a, b) => img.d[a * 4 + bc] - img.d[b * 4 + bc]), m = bx.length >> 1;
     boxes.splice(bi, 1, bx.slice(0, m), bx.slice(m));
   }
-  const pal = [[0, 0, 0]], idx = new Uint8Array(img.w * img.h);
-  for (const bx of boxes) {
-    if (!bx.length) continue;
-    const s = [0, 0, 0]; for (const i of bx) for (let c = 0; c < 3; c++) s[c] += img.d[i * 4 + c];
-    const k = pal.length; pal.push(s.map((v) => Math.round(v / bx.length)));
-    for (const i of bx) idx[i] = k;
+  let cen = boxes.filter((b) => b.length).map((bx) => { const s = [0, 0, 0]; for (const i of bx) for (let c = 0; c < 3; c++) s[c] += img.d[i * 4 + c]; return s.map((v) => v / bx.length); });
+  const near = (i) => { let bk = 0, bd = Infinity; for (let k = 0; k < cen.length; k++) { const c = cen[k], dr = img.d[i * 4] - c[0], dg = img.d[i * 4 + 1] - c[1], db = img.d[i * 4 + 2] - c[2], d = 2 * dr * dr + 4 * dg * dg + 3 * db * db; if (d < bd) { bd = d; bk = k; } } return bk; };
+  const lab = new Int32Array(img.w * img.h);
+  for (let it = 0; it < 6; it++) {
+    const sum = cen.map(() => [0, 0, 0, 0]);
+    for (const i of pts) { const k = (lab[i] = near(i)), q = sum[k]; q[0] += img.d[i * 4]; q[1] += img.d[i * 4 + 1]; q[2] += img.d[i * 4 + 2]; q[3]++; }
+    cen = cen.map((c, k) => (sum[k][3] ? [sum[k][0] / sum[k][3], sum[k][1] / sum[k][3], sum[k][2] / sum[k][3]] : c));
   }
+  const pal = [[0, 0, 0], ...cen.map((c) => c.map(Math.round))], idx = new Uint8Array(img.w * img.h);
+  for (const i of pts) idx[i] = near(i) + 1;
   return { pal, idx };
 }
 
@@ -163,6 +167,25 @@ function scale(img, s) {   // 面積平均縮小（顏色用不透明度加權�
   }
   return out;
 }
+// 縮小後讓晞亞清楚一點、顏色亮一點：AI 圖縮成 80 格高時，細節和顏色會被平均成灰灰濁濁的中間色。
+// 先做一次銳化（只看不透明的鄰居，不會把邊緣吃黑），再稍微拉高飽和度和對比。art.json 的 "heroVivid"：0 = 不處理，1 = 預設，2 = 更強
+const VIV = Math.max(0, Math.min(2, CFG.heroVivid == null ? 1 : +CFG.heroVivid || 0));
+function vivid(img) {
+  if (!VIV) return img;
+  const { w, h, d } = img, o = new Uint8ClampedArray(d), sharp = 0.6 * VIV, sat = 1 + 0.2 * VIV, con = 1 + 0.08 * VIV;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4; if (d[i + 3] < 128) continue;
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++) for (let xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) {
+      const j = (yy * w + xx) * 4; if (d[j + 3] < 128) continue; r += d[j]; g += d[j + 1]; b += d[j + 2]; n++;
+    }
+    let c = [d[i] + sharp * (d[i] - r / n), d[i + 1] + sharp * (d[i + 1] - g / n), d[i + 2] + sharp * (d[i + 2] - b / n)];
+    const L = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    c = c.map((v) => ((L + (v - L) * sat - 128) * con + 128) * (1 + 0.05 * VIV));   // 再亮 5%：補回掃描線吃掉的亮度
+    o[i] = c[0]; o[i + 1] = c[1]; o[i + 2] = c[2];
+  }
+  return { w, h, d: o };
+}
 function blank(w, h) { return { w, h, d: new Uint8ClampedArray(w * h * 4) }; }
 function paste(dst, src, dx, dy, clip) {   // clip = [x0, y0]：只貼進從那裡開始的一格 80×80
   for (let y = 0; y < src.h; y++) for (let x = 0; x < src.w; x++) {
@@ -187,14 +210,15 @@ const ANIMS = [["idle", 2], ["attack", 2]];
 const f = (n) => path.join(HERO, n + ".png");
 const has = (n) => fs.existsSync(f(n));
 let heroScale = 0;
+const HCOL = Math.max(4, Math.min(255, CFG.heroColors || 64));
 function pickScale() {   // 所有晞亞的圖用同一個縮放：最高（最寬）的那張剛好塞進一格，換武器時她才不會忽大忽小
   let s = Infinity;
-  const names = fs.readdirSync(HERO).filter((n) => /\.png$/i.test(n) && !/_front_/.test(n));
+  const names = fs.readdirSync(HERO).filter((n) => /\.png$/i.test(n) && !/_front|hack_hud/.test(n));
   for (const n of names) { const b = bbox(load(path.join(HERO, n)).img); if (b) s = Math.min(s, (FEET - 2) / (b.y1 - b.y0 + 1), (FW - 4) / (b.x1 - b.x0 + 1)); }
   return s;
 }
 function frameOf(src, s, place) {   // 縮小、腳底貼第 78 行、腰腿置中；回傳這一格的圖和標記點
-  const sm = scale(src.img, s), bb = bbox(sm);
+  const sm = vivid(scale(src.img, s)), bb = bbox(sm);
   if (!bb) throw new Error(`${src.name} 整張是空的（去背把人也去掉了？）`);
   const low = bbox(sm, Math.round(bb.y1 - (bb.y1 - bb.y0) * 0.4)) || bb;
   const dx = place ? place.dx : Math.round(FW / 2 - (low.x0 + low.x1) / 2), dy = place ? place.dy : FEET - bb.y1;
@@ -208,21 +232,24 @@ function buildHero() {
   for (const [id, key] of Object.entries(SETS)) {
     if (!has(`${key}_idle1`)) continue;
     const srcs = {};
+    // 沒有攻擊圖（或攻擊圖跟待機圖是同一張）：攻擊那一列直接用待機圖，遊戲會自己做「起身、開火後座、蹲回」的動作
+    const auto = !has(`${key}_attack1`) || fs.readFileSync(f(`${key}_attack1`)).equals(fs.readFileSync(f(`${key}_idle1`)));
     for (const [a, n] of ANIMS) for (let i = 1; i <= n; i++) {
-      const nm = has(`${key}_${a}${i}`) ? `${key}_${a}${i}` : `${key}_${a}1`;
-      if (!has(nm)) throw new Error(`少了 ${nm}.png（每套至少要 ${key}_idle1 和 ${key}_attack1）`);
+      const b = a === "attack" && auto ? "idle" : a;
+      const nm = has(`${key}_${b}${i}`) ? `${key}_${b}${i}` : `${key}_${b}1`;
       srcs[`${a}${i}`] = { file: nm, ...load(f(nm)) };
     }
     const s = heroScale;
     const sheet = blank(FW * 2, FH * 2), front = blank(FW * 2, FH * 2);
     const def = { fw: FW, fh: FH, rows: {}, hand: {}, fore: {} };
+    if (auto) def.auto = true;
     let anyFront = false, anyFore = false;
     ANIMS.forEach(([a, n], row) => {
       def.rows[a] = [row, n, a === "idle" ? 2 : 10]; def.hand[a] = []; def.fore[a] = [];
       for (let i = 1; i <= n; i++) {
         const src = srcs[`${a}${i}`], fr = frameOf(src, s);
-        // 只有一張待機圖時，第二格往下沉 1 像素當呼吸
-        const sink = a === "idle" && i === 2 && src.file === `${key}_idle1` ? 1 : 0;
+        // 只有一張待機圖時，第二格往下沉 1 像素當呼吸（攻擊列借用待機圖時也一樣）
+        const sink = i === 2 && src.file === `${key}_idle1` && (a === "idle" || auto) ? 1 : 0;
         paste(sheet, fr.sm, (i - 1) * FW + fr.dx, row * FH + fr.dy + sink, [(i - 1) * FW, row * FH]);
         if (!fr.m.grip) throw new Error(`${src.file}.png 沒有洋紅色（#FF00FF）的握把標記點`);
         def.hand[a].push([fr.m.grip[0], fr.m.grip[1] + sink]);
@@ -239,28 +266,59 @@ function buildHero() {
     if (id === "2" && !anyFore) say("  注意：長槍類沒有綠色（#00FF00）的前手標記點，槍不會轉角度去對前手");
     if (!anyFore) delete def.fore; else for (const a in def.fore) def.fore[a] = def.fore[a].map((p, k) => p || def.hand[a][k]);
     fs.mkdirSync(OUT, { recursive: true });
-    writePng(path.join(OUT, `hero_${key}.png`), sheet, 16); def.file = `build/hero_${key}.png`;
-    if (anyFront) { writePng(path.join(OUT, `hero_${key}_front.png`), front, 16); def.front = { file: `build/hero_${key}_front.png` }; }
+    writePng(path.join(OUT, `hero_${key}.png`), sheet, HCOL); def.file = `build/hero_${key}.png`;
+    if (anyFront) { writePng(path.join(OUT, `hero_${key}_front.png`), front, HCOL); def.front = { file: `build/hero_${key}_front.png` }; }
     out[id] = def;
-    say(`  晞亞 ${{ "1": "手槍類", "2": "長槍類", "3": "近戰" }[id]}：好了`);
+    say(`  晞亞 ${{ "1": "手槍類", "2": "長槍類", "3": "近戰" }[id]}：好了${auto ? "（沒有攻擊圖，攻擊動作由程式做）" : ""}`);
   }
   const guards = ["guard1", "guard2", "guard3"].filter(has);
   if (guards.length) {
-    const sheet = blank(FW * guards.length, FH);
-    guards.forEach((g, i) => { const fr = frameOf({ ...load(f(g)), name: g }, heroScale); paste(sheet, fr.sm, i * FW + fr.dx, fr.dy, [i * FW, 0]); });
+    // 防禦圖（三套共用）：洋紅點 = 握武器的位置，綠點 = 武器要指的方向（槍口或刀尖那邊）。
+    // 有洋紅點的那張，遊戲會把當下裝的武器疊上去、轉到朝綠點；沒有綠點就維持待機時的角度；完全沒點就不畫武器
+    const sheet = blank(FW * guards.length, FH), front = blank(FW * guards.length, FH);
+    const hand = [], aim = [];
+    let anyFront = false;
+    guards.forEach((g, i) => {
+      const fr = frameOf({ ...load(f(g)), name: g }, heroScale);
+      paste(sheet, fr.sm, i * FW + fr.dx, fr.dy, [i * FW, 0]);
+      hand.push(fr.m.grip || null); aim.push(fr.m.grip && fr.m.fore ? fr.m.fore : null);
+      if (fr.m.fore && !fr.m.grip) say(`  注意：${g}.png 有綠點但沒有洋紅握把點，這張不會畫武器`);
+      if (has(g.replace("guard", "guard_front"))) {   // 蓋在武器上面的那一層（例如擋在武器前的手）
+        anyFront = true;
+        const fs2 = load(f(g.replace("guard", "guard_front"))), ff = frameOf(fs2, heroScale, { dx: fr.dx, dy: fr.dy });
+        paste(front, ff.sm, i * FW + fr.dx, fr.dy, [i * FW, 0]);
+      }
+    });
     fs.mkdirSync(OUT, { recursive: true });
-    writePng(path.join(OUT, "hero_guard.png"), sheet, 16);
+    writePng(path.join(OUT, "hero_guard.png"), sheet, HCOL);
     out.guard = { file: "build/hero_guard.png", fw: FW, fh: FH, n: guards.length };
-    say(`  晞亞 受傷擋格：${guards.length} 張`);
+    const armed = hand.filter(Boolean).length;
+    if (armed) { out.guard.hand = { hurt: hand }; out.guard.aim = aim; }
+    if (anyFront) { writePng(path.join(OUT, "hero_guard_front.png"), front, HCOL); out.guard.front = { file: "build/hero_guard_front.png" }; }
+    say(`  晞亞 受傷擋格：${guards.length} 張${armed ? `（${armed} 張會拿著當下的武器${aim.some(Boolean) ? "" : "，沒有綠點，武器維持待機角度"}）` : "（沒有洋紅點，不畫武器）"}`);
   }
   if (has("hack")) {
     const src = load(f("hack")), fr = frameOf(src, heroScale), sheet = blank(FW, FH);
     paste(sheet, fr.sm, fr.dx, fr.dy, [0, 0]);
     fs.mkdirSync(OUT, { recursive: true });
-    writePng(path.join(OUT, "hero_hack.png"), sheet, 16);
+    writePng(path.join(OUT, "hero_hack.png"), sheet, HCOL);
     out.hack = { file: "build/hero_hack.png", fw: FW, fh: FH, cast: fr.m.cast || [62, 14] };
     if (!fr.m.cast) say("  注意：hack.png 沒有藍色（#0000FF）的手掌標記點，用預設位置");
     say("  晞亞 駭客技能：好了");
+  }
+  // 駭客技能的 HUD 圖（選用）：hack_hud.png，或 hack_hud1.png、hack_hud2.png… 會輪流播。藍點（#0000FF）= 貼在手掌的那一點，沒有藍點就用左邊中間
+  const huds = has("hack_hud") ? ["hack_hud"] : ["hack_hud1", "hack_hud2", "hack_hud3", "hack_hud4"].filter(has);
+  if (huds.length) {
+    const tw = CFG.hudWidth || 32, srcs = huds.map((n) => load(f(n)));
+    const b0 = bbox(srcs[0].img), s = tw / (b0.x1 - b0.x0 + 1);
+    const fr = srcs.map((src) => ({ sm: scale(src.img, s), src })), hw = Math.max(...fr.map((x) => x.sm.w)), hh = Math.max(...fr.map((x) => x.sm.h));
+    const sheet = { w: hw * fr.length, h: hh, d: new Uint8ClampedArray(hw * fr.length * hh * 4) };
+    fr.forEach((x, i) => { for (let y = 0; y < x.sm.h; y++) for (let k = 0; k < x.sm.w; k++) { const o = (y * x.sm.w + k) * 4; if (x.sm.d[o + 3] >= 128) sheet.d.set(x.sm.d.subarray(o, o + 4), (y * sheet.w + i * hw + k) * 4); } });
+    const m = srcs[0].marks.cast;
+    fs.mkdirSync(OUT, { recursive: true });
+    writePng(path.join(OUT, "hero_hud.png"), sheet, 32);
+    out.hud = { file: "build/hero_hud.png", fw: hw, fh: hh, n: fr.length, anchor: m ? [Math.round(m[0] * s), Math.round(m[1] * s)] : [0, Math.round(hh / 2)] };
+    say(`  晞亞 駭客 HUD：${fr.length} 張${m ? "" : "（沒有藍點，貼在圖的左邊中間）"}`);
   }
   return out;
 }
@@ -274,18 +332,20 @@ function buildWeapons() {
     const key = fn.replace(/\.png$/i, "").toLowerCase(), src = load(path.join(WEAP, fn));
     const bb = bbox(src.img);
     if (!bb) { say(`  ${fn} 是空的，跳過`); continue; }
-    const tw = WSIZE[key] || 24, s = tw / (bb.x1 - bb.x0 + 1);
-    const sm = scale(src.img, s), b2 = bbox(sm), img = blank(b2.x1 - b2.x0 + 1, b2.y1 - b2.y0 + 1);
+    const tw = Math.round(((CFG.weaponSize || {})[key] || (WSIZE[key] || 24) * (CFG.weaponScale || 1.5))), s = tw / (bb.x1 - bb.x0 + 1);
+    const sm = vivid(scale(src.img, s)), b2 = bbox(sm), img = blank(b2.x1 - b2.x0 + 1, b2.y1 - b2.y0 + 1);
     paste(img, sm, -b2.x0, -b2.y0);
-    for (let i = 0; i < img.w * img.h; i++) { const o = i * 4, g = Math.round(img.d[o] * 0.3 + img.d[o + 1] * 0.59 + img.d[o + 2] * 0.11); img.d[o] = img.d[o + 1] = img.d[o + 2] = Math.min(255, 60 + g * 0.8); }   // 灰階（遊戲裡再依稀有度上色）
+    const full = CFG.weaponTint === "full";
+    if (full) for (let i = 0; i < img.w * img.h; i++) { const o = i * 4, g = Math.round(img.d[o] * 0.3 + img.d[o + 1] * 0.59 + img.d[o + 2] * 0.11); img.d[o] = img.d[o + 1] = img.d[o + 2] = Math.min(255, 60 + g * 0.8); }   // 灰階（遊戲裡再整把染成稀有度顏色）
     const pt = (k) => (src.marks[k] ? [Math.round(src.marks[k][0] * s - b2.x0), Math.round(src.marks[k][1] * s - b2.y0)] : null);
     const def = { file: `build/w_${key}.png`, grip: pt("grip") || [0, img.h - 1], muzzle: pt("muzzle") || [img.w - 1, 0] };
     if (pt("fore")) def.fore = pt("fore");
+    if (!full) def.color = true;   // 保留原色，遊戲裡描稀有度顏色的邊
     if (!src.marks.grip) say(`  注意：${fn} 沒有洋紅色握把標記點，用左下角`);
     fs.mkdirSync(OUT, { recursive: true });
-    writePng(path.join(OUT, `w_${key}.png`), img, 8);
+    writePng(path.join(OUT, `w_${key}.png`), img, full ? 8 : 32);
     out[key] = def;
-    if (!WSIZE[key]) say(`  ${fn}：不在武器清單裡的新外觀，先縮成寬 24 像素`);
+    if (!WSIZE[key] && !(CFG.weaponSize || {})[key]) say(`  ${fn}：不在武器清單裡的新外觀，先縮成寬 ${tw} 像素`);
   }
   if (Object.keys(out).length) say(`  武器：${Object.keys(out).join("、")}`);
   return out;
