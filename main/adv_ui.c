@@ -43,7 +43,7 @@ static const char *TAG = "adv";
 #define ROWS      3
 #define LABEL_W   (BOX_W - 2 * BOX_PAD - 2)
 #define PAGES     5
-#define ROWMAX    16
+#define ROWMAX    48   /* v34：線索頁要列出全部關鍵字（目前 41 個） */
 #define TOASTMAX  8
 #define NUMS      4
 #define TICK_MS   100
@@ -134,6 +134,7 @@ typedef struct {
     // 按鍵
     int64_t down_at[3];
     bool down[3], held_fired[3], ate[3];
+    bool leave;                // v34：「離開」列按下去：這一輪按鍵處理完就關掉冒險
     int64_t calm_until;        // 提示剛關掉：確認鍵先不做事（連按關提示時不會誤按到下面的列）
     // 演出
     int64_t flash_w, flash_v, flash_s;
@@ -164,6 +165,7 @@ static struct {
     bool art_need, art_released, art_done;
     int art_pct;               // -1 = 沒在下載
     char art_failed[12];
+    bool art_logged;           // v34：這次打開冒險已經記過「沒下載」的原因
     bool net_fail;
 } W;
 
@@ -458,6 +460,7 @@ static void toast_tick(int64_t now)
 }
 
 // ---------------- 動作 ----------------
+static void set_page(int pg);
 static void queue_act(const char *json)
 {
     xSemaphoreTake(s_mx, portMAX_DELAY);
@@ -468,6 +471,11 @@ static void queue_act(const char *json)
 static void do_act(const char *act, int row)
 {
     if (!act || !act[0] || !strcmp(act, "-")) return;
+    if (!strcmp(act, "<")) {   // v34「離開」：其他頁回冒險頁，冒險頁回對話
+        if (U->page) set_page(0);
+        else U->leave = true;
+        return;
+    }
     if (act[0] == '?') { toast_push(C_ACC, act + 1, NULL, 3500); return; }
     if (act[0] == '!') {   // 要按兩次：第一次先提醒
         int64_t now = esp_timer_get_time();
@@ -549,13 +557,24 @@ static void apply(char *txt)
                 char cur[12];
                 snprintf(cur, sizeof cur, "%08x", (unsigned)adv_art_crc());
                 uint32_t len = (uint32_t)atol(f[2]);
+                uint32_t capa = adv_art_capacity();
+                const char *why = NULL;
                 xSemaphoreTake(s_mx, portMAX_DELAY);
-                if (strcmp(cur, f[1]) && strcmp(W.art_failed, f[1]) && len > 16 && len <= adv_art_capacity() && W.art_pct < 0) {
+                if (!strcmp(cur, f[1])) why = NULL;   // 已經是這一份
+                else if (!strcmp(W.art_failed, f[1])) why = "failed earlier this time";
+                else if (len <= 16) why = "too small";
+                else if (len > capa) why = "bigger than the game partition";
+                else if (W.art_pct >= 0 || W.art_need) why = NULL;   // 正在下載
+                else {
                     snprintf(W.art_hash, sizeof W.art_hash, "%s", f[1]);
                     W.art_len = len;
                     W.art_need = true;
                 }
+                bool log = why && !W.art_logged;
+                if (log) W.art_logged = true;
                 xSemaphoreGive(s_mx);
+                // v34：沒下載的原因記一次（每次打開冒險最多一行），燒機記錄看得到
+                if (log) ESP_LOGW(TAG, "art pack %s not downloaded: %s (have %s, %u bytes, room %u)", f[1], why, cur, (unsigned)len, (unsigned)capa);
             }
             break;
         case 'b':
@@ -643,7 +662,7 @@ static void apply(char *txt)
             bool ok = U->sel >= 0 && U->row[0][U->sel].act && strcmp(U->row[0][U->sel].act, "-");
             if (!ok) {
                 U->sel = -1;
-                for (int i = 0; i < U->nrow[0]; i++) if (strcmp(U->row[0][i].act, "-")) { U->sel = i; break; }
+                for (int i = 0; i < U->nrow[0]; i++) if (strcmp(U->row[0][i].act, "-") && strcmp(U->row[0][i].act, "<")) { U->sel = i; break; }   // 不自動停在「離開」：連按確認關提示不會誤跳回對話
             }
         } else if (U->sel < 0 && U->nrow[U->page]) U->sel = 0;
     } else {
@@ -673,7 +692,7 @@ static void set_page(int pg)
     U->page = pg;
     U->top = 0;
     U->sel = -1;
-    for (int i = 0; i < U->nrow[pg]; i++) if (selectable(pg, i)) { U->sel = i; break; }
+    for (int i = 0; i < U->nrow[pg]; i++) if (selectable(pg, i) && (pg != 0 || strcmp(U->row[pg][i].act, "<"))) { U->sel = i; break; }
     U->confirm_row = -1;
 }
 static void close_locked(void);
@@ -703,6 +722,7 @@ static void keys_tick(int64_t now)
         if (U->cur.s) toast_done();
         else if (!U->ate[2]) set_page((U->page + 1) % PAGES);
     }
+    if (U->leave) { close_locked(); return; }   // 「離開」列：回對話（U 沒了：呼叫端要檢查）
     if (U->down[0] && !U->held_fired[0] && now - U->down_at[0] >= 2000000) {   // 按住上鍵 2 秒：回對話
         U->held_fired[0] = true;
         close_locked();   // U 沒了：呼叫端要檢查
@@ -1104,6 +1124,8 @@ bool adv_ui_open(void)
     W.nact = 0;
     W.art_need = W.art_released = W.art_done = false;
     W.art_pct = -1;
+    W.art_failed[0] = 0;   // v34：每次打開冒險都可以再試一次下載美術包（之前失敗會擋到重開機）
+    W.art_logged = false;
     xSemaphoreGive(s_mx);
     tick(U->timer);
     bsp_lvgl_unlock();

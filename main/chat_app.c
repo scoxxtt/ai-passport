@@ -47,7 +47,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.53"
+#define FW_VERSION        "0.0.54"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -1353,7 +1353,7 @@ void app_main(void)
     adv_art_init();                                    // 冒險美術包（快閃 game 分割區）
     adv_ui_init(adv_wake);
     chat_ui_set_affection(s_aff_score, s_aff_floor);   // 先記好，主畫面一建立就畫出愛心
-    chat_ui_set_story(settings_story());               // 劇情模式：黃線
+    chat_ui_set_story(settings_story());               // 劇情模式：粉紅線
     chat_relay_set_aff_cb(cb_aff_sync);                // 連上伺服器時拿最新的分數
     chat_ui_show_main();
     chat_ui_set_volume(s_volume);

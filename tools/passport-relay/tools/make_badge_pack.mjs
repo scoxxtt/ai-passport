@@ -104,10 +104,10 @@ export function buildBadgePack(j, artDir) {
   }
   // 駭客 hk：0 格寬 1 格高 2~3 手掌點 4 flip
   if (H.hack && load(H.hack)) add("hk", load(H.hack), [num(H.hack.fw, 80), num(H.hack.fh, 80), ...(H.hack.cast ? pt(H.hack.cast) : [62, 14]), H.hack.flip ? 1 : 0]);
-  // 駭客 HUD hu：0 格寬 1 格高 2 張數 3~4 錨點 5 dx 6 dy 7 skewX×100 8 skewY×100 9 tint
+  // 駭客 HUD hu：0 格寬 1 格高 2 張數 3~4 錨點 5 dx 6 dy 7 skewX×100 8 skewY×100 9 tint 10 左右翻（v34 預設翻）
   if (H.hud && load(H.hud)) {
     const U = H.hud, im = load(U);
-    add("hu", im, [num(U.fw, im.w), num(U.fh, im.h), num(U.n, 1), ...(U.anchor ? pt(U.anchor) : [0, num(U.fh, im.h) >> 1]), num(U.dx, 2), num(U.dy, 0), Math.round((+U.skewX || 0) * 100), Math.round((+U.skewY || 0) * 100), U.tint ? 1 : 0]);
+    add("hu", im, [num(U.fw, im.w), num(U.fh, im.h), num(U.n, 1), ...(U.anchor ? pt(U.anchor) : [0, num(U.fh, im.h) >> 1]), num(U.dx, 2), num(U.dy, 0), Math.round((+U.skewX || 0) * 100), Math.round((+U.skewY || 0) * 100), U.tint ? 1 : 0, U.flip === false ? 0 : 1]);
   }
   // 武器 w_<外觀>：0~1 握把 2~3 槍口 4~5 前手（NONE）6 angle 7~8 offset 9 保留原色(1)/整把染色(0)
   for (const [k, W] of Object.entries(j.weapon || {})) {
@@ -128,6 +128,8 @@ export function buildBadgePack(j, artDir) {
     const e = ey.map((p) => (p[0] <= 1 && p[1] <= 1 ? [Math.round(p[0] * 1000), Math.round(p[1] * 1000)] : [Math.round(p[0]), Math.round(p[1]) + 20000]));
     add("f_" + k, null, [...(F.offset ? pt(F.offset) : [0, 0]), +F.scale > 0 ? Math.round(+F.scale * 100) : 100, e.length, ...(e[0] || [NONE, NONE]), ...(e[1] || [NONE, NONE])]);
   }
+  // 場景背景 bg<區>（v34）：120×112，整張不透明
+  for (const [k, B] of Object.entries(j.bg || {})) { const im = load(B); if (im && /^\d$/.test(k)) add("bg" + k, im); }
   // 無人機 d_<外觀>
   for (const [k, D] of Object.entries(j.dronePic || {})) { const im = load(D); if (im) add("d_" + k, im); }
   // 全域設定 cfg：0 weaponAngle 1~2 weaponOffset 3 weaponBehind 4 無人機開(1)/關(0) 5~6 無人機位移

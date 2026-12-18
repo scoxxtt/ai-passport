@@ -8,7 +8,7 @@ import zlib from "node:zlib";
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const ART = path.join(here, "..", "web", "art");
 const HERO = path.join(ART, "hero"), WEAP = path.join(ART, "weapon"), OUT = path.join(ART, "build");
-const ENEMY = path.join(ART, "enemy"), DRONE = path.join(ART, "drone");
+const ENEMY = path.join(ART, "enemy"), DRONE = path.join(ART, "drone"), BG = path.join(ART, "bg");
 const FW = 80, FH = 80, FEET = 78;   // 一格 80×80，腳底在第 78 行
 const say = (s) => console.log(s);
 // art.json 裡跟打包有關的設定：weaponScale（武器整體放大倍數，預設 1）、weaponSize（單一武器的寬度，例如 { "pistol": 26 }）、
@@ -67,8 +67,19 @@ export function readPngBuf(b, file = "圖") {
 const crcT = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
 const crc = (buf) => { let c = -1; for (const v of buf) c = crcT[(c ^ v) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
 const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t, "ascii"), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
-function writePng(file, img, colors) {   // 減成最多 colors 色、第 0 色透明的調色盤 PNG
-  const { pal, idx } = quantize(img, colors);
+function exactPal(img, n) {   // 顏色本來就不超過 n-1 種（例如已經減過色的背景）：照原色，不再減一次
+  const pal = [[0, 0, 0]], map = new Map(), idx = new Uint8Array(img.w * img.h);
+  for (let i = 0; i < img.w * img.h; i++) {
+    if (!img.d[i * 4 + 3]) continue;
+    const k = (img.d[i * 4] << 16) | (img.d[i * 4 + 1] << 8) | img.d[i * 4 + 2];
+    let j = map.get(k);
+    if (j === undefined) { if (pal.length >= n) return null; j = pal.length; map.set(k, j); pal.push([img.d[i * 4], img.d[i * 4 + 1], img.d[i * 4 + 2]]); }
+    idx[i] = j;
+  }
+  return { pal, idx };
+}
+function writePng(file, img, colors, exact) {   // 減成最多 colors 色、第 0 色透明的調色盤 PNG
+  const { pal, idx } = (exact && exactPal(img, colors)) || quantize(img, colors);
   const hd = Buffer.alloc(13); hd.writeUInt32BE(img.w); hd.writeUInt32BE(img.h, 4); hd[8] = 8; hd[9] = 3;
   const raw = Buffer.alloc((img.w + 1) * img.h);
   for (let y = 0; y < img.h; y++) for (let x = 0; x < img.w; x++) raw[y * (img.w + 1) + 1 + x] = idx[y * img.w + x];
@@ -424,8 +435,34 @@ function buildDrones() {
   return out;
 }
 
+// v34：場景背景 web/art/bg/bg0.png ~ bg9.png（數字 = 區，跟 game.js 的 SCENES 同順序；第 11~20 關重複用、程式蓋暗紅）。
+// 不去背（整張不透明）；不是 120×112 的先照比例裁掉多的邊再縮；減成 bgColors 色（預設 64）
+function buildBgs() {
+  const out = {};
+  if (!fs.existsSync(BG)) return out;
+  const BW = 120, BH = 112, cols = Math.max(8, Math.min(255, CFG.bgColors || 64));
+  for (const fn of fs.readdirSync(BG).filter((n) => /^bg\d\.png$/i.test(n)).sort()) {
+    const n = fn.match(/\d/)[0];
+    let img = readPng(path.join(BG, fn));
+    for (let i = 0; i < img.w * img.h; i++) img.d[i * 4 + 3] = 255;
+    if (img.w !== BW || img.h !== BH) {
+      const k = Math.max(BW / img.w, BH / img.h), cw = Math.round(BW / k), ch = Math.round(BH / k), c = blank(cw, ch);
+      const x0 = (img.w - cw) >> 1, y0 = img.h - ch;   // 左右置中、留下面（地板）
+      for (let y = 0; y < ch; y++) c.d.set(img.d.subarray(((y + y0) * img.w + x0) * 4, ((y + y0) * img.w + x0 + cw) * 4), y * cw * 4);
+      img = scale(c, BW / cw);
+      const fix = blank(BW, BH); paste(fix, img, 0, 0); for (let i = 0; i < BW * BH; i++) fix.d[i * 4 + 3] = 255; img = fix;
+    }
+    fs.mkdirSync(OUT, { recursive: true });
+    writePng(path.join(OUT, `bg_${n}.png`), img, cols, true);
+    out[n] = { file: `build/bg_${n}.png` };
+  }
+  if (Object.keys(out).length) say(`  場景背景：${Object.keys(out).map((n) => "bg" + n).join("、")}`);
+  return out;
+}
+
 export function buildAuto() {
-  const auto = {}, hero = buildHero(), weapon = buildWeapons(), enemy = buildEnemies(), dronePic = buildDrones();
+  const auto = {}, hero = buildHero(), weapon = buildWeapons(), enemy = buildEnemies(), dronePic = buildDrones(), bg = buildBgs();
+  if (Object.keys(bg).length) auto.bg = bg;
   if (Object.keys(hero).length) auto.hero = hero;
   if (Object.keys(weapon).length) auto.weapon = weapon;
   if (Object.keys(enemy).length) auto.enemy = enemy;

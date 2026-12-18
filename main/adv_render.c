@@ -110,7 +110,7 @@ typedef struct {
     adv_world_t w;
     uint32_t rng;
     // 圖（從快閃找好的）
-    slot_t h[4], hf[4], hg, hgf, hk, hu, cfg, wpn[3], dpic;
+    slot_t h[4], hf[4], hg, hgf, hk, hu, cfg, wpn[3], dpic, bgp;   // bgp：這一區的場景背景圖（v34，bg0~bg9）
     const look_t *look[3];
     // 敵人
     slot_t e_img, e_fit;
@@ -357,6 +357,8 @@ static void load_art(void)
         if (C->h[i].has && !C->h[i].im.pix) C->h[i].has = false;
     }
     get(&C->hg, "hg"); get(&C->hgf, "hgf"); get(&C->hk, "hk"); get(&C->hu, "hu"); get(&C->cfg, "cfg");
+    snprintf(k, sizeof k, "bg%d", C->w.bg % 10); get(&C->bgp, k);
+    if (C->bgp.has && (!C->bgp.im.pix || C->bgp.im.w != ADV_SW || C->bgp.im.h != ADV_SH)) C->bgp.has = false;
     for (int i = 0; i < 3; i++) {
         C->look[i] = C->w.wl[i][0] ? find_look(C->w.wl[i]) : NULL;
         C->wpn[i].has = false;
@@ -581,10 +583,12 @@ static fx_t *fx_add(int k)
     for (int i = 0; i < NFX; i++) if (!C->fx[i].k) { memset(&C->fx[i], 0, sizeof(fx_t)); C->fx[i].k = (uint8_t)k; C->fx[i].cr = 1; return &C->fx[i]; }
     return NULL;
 }
+#define BG_FLOOR 10
 static void en_pt(int *x, int *y, int *cx, int *cy)
 {
     if (is_big()) { *x = 58; *y = 6; *cx = 88; *cy = 40; }
     else { *x = 76; *y = 36; *cx = 92; *cy = 52; }
+    if (C->bgp.has) { *y += BG_FLOOR; *cy += BG_FLOOR; }   // 有背景圖：敵人站低一點（背景的地板比較低，跟網頁一樣）
 }
 static void hit_enemy(float frac, bool crit)
 {
@@ -776,12 +780,12 @@ static void hack_hud(int x, int y)
         int fw = adv_meta(H, 0, H->w), fh = adv_meta(H, 1, H->h), n = adv_meta(H, 2, 1), f = (int)floorf(C->t * 8) % (n < 1 ? 1 : n);
         int anx = adv_meta(H, 3, 0), any = adv_meta(H, 4, fh >> 1), ddx = adv_meta(H, 5, 2), ddy = adv_meta(H, 6, 0);
         float skx = adv_meta(H, 7, 0) / 100.0f, sky = adv_meta(H, 8, 0) / 100.0f;
-        bool tint = adv_meta(H, 9, 0);
+        bool tint = adv_meta(H, 9, 0), flip = adv_meta(H, 10, 1);   /* v34：預設左右翻（斜面朝敵人），帶點透明 */
         float k = fminf(1, C->cast_t * 6);
-        int sw = (int)fmaxf(1, iround(fw * k)), a = (int)floorf(C->t * 30) % 9 ? 29 : 19;
+        int sw = (int)fmaxf(1, iround(fw * k)), a = (int)floorf(C->t * 30) % 9 ? 22 : 14;
         int X0 = x + ddx, Y0 = y + ddy;
         for (int yy = 0; yy < fh; yy++) for (int xx = 0; xx < sw; xx++) {
-            int sx = f * fw + xx;
+            int sx = f * fw + (flip ? fw - 1 - xx : xx);
             if (!opaque(H, sx, yy)) continue;
             uint8_t ix = H->pix[yy * H->w + sx];
             if (ix >= H->npal) continue;
@@ -1206,6 +1210,11 @@ static void neon(int x, int y, int w, int h, uint16_t c, float t, int k)
 }
 static void bg(float t)
 {
+    if (C->bgp.has) {   // v34：有場景背景圖就直接畫圖；第二座城（第 11 關起）蓋一層暗紅，跟網頁一樣
+        blit_all(&C->bgp.im, 0, 0, ADV_SW, ADV_SH, M_PAL, NULL, 0, 32);
+        if (C->w.city) fill(0, 0, ADV_SW, ADV_SH, HX(0x3A0018), 11);
+        return;
+    }
     const scpal_t *P = &SCPAL[C->w.city ? 1 : 0];
     brect(0, BT, W, 224, P->sky0, 32);
     const uint16_t G8 = HX(0x8A94A6);

@@ -11,6 +11,7 @@ idf_component_register(
          "../assets/fonts/app_font_tc16.c"
          "../assets/fonts/app_font_cubic12.c"
          "../assets/fonts/app_font_chakra13.c"
+         "../assets/fonts/app_font_cur.c"
          "../assets/avatar/avatar_img.c"
          "../assets/avatar/egg_img.c"
          "../assets/avatar/avatar_wink.c"

@@ -1379,7 +1379,7 @@ function wsSession(env, id, state = null) {
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
         // v28：記下工牌是不是開著開發者模式（冒險的測試加速只有開著時能用）；有變才寫
-        if (state && GDEV.get(id) !== !!turn.opts.dev) { GDEV.set(id, !!turn.opts.dev); state.storage.put("gdev", { on: !!turn.opts.dev, t: Date.now() }).catch(() => {}); }
+        if (state && GDEV.get(id) !== !!turn.opts.dev) { GDEV.set(id, !!turn.opts.dev); state.storage.put("gdev", { on: !!turn.opts.dev, t: Date.now() }).catch(() => {}); if (env.TALK_WHERE !== "off") gameCall(env, id, "/game/gdev", { on: !!turn.opts.dev }).catch(() => {}); }   // v34：冒險存檔那個物件也要知道
         // 劇情燒機測試開著（電腦叫的）、工牌又在開發者模式：這一題換成測試題，不動真的進度
         const test = state && turn.opts.dev ? await storyTestNext(state, id) : null;
         if (test) {
@@ -1423,7 +1423,8 @@ function wsSession(env, id, state = null) {
         let txt;
         if (env.GAME === "0") txt = "t\tr\t-\t冒險目前關閉";
         else {
-          const res = state ? await gameRoom(state.storage, path, req) : await gameCall(env, id, path, body || undefined);
+          // 跟網頁同一份存檔：放在工牌 ID 那個物件。對話房間就是它本身（TALK_WHERE=off）時直接讀自己的儲存，不然問那個物件
+          const res = state && env.TALK_WHERE === "off" ? await gameRoom(state.storage, path, req) : await gameCall(env, id, path, body || undefined);
           const j = await res.json();
           txt = j.s ? gameBadge(j.s, j.r || null, +m.since || 0, badgeArtTag()) : "t\tr\t-\t" + String(j.error || (j.r && j.r.msg) || "冒險讀取失敗").replace(/[\t\n]/g, " ");
         }

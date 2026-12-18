@@ -93,6 +93,7 @@ function fit() {
   cv.style.width = (W * S / dpr) + "px";
   cv.style.height = (H * S / dpr) + "px";
   $("bar").style.maxWidth = (W * S / dpr) + "px";
+  $("keys").style.width = (W * S / dpr) + "px";   // 五顆鍵不超出框的左右
   ctx.imageSmoothingEnabled = false;
 }
 window.addEventListener("resize", fit);
@@ -969,6 +970,18 @@ function bindKey(el, k) {
   el.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 bindKey($("kUp"), "up"); bindKey($("kOk"), "ok"); bindKey($("kDn"), "down");
+// 兩側兩顆＝工牌的「按住 2 秒」：左＝去冒險，右＝打開／關掉設定（標籤跟著變）
+function holdKey(id, fn) {
+  const el = $(id);
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.classList.add("down"); audioInit(); });
+  const up = (e) => { e.preventDefault(); if (!el.classList.contains("down")) return; el.classList.remove("down"); if (e.type === "pointerup") fn(); };
+  el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", up);
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+}
+holdKey("kHu", () => { if (menu) closeMenu(); interrupt(); if (rec) stopRec(false); location.href = "/web/game"; });
+holdKey("kHd", () => { if (menu) closeMenu(); else openMenu(); });
+setInterval(() => { const t = menu ? "離開" : "設定"; if ($("kHd").textContent !== t) $("kHd").textContent = t; }, 200);
 const KEYMAP = { ArrowUp: "up", ArrowDown: "down", " ": "ok" };
 document.addEventListener("keydown", (e) => {
   if (e.target === $("in") || e.target === $("pw")) return;

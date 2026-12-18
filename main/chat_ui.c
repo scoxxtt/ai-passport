@@ -24,6 +24,7 @@
 static const char *TAG = "chat_ui";
 
 LV_FONT_DECLARE(app_font_tc16);
+LV_FONT_DECLARE(app_font_cur);
 LV_FONT_DECLARE(app_font_cubic12);    // 俐方體 11 號（像素字，中文主字型）
 LV_FONT_DECLARE(app_font_chakra13);   // Chakra Petch（英數：狀態列、ID）
 LV_IMAGE_DECLARE(avatar_base);
@@ -55,7 +56,8 @@ extern const int avatar_glasses_count;
 // 好感度愛心（見 tools/avatar/make_hearts.py）
 LV_IMAGE_DECLARE(avatar_heart_lock);
 extern const lv_image_dsc_t *const avatar_heart_part[];   // [0] 空心 … [8] 整顆淡粉
-extern const lv_image_dsc_t *const avatar_heart_part_y[]; // 同上，黃色外框（劇情模式）
+extern const lv_image_dsc_t *const avatar_heart_part_y[]; // 同上，黃色外框（冒險）
+extern const lv_image_dsc_t *const avatar_heart_part_p[]; // 同上，粉紅外框（劇情模式）
 extern const int avatar_heart_w, avatar_heart_h;
 extern const int avatar_egg_head;                   // 隱藏表情的替身：用哪一張頭部圖（-1 = 沒有）
 extern const lv_image_dsc_t *const avatar_egg[];    // 隱藏表情：使用者放進 assets/easter_egg/ 的圖（整張）
@@ -106,7 +108,16 @@ static const theme_t THEMES[] = {
         .sel_bg = 0x46C2F0, .sel_ink = 0x0B0F14, .value = 0xF0A63A,
         .radius = 14, .cyber = false,
     },
+    {   // 賽博・劇情模式：粉紅（晞亞的髮色），跟網頁一樣
+        .bg = 0x05060A, .card = 0x0E1018, .ink = 0xE6F9FF, .dim = 0x4F6A75,
+        .idle = 0xEEAED8, .rec = 0xFF2A6D, .think = 0xEEAED8, .speak = 0xEEAED8,
+        .error = 0xFF2A6D, .offline = 0x4F6A75,
+        .title = 0xEEAED8, .accent = 0xEEAED8, .frame = 0xEEAED8,
+        .sel_bg = 0xEEAED8, .sel_ink = 0x05060A, .value = 0xEEAED8,
+        .radius = 0, .cyber = true,
+    },
 };
+#define TH_STORY 3   // 粉紅（劇情模式）；1 = 黃色（冒險），2 = 經典（設定裡的編號不變）
 static const theme_t *s_th = &THEMES[0];
 
 // v33 冒險畫面（adv_ui.c）：開著的時候人物、對話框、愛心藏起來，主題換成黃色
@@ -198,6 +209,7 @@ static lv_obj_t *hline(lv_obj_t *parent, int x, int y, int w, int h, uint32_t co
 
 static lv_font_t s_font;          // 像素中文字型；缺字時用思源黑體，再缺用 Montserrat（符號）
 static lv_font_t s_font_tc;       // 思源黑體（備援）
+static lv_font_t s_font_cur;      // ₳ 一個字（思源黑體缺字時用，再缺用 Montserrat）
 static lv_font_t s_font_en;       // 英數字型 + Montserrat 備援（Wi-Fi、電池等符號）
 static bool s_font_ready;
 static char s_device_id[24];
@@ -283,8 +295,10 @@ static int s_volume_pct = 70;
 static void fonts_init(void)
 {
     if (s_font_ready) return;
+    s_font_cur = app_font_cur;                     // v34：₳（Acronym幣）只有這個字型有
+    s_font_cur.fallback = &lv_font_montserrat_14;
     s_font_tc = app_font_tc16;
-    s_font_tc.fallback = &lv_font_montserrat_14;
+    s_font_tc.fallback = &s_font_cur;
     s_font = app_font_cubic12;
     s_font.fallback = &s_font_tc;
     s_font_en = app_font_chakra13;
@@ -473,7 +487,7 @@ static void refresh_hearts(void)
             int part = s_aff_score - lo;
             if (part < 0) part = 0;
             if (part > 10) part = 10;
-            src = (s_th == &THEMES[1] ? avatar_heart_part_y : avatar_heart_part)[(part * avatar_heart_h + 5) / 10];
+            src = (s_th == &THEMES[1] ? avatar_heart_part_y : s_th == &THEMES[TH_STORY] ? avatar_heart_part_p : avatar_heart_part)[(part * avatar_heart_h + 5) / 10];
         }
         lv_image_set_src(s_heart[i], src);
         lv_obj_remove_flag(s_heart[i], LV_OBJ_FLAG_HIDDEN);
@@ -482,7 +496,7 @@ static void refresh_hearts(void)
 
 void chat_ui_set_story(bool on)
 {
-    const theme_t *to = &THEMES[on ? 1 : 0];
+    const theme_t *to = &THEMES[on ? TH_STORY : 0];
     if (!bsp_lvgl_lock(500)) return;
     if (s_adv) {   // 冒險中：關掉冒險時再換
         if (s_adv_prev && s_adv_prev->cyber) s_adv_prev = to;

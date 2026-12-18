@@ -10,8 +10,9 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
 .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:12px;padding:12px 10px calc(12px + env(safe-area-inset-bottom))}
 #scr{display:block;background:var(--bg);image-rendering:pixelated;image-rendering:crisp-edges;touch-action:none;border:1px solid #1a2230;border-radius:6px}
 .keys{display:flex;gap:10px;user-select:none;-webkit-user-select:none}
-.key{width:72px;height:46px;background:var(--card);color:var(--c);border:1px solid var(--c);font:700 15px inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:none;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}
-.key.ok{width:110px}
+.key{flex:1 1 0;min-width:0;height:46px;background:var(--card);color:var(--c);border:1px solid var(--c);font:700 15px inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:none;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}
+.key.ok{flex:1.6 1 0}
+.key.hold{font-size:13px;white-space:nowrap}
 .key.down{background:var(--c);color:var(--bg)}
 .bar{display:flex;gap:8px;width:100%;height:44px;flex:none}
 .bar a{flex:1;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--c);border:1px solid var(--c);font-size:15px;text-decoration:none}
@@ -26,10 +27,12 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
 </style></head><body>
 <div class="wrap">
   <canvas id="scr" width="240" height="320"></canvas>
-  <div class="keys">
+  <div class="keys" id="keys">
+    <div class="key hold" id="kHu">對話</div>
     <div class="key" id="kUp">▲</div>
     <div class="key ok" id="kOk">確認</div>
     <div class="key" id="kDn">▼</div>
+    <div class="key hold" id="kHd">換頁</div>
   </div>
   <div class="bar" id="bar"><a href="/web">← 回到晞亞</a><a href="/web/game/save">備份存檔</a></div>
   <div class="hint">▲▼ 選擇、確認執行，按住 ▼ 換頁（也可以點名字標籤）<br>按住 ▲ 2 秒回到晞亞（點畫面上的選項也可以）</div>
@@ -90,6 +93,7 @@ function fit() {
   cv.style.width = (W * S / dpr) + "px";
   cv.style.height = (H * S / dpr) + "px";
   document.getElementById("bar").style.maxWidth = (W * S / dpr) + "px";
+  document.getElementById("keys").style.width = (W * S / dpr) + "px";   // 五顆鍵不超出框的左右
   ctx.imageSmoothingEnabled = false;
   const b = parseInt(localStorage.getItem("set_bri") || "3", 10);
   cv.style.filter = "brightness(" + (BRIGHT[b] || 100) / 100 + ")";
@@ -243,7 +247,9 @@ const PALS = [   // 每座城的怪物顏色（同一張圖換色）
 function say(t, c) { log.push({ t, c: c || th.ink }); if (log.length > 6) log.shift(); }
 const HERO_X = 2, HERO_Y = 46;                 // 小畫布座標（腳底在第 108 列）
 const EN = { x: 76, y: 36, cx: 92, cy: 52 }, EB = { x: 58, y: 6, cx: 88, cy: 40 };
-const en = () => (battle.boss || battle.elite ? EB : EN);   // BOSS 和精英小怪畫大一點，站的位置不同
+// v34：有場景背景圖時，敵人往下站一點（背景的地板比程式畫的低）；art.json 的 "bgFloor" 可改格數
+const bgPic = () => { const B = ART.bg, i = SV && SV.stage && SV.stage.scene ? SV.stage.scene.bg : -1; return B && B[i] && B[i].src ? aimg(B[i].src) : null; };
+const en = () => { const P = battle.boss || battle.elite ? EB : EN, d = bgPic() ? (ART.bgFloor == null ? 10 : +ART.bgFloor || 0) : 0; return d ? { x: P.x, y: P.y + d, cx: P.cx, cy: P.cy + d } : P; };   // BOSS 和精英小怪畫大一點，站的位置不同
 function newMob(walk) {
   const s = SV, b = battle;
   if (!s) return;
@@ -792,8 +798,12 @@ function hackHud(x, y, c, t) {
     const fw = H.fw || him.width, fh = H.fh || him.height, n = H.n || 1, f = Math.floor(t * 8) % n, an = H.anchor || [0, fh >> 1];
     const k = Math.min(1, c.t * 6), sw = Math.max(1, Math.round(fw * k)), src = H.tint ? tinted(H.src, col) || him : him;
     g.save(); g.translate(x + (H.dx != null ? H.dx : 2), y + (H.dy || 0)); g.transform(1, H.skewY || 0, H.skewX || 0, 1, 0, 0);
-    g.globalAlpha = Math.floor(t * 30) % 9 ? 0.92 : 0.6;
-    g.drawImage(src, f * fw, 0, sw, fh, -an[0], -an[1], sw, fh);
+    g.globalAlpha = Math.floor(t * 30) % 9 ? 0.7 : 0.45;   // v34：帶點透明，看得到後面的敵人
+    if (H.flip !== false) {   // v34：圖左右翻過來（斜面朝敵人）；art.json 的 hero.hud 寫 flip: false 就不翻
+      const cx = -an[0] + sw / 2;
+      g.translate(cx, 0); g.scale(-1, 1); g.translate(-cx, 0);
+      g.drawImage(src, f * fw + fw - sw, 0, sw, fh, -an[0], -an[1], sw, fh);
+    } else g.drawImage(src, f * fw, 0, sw, fh, -an[0], -an[1], sw, fh);
     g.restore();
     R(x - 1, y - 1, 3, 3, col);
     return;
@@ -1124,20 +1134,27 @@ function bg(scene, t) {
   const P = SCPAL[scene.city ? 1 : 0];
   rect(0, BT, W, BH, P.sky[0]);
   ctx.save(); ctx.beginPath(); ctx.rect(1, BT, W - 2, BH); ctx.clip();
-  (BGS[scene.bg] || BGS[0])(P, t);
-  platform(P);
+  // v34：web/art/bg/bg<區號>.png（120×112）有放就畫圖；第二座城（第 11 關起）同一張圖蓋一層暗紅（art.json 的 "bgTint" 改顏色，設 false 關掉）
+  const im = bgPic();
+  if (im) {
+    ctx.drawImage(im, 0, 0, im.width, im.height, 0, BT, W, BH);
+    const tn = ART.bgTint === false ? null : ART.bgTint || "#3A0018";
+    if (scene.city && tn) rect(0, BT, W, BH, tn, 0.35);
+  } else {
+    (BGS[scene.bg] || BGS[0])(P, t);
+    platform(P);
+  }
   ctx.restore();
 }
 
 // ============ 介面：跟對話頁同一個框（上面狀態列、中間戰鬥畫面、下面對話框＋進度格）============
 let SV = null, TEST = null;
-const PAGES = ["冒險", "戰力", "載具", "抽獎", "線索"];
+const PAGES = ["冒險", "戰力", "載具", "黑市", "線索"];
 const TAG = "晞亞811";   // 名牌跟對話頁一樣
 const KIND_PAGE = { veh: 2, boost: 2, loot: 1, equip: 1, key: 4, frag: 4, tut: 4 };
 const TOASTK = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1 };
 const KCOL = { veh: "#FCEE0A", loot: "#FF7AB6", boss: "#00F0FF", key: "#00FF9C", tut: "#00FF9C", region: "#9FE8FF", skill: "#9FE8FF", lose: "#FF2A6D", ready: "#FCEE0A" };
-const SELL = ["關", "N", "N、R", "SR 以下"];
-const STL = { atk: "攻擊", hp: "生命", def: "防禦", ddps: "無人機", aps: "攻速", crit: "爆擊", cdmg: "爆傷", ram: "RAM", regen: "回復", drop: "掉寶", cr: "信用點", xp: "經驗", shield: "護盾", aoe: "範圍", brk: "破甲", hack: "駭客", stun: "暈眩" };
+const STL = { atk: "攻擊", hp: "生命", def: "防禦", ddps: "無人機", aps: "攻速", crit: "爆擊", cdmg: "爆傷", ram: "RAM", regen: "回復", drop: "掉寶", cr: "₳加成", xp: "經驗", shield: "護盾", aoe: "範圍", brk: "破甲", hack: "駭客", stun: "暈眩" };
 let pg = 0, sel = 0, top0 = 0, busy = false;
 let insp = null;            // 戰力頁查看裝備：{ i, last }
 let gconf = null;           // 抽獎第二次確認：{ n, until }
@@ -1241,7 +1258,7 @@ function apply(s) {
   }
   if (fresh.length) lsSet("t", fresh[fresh.length - 1].t);
   if (s.rep && s.rep.ms > 5 * 60000) {
-    const r = s.rep, bits = [`打倒 ${fmt(r.kills)} 隻`, `信用點 +${fmt(r.cr)}`];
+    const r = s.rep, bits = [`打倒 ${fmt(r.kills)} 隻`, `${r.cr >= 0 ? "+" : ""}${fmt(r.cr)}₳`];
     if (r.lv) bits.push(`升了 ${r.lv} 級`);
     if (r.items) bits.push(`撿到 ${r.items} 件裝備`);
     if (r.frags) bits.push(`線索碎片 ${r.frags} 片`);
@@ -1258,71 +1275,61 @@ function apply(s) {
 // ---- 每一頁的內容（三行一屏，可以捲）----
 function curSkill() { const L = SV.skills.filter((k) => k.on && k.learned); return L.length ? L.sort((a, b) => b.lv - a.lv)[0] : null; }
 function rows() {
+  // v34：跟工牌同一套選單，只放選項（玩法說明之後另做一頁）；每一頁最底下都有「離開」
   const s = SV, R = [];
   if (!s) return [{ t: "連線中…", c: th.dim }];
+  const back = { t: "離開", c: th.ink, a: () => setPage(0) };
   if (pg === 0) {
     const st = s.stage;
     let act0 = null;
-    if (s.cleared) act0 = { t: `目前開放的 ${s.max} 關都打完了`, c: th.accent };
-    else if (s.ready && st.open) act0 = { t: `▶ 挑戰 BOSS「${st.n}」`, c: th.rec, a: bossGo, hot: 1 };
-    else if (s.ready) {
-      act0 = { t: `BOSS 上鎖：解開海龜湯〈${st.gateName}〉`, c: th.rec, a: () => pushToast(`到劇情模式問晞亞〈${st.gateName}〉這題，關鍵字和碎片在「線索」頁。${st.needAff > st.aff ? `這題要好感度 ${st.needAff}（現在 ${st.aff}）。` : ""}`, th.accent, 5000), hot: 1 };
-    }
+    if (s.cleared) act0 = { t: "已通關", c: th.accent };
+    else if (s.ready && st.open) act0 = { t: `挑戰 BOSS「${st.n}」`, c: th.rec, a: bossGo, hot: 1 };
+    else if (s.ready) act0 = { t: "BOSS線索未解禁", c: th.rec };
     const aff = s.ready && !st.open && st.needAff > st.aff;
     const need = 3 - (act0 ? 1 : 0) - (aff ? 1 : 0);
     const lines = recent.slice(-need);
     R.push(...lines.map((x) => ({ t: x.t, c: x.c, log: 1 })));
-    if (aff) R.push({ t: `這題要好感度 ${st.needAff}（現在 ${st.aff}）`, c: th.dim, log: 1 });
+    if (aff) R.push({ t: `好感度不足 ${st.aff}/${st.needAff}`, c: th.dim, log: 1 });
     if (act0) R.push(act0);
+    R.push({ t: "離開", c: th.ink, x: 1, a: () => { location.href = "/web"; } });   // x：不自動停在這列，要按▼才會選到
     return R;
   }
   if (pg === 1) {
     R.push({ t: `戰力 ${fmt(s.stats.cp)}　Lv.${s.lv}　DPS ${fmt(s.stats.dps)}`, c: th.accent });
-    R.push({ t: `信用點 ${fmt(s.cr)}`, c: th.ink });
-    R.push({ t: "查看裝備（九宮格）", a: () => { insp = { i: 0, last: performance.now() }; } });
-    R.push({ t: `自動賣出：${SELL[s.sell]}`, a: () => act({ a: "sellMode", m: (s.sell + 1) % 4 }) });
+    R.push({ t: `持有 ${fmt(s.cr)}₳`, c: th.ink });
+    R.push({ t: "裝備", a: () => { insp = { i: 0, last: performance.now() }; } });
+    R.push({ t: "自動賣裝", c: th.dim });
+    R.push(back);
     return R;
   }
   if (pg === 2) {
-    R.push({ t: `信用點 ${fmt(s.cr)}`, c: th.accent });
-    s.veh.list.forEach((v, i) => {
-      if (!i) return;
-      const st = i === s.veh.i ? "使用中" : i < s.veh.i ? "已擁有" : `${fmt(v.cost)} 信用點${v.scrap ? `、${fmt(v.scrap)} 零件` : ""}`;
-      R.push({ t: `${v.n.replace(/「.*」/, "")}「+${v.pct}%」${st}`, c: i === s.veh.i ? th.accent : i < s.veh.i ? th.ink : th.dim });
-    });
-    for (const b of s.boosts) {
-      const left = b.until > s.now ? `剩 ${ago(b.until - s.now)}` : `${fmt(b.price)} 信用點`;
-      R.push({ t: `${b.n}：${left}`, a: () => act({ a: "boost", k: b.k }) });
-    }
+    const V = s.veh, L = V.list, vc = L[V.i], vn = L[V.i + 1];
+    R.push({ t: `目前載具：${vc.m}${vc.pct ? `　+${vc.pct}%` : ""}`, c: th.accent });
+    if (vn) R.push({ t: V.can ? `下一台：${vn.m}` : `下一台：第 ${vn.at} 關後`, c: V.can ? th.ink : th.dim });
+    R.push(back);
     return R;
   }
   if (pg === 3) {
     const G = s.gacha;
-    if (G.one) {   // v32：一種錢，一鍵抽到錢用完（留下一台載具的錢）
-      const P = G.plan, armed = gconf && gconf.n === "all" && gconf.until > performance.now();
-      R.push({ t: `信用點 ${fmt(s.cr)}　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
-      R.push({ t: `一抽 ${fmt(P.cost)}，可抽 ${P.n} 次`, c: th.ink });
-      R.push({ t: P.n < 1 ? "錢還不夠抽" : armed ? `再按一次：全部抽（${P.n} 次）` : `全部抽（${P.n} 次）`, c: P.n < 1 ? th.dim : armed ? th.rec : th.ink, a: () => gachaGo("all") });
-      if (P.keep) R.push({ t: `先留 ${fmt(P.keep)} 買下一台載具`, c: th.dim });
-      R.push({ t: "比身上好的自動換上，其他直接賣掉", c: th.dim });
-      return R;
+    R.push({ t: `持有 ${fmt(s.cr)}₳　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
+    const TO = (G.tiers || []).filter((x) => x.open).slice(-(G.show || 3)).reverse();
+    for (const x of TO) {
+      const armed = gconf && gconf.n === x.i && gconf.until > performance.now(), nm = `抽 ${tierName(x.c)}₳`;
+      if (x.n < 1) { R.push({ t: nm, c: th.dim }); continue; }
+      R.push({ t: armed ? `再按一次：${nm}（${x.n} 次）` : `${nm}（${x.n} 次）`, c: armed ? th.rec : th.ink, a: () => gachaGo(x.i) });
     }
-    R.push({ t: `霓晶 ${fmt(s.sh)}　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
-    for (const n of [1, 10]) {
-      const cost = n === 10 ? G.cost10 : G.cost, armed = gconf && gconf.n === n && gconf.until > performance.now();
-      R.push({ t: armed ? `再按一次抽 ${n} 次（${cost} 霓晶）` : `抽 ${n} 次（${cost} 霓晶）`, c: armed ? th.rec : th.ink, a: () => gachaGo(n) });
-    }
+    R.push(back);
     return R;
   }
   const st = s.stage;
-  if (st.gate) R.push({ t: `這關的鑰匙：〈${st.gateName}〉${st.open ? "已解開" : "還沒解開"}`, c: st.open ? th.accent : th.rec });
-  else R.push({ t: st.tut ? "第 1 關是教學關，BOSS 不上鎖" : "這關的 BOSS 沒有上鎖", c: th.accent });
-  const ks = s.keys.slice().sort((a, b) => a.used - b.used);
-  for (const k of ks) R.push({ t: `關鍵字「${k.w}」〈${k.qn}〉${k.used ? " 用過" : ""}`, c: k.used ? th.dim : "#00FF9C" });
+  if (st.gate) R.push({ t: `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`, c: st.open ? th.accent : th.rec });
   for (const f of s.frags) R.push({ t: `碎片〈${f.qn}〉${f.n}/${f.need}`, c: th.ink });
-  if (!ks.length && !s.frags.length) R.push({ t: "打怪會掉線索碎片，集滿合成關鍵字", c: th.dim }, { t: "在劇情模式說出關鍵字，就算問中一條線索", c: th.dim });
+  (s.keyAll || []).forEach((k, i) => R.push({ t: k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`, c: k.w ? "#00FF9C" : th.dim }));
+  R.push(back);
   return R;
 }
+// 抽獎分級的名字：1k、10k、100k、1M、10M
+function tierName(c) { return c >= 1e6 ? c / 1e6 + "M" : c >= 1e3 ? c / 1e3 + "k" : String(c); }
 
 // ---- 動作 ----
 async function testAct(a) {
@@ -1330,29 +1337,19 @@ async function testAct(a) {
   const j = await act(a);
   if (j && j.s && oldOn !== TEST.on) { recent.length = 0; fx.length = 0; }
 }
-async function gachaGo(n) {
+async function gachaGo(t) {   // v34：黑市分級，一鍵抽到這一級抽不起為止，要按兩次
   const now = performance.now();
-  if (!(gconf && gconf.n === n && gconf.until > now)) { gconf = { n, until: now + 3000 }; return; }
+  if (!(gconf && gconf.n === t && gconf.until > now)) { gconf = { n: t, until: now + 3000 }; return; }
   gconf = null;
-  const j = await act({ a: "gacha", n }, true);
+  const j = await act({ a: "gacha", t }, true);
   if (!j || !j.r) return;
   if (!j.r.ok) { pushToast(j.r.msg, th.rec); return; }
-  if (n === "all") {   // 一鍵抽：只報結果，好的已經換上、其他賣掉了
-    const got = j.r.got || [], eq = got.filter((it) => it.where === "equip");
-    let mr = 0; for (const it of got) mr = Math.max(mr, it.r);
-    fx.push({ k: "gacha", t: 0, r: mr });
-    const best = eq.slice().sort((a, b) => b.r - a.r).slice(0, 2).map((it) => `${RAR[it.r]}「${it.n}」`);
-    pushToast(`抽了 ${got.length} 次，換上 ${eq.length} 件${best.length ? `：${best.join("、")}${eq.length > 2 ? " 等" : ""}` : ""}。其他賣回 ${fmt(j.r.back || 0)} 信用點`, RCOL[mr], 5000);
-    for (const it of eq) logLine(`扭蛋換上：${RAR[it.r]}「${it.n}」`, RCOL[it.r]);
-    return;
-  }
-  const got = j.r.got || [];
-  let mr = 0;
-  for (const it of got) mr = Math.max(mr, it.r);
+  const got = j.r.got || [], eq = got.filter((it) => it.where === "equip");
+  let mr = 0; for (const it of got) mr = Math.max(mr, it.r);
   fx.push({ k: "gacha", t: 0, r: mr });
-  const best = got.slice().sort((a, b) => b.r - a.r).slice(0, 3).map((it) => `${RAR[it.r]}「${it.n}」${it.where === "equip" ? "已裝上" : ""}`);
-  pushToast(`抽了 ${got.length} 次：${best.join("、")}${got.length > 3 ? " 等" : ""}`, RCOL[mr], 4500);
-  for (const it of got) logLine(`扭蛋：${RAR[it.r]}「${it.n}」`, RCOL[it.r]);
+  const best = eq.slice().sort((a, b) => b.r - a.r).slice(0, 2).map((it) => `${RAR[it.r]}「${it.n}」`);
+  pushToast(`抽了 ${got.length} 次，換上 ${eq.length} 件${best.length ? `：${best.join("、")}${eq.length > 2 ? " 等" : ""}` : ""}。其他賣回 ${fmt(j.r.back || 0)}₳`, RCOL[mr], 5000);
+  for (const it of eq) logLine(`黑市換上：${RAR[it.r]}「${it.n}」`, RCOL[it.r]);
 }
 async function bossGo() {
   if (battle.boss || busy) return;
@@ -1377,6 +1374,7 @@ function okPress() {
   const R = rows(), r = R[sel];
   if (r && r.a) r.a();
 }
+function autoSel(R) { const i = R.findIndex((r) => r.a && !r.x); return i; }   // 冒險頁：預設停在第一個動作，沒有就不選（-1）
 function selectable(R) { return pg === 0 ? R.map((r, i) => (r.a ? i : -1)).filter((i) => i >= 0) : R.map((r, i) => i); }
 function move(d) {
   const R = rows(), ok = selectable(R);
@@ -1387,7 +1385,7 @@ function move(d) {
 }
 function setPage(p) {
   pg = (p + PAGES.length) % PAGES.length; sel = 0; top0 = 0; insp = null; gconf = null;
-  if (pg === 0) { const ok = selectable(rows()); sel = ok.length ? ok[0] : 0; }
+  if (pg === 0) sel = autoSel(rows());
   markSeen();
 }
 function markSeen() {
@@ -1442,15 +1440,15 @@ function grid(t) {
 function cellLines(i) {
   const c = cells()[i];
   if (c.ic === "veh") {
-    const n = SV.veh.next;
-    return [`載具｜${c.veh.n}`, `掛機進度 +${c.veh.pct}%`, n ? `下一台：${n.n}（錢夠會自動換）` : "已經是最好的載具"];
+    const V = SV.veh, n = V.list[V.i + 1];
+    return [`載具｜${c.veh.m}`, `掛機進度 +${c.veh.pct}%`, n ? (V.can ? `下一台：${n.m}` : `下一台：第 ${n.at} 關後`) : "已經是最好的載具"];
   }
   if (c.ic === "hack") {
     const k = c.sk;
-    return k ? [`駭客程式｜${k.n} Lv.${k.slv}`, k.d, `冷卻 ${k.cd} 秒　RAM ${k.ram}`] : ["駭客程式｜還沒學會", "升級會自動學會、自動裝上", ""];
+    return k ? [`駭客程式｜${k.n} Lv.${k.slv}`, k.d, `冷卻 ${k.cd} 秒　RAM ${k.ram}`] : ["駭客程式｜還沒學會", "", ""];
   }
   const it = c.it;
-  if (!it) return [`${SLOT[c.ic]}｜還沒有裝備`, "打怪掉落、比較強會自動裝上", ""];
+  if (!it) return [`${SLOT[c.ic]}｜無`, "", ""];
   const st = Object.entries(it.st).map(([k, v]) => `${STL[k] || k} ${Math.abs(v) < 1 ? (v > 0 ? "+" : "") + Math.round(v * 100) + "%" : fmt(v)}`).join("　");
   return [`${SLOT[c.ic]}｜${it.n}`, `${RAR[it.r]}　關卡等級 ${it.ilv}${it.role ? "　" + it.role : ""}`, st];
 }
@@ -1554,7 +1552,11 @@ function drawBox(t) {
     const k = 1 - Math.max(0, toast.until - now) / toast.ms;
     rect(BOX_X + 2, BOX_Y + BOX_H - 3, Math.round((BOX_W - 4) * k), 1, toast.c, 0.6);
   } else if (insp && SV) {
-    cellLines(insp.i).forEach((s, i) => text(FONT.cubic, clip(s, LABEL_W), lx, BOX_Y + BOX_PAD + i * LINE_PX, i ? th.ink : th.accent));
+    if (insp.i >= 9) {   // 九宮格最後一站：離開（按確認回選單）
+      const y = BOX_Y + BOX_PAD;
+      rect(BOX_X + 4, y - 1, BOX_W - 8, LINE_PX, th.sel_bg);
+      text(FONT.cubic, "離開", lx, y, th.sel_ink);
+    } else cellLines(insp.i).forEach((s, i) => text(FONT.cubic, clip(s, LABEL_W), lx, BOX_Y + BOX_PAD + i * LINE_PX, i ? th.ink : th.accent));
   } else {
     const R = rows();
     if (sel >= R.length) sel = Math.max(0, R.length - 1);
@@ -1668,8 +1670,8 @@ function press(k) {
   if (anyKeyEatsToast()) return;
   if (insp) {
     insp.last = now;
-    if (k === "up") insp.i = (insp.i + 8) % 9;
-    else if (k === "dn") insp.i = (insp.i + 1) % 9;
+    if (k === "up") insp.i = (insp.i + 9) % 10;   // 第 10 站 = 離開
+    else if (k === "dn") insp.i = (insp.i + 1) % 10;
     else insp = null;
     return;
   }
@@ -1692,6 +1694,18 @@ function keyUp(k) {
   $(k === "up" ? "kUp" : k === "dn" ? "kDn" : "kOk").classList.remove("down");
   if (!h.fired) press(k);
 }
+// 兩側兩顆＝工牌的「按住」：左＝按住 ▲ 2 秒（回對話），右＝按住 ▼（換頁）
+function holdKey(id, fn) {
+  const el = $(id);
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.classList.add("down"); });
+  const up = (e) => { e.preventDefault(); if (!el.classList.contains("down")) return; el.classList.remove("down"); if (e.type === "pointerup") fn(); };
+  el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", up);
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+}
+holdKey("kHu", () => { if (anyKeyEatsToast()) return; if (insp) { insp = null; return; } location.href = "/web"; });
+holdKey("kHd", () => { if (!anyKeyEatsToast()) setPage(pg + 1); });
+setInterval(() => { const t = insp ? "返回" : "對話"; if ($("kHu").textContent !== t) $("kHu").textContent = t; }, 200);   // 九宮格開著時左鍵＝返回
 for (const [id, k] of [["kUp", "up"], ["kOk", "ok"], ["kDn", "dn"]]) {
   const el = $(id);
   el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.setPointerCapture && el.setPointerCapture(e.pointerId); keyDown(k); });
@@ -1774,7 +1788,7 @@ function frame(ts) {
   }
   toastTick(ts);
   step(dt);
-  if (pg !== 0 || !SV) {} else if (!rows()[sel] || !rows()[sel].a) { const ok = selectable(rows()); if (ok.length) sel = ok[0]; }
+  if (pg !== 0 || !SV) {} else if (sel >= 0 && (!rows()[sel] || !rows()[sel].a)) sel = autoSel(rows()); else if (sel < 0) sel = autoSel(rows());
   render(t);
   requestAnimationFrame(frame);
 }
