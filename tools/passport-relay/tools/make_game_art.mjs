@@ -9,10 +9,10 @@ const ART = path.join(here, "..", "web", "art");
 const OUT = path.join(here, "..", "src", "gameart.js");
 const man = path.join(ART, "art.json");
 // 先處理照固定檔名放的晞亞（web/art/hero/）和武器（web/art/weapon/）；art.json 有寫的同一項會蓋過自動的
-console.log("處理 web/art/hero 和 web/art/weapon …");
+console.log("處理 web/art/hero、weapon、enemy、drone …");
 let auto;
 try { auto = buildAuto(); } catch (e) { console.log("FAILED: " + e.message); console.log("圖沒有更新。照上面那行改好再跑一次。"); process.exit(1); }
-const user = fs.existsSync(man) ? JSON.parse(fs.readFileSync(man, "utf8")) : {};
+const user = fs.existsSync(man) ? JSON.parse(fs.readFileSync(man, "utf8").replace(/^\uFEFF/, "")) : {};
 const merge = (a, b) => { if (!b || typeof b !== "object" || Array.isArray(b)) return b === undefined ? a : b; const r = { ...(a && typeof a === "object" && !Array.isArray(a) ? a : {}) }; for (const [k, v] of Object.entries(b)) r[k] = merge(r[k], v); return r; };
 const j = merge(auto, user);
 if (!Object.keys(j).length) console.log("沒有任何圖：全部用程式畫的暫代圖");

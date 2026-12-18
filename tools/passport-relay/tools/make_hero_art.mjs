@@ -8,11 +8,12 @@ import zlib from "node:zlib";
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const ART = path.join(here, "..", "web", "art");
 const HERO = path.join(ART, "hero"), WEAP = path.join(ART, "weapon"), OUT = path.join(ART, "build");
+const ENEMY = path.join(ART, "enemy"), DRONE = path.join(ART, "drone");
 const FW = 80, FH = 80, FEET = 78;   // 一格 80×80，腳底在第 78 行
 const say = (s) => console.log(s);
 // art.json 裡跟打包有關的設定：weaponScale（武器整體放大倍數，預設 1）、weaponSize（單一武器的寬度，例如 { "pistol": 26 }）、
 // weaponTint（"full" = 整把染成稀有度顏色；預設保留原色、外面描稀有度顏色的邊）、hudWidth（駭客 HUD 圖的寬度，預設 32）、heroColors（晞亞的圖最多幾色，預設 64）
-const CFG = (() => { try { const f = path.join(ART, "art.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {}; } catch (e) { return {}; } })();
+const CFG = (() => { try { const f = path.join(ART, "art.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, "")) : {}; } catch (e) { return {}; } })();
 
 // ---------- PNG 讀寫 ----------
 function readPng(file) {
@@ -196,11 +197,11 @@ function paste(dst, src, dx, dy, clip) {   // clip = [x0, y0]：只貼進從那�
   }
 }
 const CACHE = {};
-function load(file) {
+function load(file, noMarks) {   // noMarks：敵人、無人機的圖沒有標記點，霓虹的洋紅、綠色要原樣留著
   if (CACHE[file]) return CACHE[file];
   const img = readPng(file), name = path.basename(file);
   removeBackground(img);
-  const marks = takeMarks(img, name);
+  const marks = noMarks ? {} : takeMarks(img, name);
   return (CACHE[file] = { img, marks, name });
 }
 
@@ -351,10 +352,83 @@ function buildWeapons() {
   return out;
 }
 
+// ---------- 敵人、無人機 ----------
+// 敵人：web/art/enemy/<代號>.png，面向畫面左邊（朝晞亞）。大小照原圖比例，整組一個倍率，規則見 buildEnemies；
+// 想讓某個區換一張：<代號>_<區號 0~9>.png（例如 punk_3.png = 義體診所街的混混）。art.json 的 enemySize 可以改單一隻的高度，例如 { "mech": 70 }
+// 無人機：web/art/drone/<bee|shield|turret>.png，側面、朝右，縮成寬 16 格（art.json 的 droneSize 可改）
+const MOBS = ["punk", "dog", "drone", "bot", "skater", "vendor", "psycho", "agent", "rat", "eel", "diver", "mutant", "crow", "ninja", "spark", "sentry", "crawler", "jelly", "spore", "hound", "crystal", "halo", "cube", "monolith"], BOSSK = ["cleaner", "brute", "surgeon", "crab", "volt", "guard", "captain", "mirror", "mech"];
+function buildPics(dir, prefix, sizeOf, byWidth, colors, maxW) {
+  const out = {};
+  if (!fs.existsSync(dir)) return out;
+  for (const fn of fs.readdirSync(dir).filter((n) => /\.png$/i.test(n)).sort()) {
+    const key = fn.replace(/\.png$/i, "").toLowerCase(), t = sizeOf(key);
+    if (!t) continue;
+    const src = load(path.join(dir, fn), true), bb = bbox(src.img);
+    if (!bb) { say(`  ${fn} 是空的，跳過`); continue; }
+    // t 是數字 = 縮成這個高（或寬）；t 是 { s } = 照原圖大小乘上 s（同一張生圖裡的大小比例會留著），maxH 是太高時的上限
+    let s = typeof t === "object" ? t.s : t / (byWidth ? bb.x1 - bb.x0 + 1 : bb.y1 - bb.y0 + 1);
+    if (typeof t === "object" && t.maxH) s = Math.min(s, t.maxH / (bb.y1 - bb.y0 + 1));
+    if (maxW) s = Math.min(s, maxW(key) / (bb.x1 - bb.x0 + 1)); // 太寬的（狗、螃蟹）改用寬度縮，免得蓋到晞亞
+    const sm = vivid(scale(src.img, s)), b2 = bbox(sm), img = blank(b2.x1 - b2.x0 + 1, b2.y1 - b2.y0 + 1);
+    paste(img, sm, -b2.x0, -b2.y0);
+    fs.mkdirSync(OUT, { recursive: true });
+    writePng(path.join(OUT, `${prefix}_${key}.png`), img, colors);
+    out[key] = { file: `build/${prefix}_${key}.png` };
+  }
+  return out;
+}
+function buildEnemies() {
+  // 大小規則：圖多大就畫多大。同一種（小怪／精英／BOSS）全部乘同一個倍率，所以生圖裡誰大誰小、每隻的長寬比例都照原樣。
+  //   小怪 = 原圖 × enemyScale（預設 0.5）
+  //   精英 = 小怪大小 × eliteScale（預設 1.25）；有 <代號>_elite.png 就用那張，沒有就把小怪圖放大
+  //   BOSS = 原圖 × enemyScale × bossScale（預設 1.2），而且站得比小怪前面一點（往下 20 格）
+  // 某一隻放大後會碰到上面的名條或太寬，整組的倍率一起降，不會只縮那一隻；會印出是誰卡住的。
+  // art.json 的 enemySize 寫了某一隻，那一隻就改用固定高度（不算進整組）。單隻微調用網頁的【拖移調整】。
+  const ES = CFG.enemySize || {}, num = (v, d) => (+v > 0 ? +v : d);
+  const base = num(CFG.enemyScale, 0.5), eS = num(CFG.eliteScale, 1.25), bS = num(CFG.bossScale, 1.2);
+  const kOf = (key) => key.split("_")[0], isBoss = (key) => BOSSK.includes(kOf(key)), isMob = (key) => MOBS.includes(kOf(key));
+  const files = fs.existsSync(ENEMY) ? fs.readdirSync(ENEMY).filter((n) => /\.png$/i.test(n)) : [];
+  const keyOf = (n) => n.replace(/\.png$/i, "").toLowerCase(), keys = files.map(keyOf);
+  const dim = {};
+  for (const n of files) { const bb = bbox(load(path.join(ENEMY, n), true).img); if (bb) dim[keyOf(n)] = [bb.x1 - bb.x0 + 1, bb.y1 - bb.y0 + 1]; }
+  // 整組倍率：想要的倍率，跟「最高／最寬那隻剛好塞得下」的倍率，取小的
+  const tier = (want, list, maxH, maxW, name) => {
+    let s = want, who = "";
+    for (const k of list) { if (ES[k] || ES[kOf(k)] || !dim[k]) continue; const f = Math.min(maxH / dim[k][1], maxW / dim[k][0]); if (f < s) { s = f; who = k; } }
+    if (who) say(`  ${name}整組倍率被 ${who.replace("_elite", "（精英）")} 卡住：只能放到 ${(s / base).toFixed(2)} 倍（想要 ${(want / base).toFixed(2)} 倍），不然會碰到上面名條或太寬`);
+    return s;
+  };
+  const mobKeys = keys.filter((k) => isMob(k) && !/_elite/.test(k)), eliteKeys = keys.filter((k) => isMob(k) && /_elite/.test(k)), bossKeys = keys.filter(isBoss);
+  const sM = tier(base, mobKeys, 46, 56, "小怪");
+  const sE = tier(sM * eS, eliteKeys.concat(mobKeys.filter((k) => !keys.includes(k.replace(/^([a-z]+)/, "$1_elite")))), 52, 72, "精英");
+  const sB = tier(base * bS, bossKeys, 72, 92, "BOSS");
+  const fixed = (key, mul) => { const v = ES[key] || ES[kOf(key)]; return v ? Math.round(v * mul) : 0; };
+  const out = buildPics(ENEMY, "e", (key) => (/_elite/.test(key) ? 0 : fixed(key, 1) || { s: isBoss(key) ? sB : sM }), false, 48);
+  // 精英專用圖：punk_elite.png、punk_elite_3.png → 遊戲裡叫 punk_big、punk_big_3
+  for (const [k, v] of Object.entries(buildPics(ENEMY, "ee", (key) => (/_elite/.test(key) && isMob(key) ? fixed(key.replace("_elite", ""), eS) || { s: sE } : 0), false, 48))) out[k.replace("_elite", "_big")] = v;
+  // 沒有精英圖的小怪：把小怪圖放大一張備用
+  for (const [k, v] of Object.entries(buildPics(ENEMY, "eb", (key) => (isMob(key) && !/_elite/.test(key) && !keys.includes(key.replace(/^([a-z]+)/, "$1_elite")) ? fixed(key, eS) || { s: sE } : 0), false, 48))) {
+    const bk = k.replace(/^([a-z]+)/, "$1_big");
+    if (!out[bk]) out[bk] = v;
+  }
+  const ks = Object.keys(out).filter((k) => !/_big/.test(k));
+  if (ks.length) say(`  敵人：${ks.join("、")}（小怪 ×${sM.toFixed(3)}、精英 ×${sE.toFixed(3)}、BOSS ×${sB.toFixed(3)}）`);
+  if (eliteKeys.length) say(`  精英專用圖：${eliteKeys.map((k) => k.replace("_elite", "")).join("、")}`);
+  for (const k of ks) { const b = kOf(k); if (!MOBS.includes(b) && !BOSSK.includes(b)) say(`  注意：${k}.png 不是敵人代號（小怪 ${MOBS.join(" ")}；BOSS ${BOSSK.join(" ")}），不會用到`); }
+  return out;
+}
+function buildDrones() {
+  const out = buildPics(DRONE, "d", () => CFG.droneSize || 16, true, 24);
+  if (Object.keys(out).length) say(`  無人機：${Object.keys(out).join("、")}`);
+  return out;
+}
+
 export function buildAuto() {
-  const auto = {}, hero = buildHero(), weapon = buildWeapons();
+  const auto = {}, hero = buildHero(), weapon = buildWeapons(), enemy = buildEnemies(), dronePic = buildDrones();
   if (Object.keys(hero).length) auto.hero = hero;
   if (Object.keys(weapon).length) auto.weapon = weapon;
+  if (Object.keys(enemy).length) auto.enemy = enemy;
+  if (Object.keys(dronePic).length) auto.dronePic = dronePic;
   return auto;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"))) {

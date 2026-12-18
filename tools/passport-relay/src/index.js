@@ -68,7 +68,7 @@ const GDEV = new Map();   // v28：每台工牌上次看到的開發者模式（
 import GAME_HTML from "../web/game.html";
 import { GAME_ART } from "./gameart.js";
 
-const VERSION = "v31";
+const VERSION = "v32";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 

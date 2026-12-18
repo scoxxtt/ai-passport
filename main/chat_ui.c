@@ -218,6 +218,9 @@ static lv_obj_t *s_mouth;
 static lv_obj_t *s_mood_eyes;      // 回答時的表情：眼睛那塊、嘴巴那塊（疊在基本圖上）
 static lv_obj_t *s_mood_mouth;
 static int s_mood;                 // 0 = 平常，1～4 = avatar_mood_*[mood - 1]
+#define MOOD_IDLE_TICKS 50         // 念完回答約 3 秒後（60ms × 50）表情回到平常
+static bool s_mood_spoke;          // 這個表情已經開口念過
+static int s_mood_idle;
 #define HEARTS 10
 #define HEART_Y 306                // 愛心在螢幕最底部（對話框下緣的留白裡）
 static lv_obj_t *s_heart[HEARTS];
@@ -478,6 +481,8 @@ void chat_ui_set_mood(int mood)
 {
     if (!bsp_lvgl_lock(500)) return;
     s_mood = mood > 0 && mood <= avatar_mood_count ? mood : 0;
+    s_mood_spoke = false;
+    s_mood_idle = 0;
     apply_mood();
     bsp_lvgl_unlock();
 }
@@ -780,6 +785,20 @@ static void face_tick(lv_timer_t *t)
         if (hide != lv_obj_has_flag(s_mouth, LV_OBJ_FLAG_HIDDEN)) {
             if (hide) lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
             else lv_obj_remove_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+        }
+        // 張嘴時把表情的嘴藏起來，免得微笑的嘴角線留在一般的嘴後面（殘影）
+        if (s_mood_mouth && hide == lv_obj_has_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN)) {
+            if (hide) lv_obj_remove_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(s_mood_mouth, LV_OBJ_FLAG_HIDDEN);
+        }
+        // 念完幾秒後表情回到平常
+        if (s_state == CHAT_UI_SPEAKING) { s_mood_spoke = true; s_mood_idle = 0; }
+        else if (s_mood_spoke && s_type_done && ++s_mood_idle >= MOOD_IDLE_TICKS) {
+            s_mood = 0;
+            s_mood_spoke = false;
+            s_mood_idle = 0;
+            apply_mood();
+            return;
         }
         if (!lv_obj_has_flag(s_eyes, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_eyes, LV_OBJ_FLAG_HIDDEN);
     }

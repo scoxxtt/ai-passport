@@ -45,7 +45,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.51"
+#define FW_VERSION        "0.0.52"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -603,8 +603,11 @@ static void do_setup(void)
 }
 
 // ---- 設定選單 ----
-// 前 SET_COUNT 列是設定值，後面三列是動作
-enum { MENU_WIFI = SET_COUNT, MENU_AFF, MENU_INFO, MENU_EXIT, MENU_ROWS };
+// 前 MENU_NSET 列是設定值（照 MENU_SET 的順序），後面是動作
+// 對話模式、聲音、音調不再顯示，NVS 裡的值照舊保留
+static const chat_setting_t MENU_SET[] = { SET_STORY, SET_SPEAK, SET_BRIGHT, SET_SCREEN, SET_SLEEP, SET_SPEED, SET_DEV };
+#define MENU_NSET ((int)(sizeof(MENU_SET) / sizeof(MENU_SET[0])))
+enum { MENU_SCROFF = MENU_NSET, MENU_WIFI, MENU_AFF, MENU_INFO, MENU_EXIT, MENU_ROWS };
 static int s_aff_confirm;            // 重設好感度：0 = 沒在問，1 = 第一次確認，2 = 第二次確認
 static int64_t s_aff_confirm_us;
 static int s_menu_sel;
@@ -618,10 +621,12 @@ static void menu_draw(void)
     const char *names[MENU_ROWS];
     const char *values[MENU_ROWS];
     static char info[24];
-    for (int i = 0; i < SET_COUNT; i++) {
-        names[i] = settings_name((chat_setting_t)i);
-        values[i] = settings_value((chat_setting_t)i);
+    for (int i = 0; i < MENU_NSET; i++) {
+        names[i] = settings_name(MENU_SET[i]);
+        values[i] = settings_value(MENU_SET[i]);
     }
+    names[MENU_SCROFF] = "關螢幕";
+    values[MENU_SCROFF] = "";
     names[MENU_WIFI] = "新增 Wi-Fi";
     values[MENU_WIFI] = "";
     names[MENU_AFF] = "重設好感度";
@@ -691,14 +696,20 @@ static void menu_event(app_event_t e)
     } else if (e == EV_MENU_DOWN) {
         s_menu_sel = (s_menu_sel + 1) % MENU_ROWS;
     } else if (e == EV_MENU_OK) {
-        if (s_menu_sel < SET_COUNT) {
-            settings_next((chat_setting_t)s_menu_sel);
-            if (s_menu_sel == SET_BRIGHT) screen_set(SCR_ON);   // 亮度馬上看得到
-            if (s_menu_sel == SET_STORY) {   // 劇情模式：馬上換顏色，下一句話告訴伺服器
+        if (s_menu_sel < MENU_NSET) {
+            chat_setting_t st = MENU_SET[s_menu_sel];
+            settings_next(st);
+            if (st == SET_BRIGHT) screen_set(SCR_ON);   // 亮度馬上看得到
+            if (st == SET_STORY) {   // 劇情模式：馬上換顏色，下一句話告訴伺服器
                 s_story_pending = true;
                 aff_save();
                 chat_ui_set_story(settings_story());
             }
+        } else if (s_menu_sel == MENU_SCROFF) {   // 關螢幕：收起選單後關掉，按任意鍵叫醒
+            menu_close();
+            screen_set(SCR_OFF);
+            s_manual_off = true;
+            return;
         } else if (s_menu_sel == MENU_WIFI) {
             s_menu_open = false;
             settings_save();

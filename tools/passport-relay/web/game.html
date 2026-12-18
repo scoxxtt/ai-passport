@@ -18,6 +18,9 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
 .hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.5}
 .dev{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;color:#FF7AB6;font-size:13px}
 .dev[hidden]{display:none}
+.dev.edit{flex-direction:column;gap:6px;width:100%;max-width:340px}
+.dev.edit div{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+.dev textarea{width:100%;font:11px monospace;background:#000;color:#9fe;border:1px solid #FF7AB6}
 .dev button{background:var(--card);color:#FF7AB6;border:1px solid #FF7AB6;padding:6px 12px;font:inherit;cursor:pointer}
 #load{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:var(--c);background:#000}
 </style></head><body>
@@ -30,7 +33,13 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
   </div>
   <div class="bar" id="bar"><a href="/web">← 回到晞亞</a><a href="/web/game/save">備份存檔</a></div>
   <div class="hint">▲▼ 選擇、確認執行，按住 ▼ 換頁（也可以點名字標籤）<br>按住 ▲ 2 秒回到晞亞（點畫面上的選項也可以）</div>
-  <div class="dev" id="dev" hidden><span id="devTag"></span><button type="button" id="devSpeed"></button><button type="button" id="devSkip"></button></div>
+  <div class="dev" id="dev" hidden><span id="devTag"></span><button type="button" id="devSpeed"></button><button type="button" id="devSkip"></button><button type="button" id="devLook"></button><button type="button" id="devRare"></button><button type="button" id="devEdit"></button></div>
+  <div class="dev edit" id="edit" hidden>
+    <div id="edInfo"></div>
+    <div><button type="button" id="edTgt"></button><button type="button" id="edAm">角度 −5</button><button type="button" id="edAp">角度 +5</button><button type="button" id="edEye" hidden>點眼睛</button></div>
+    <div><button type="button" id="edCopy">複製套用指令</button><button type="button" id="edClr">清除調整</button></div>
+    <textarea id="edOut" readonly rows="5" hidden></textarea>
+  </div>
 </div>
 <div id="load">讀取中…</div>
 <script>
@@ -234,15 +243,21 @@ const PALS = [   // 每座城的怪物顏色（同一張圖換色）
 function say(t, c) { log.push({ t, c: c || th.ink }); if (log.length > 6) log.shift(); }
 const HERO_X = 2, HERO_Y = 46;                 // 小畫布座標（腳底在第 108 列）
 const EN = { x: 76, y: 36, cx: 92, cy: 52 }, EB = { x: 58, y: 6, cx: 88, cy: 40 };
-const en = () => (battle.boss ? EB : EN);
+const en = () => (battle.boss || battle.elite ? EB : EN);   // BOSS 和精英小怪畫大一點，站的位置不同
 function newMob(walk) {
   const s = SV, b = battle;
   if (!s) return;
   const mobs = s.stage.scene.mobs || [[s.mob.k, s.mob.n]];
   const m = mobs[Math.floor(Math.random() * mobs.length)];
-  b.kind = m[0]; b.name = m[1]; b.pal = s.mob.pal;
+  // 感染變異體：偶爾出現，套該區感染特效＋換色，血比較多（掉寶照伺服器算）
+  // 精英小怪：刷怪時偶爾出現，用精英圖（沒有的話放大＋換色），血 3 倍
+  b.elite = Math.random() < (s.eliteMob != null ? s.eliteMob : 0.03);
+  b.inf = !b.elite && Math.random() < (s.infect != null ? s.infect : 0.04);
+  b.kind = m[0]; b.name = (b.inf ? "感染的" : b.elite ? "精英" : "") + m[1]; b.pal = s.mob.pal; b.rc = m[2] ? 1 : 0;
   b.hp = 1; b.dead = 0; b.enemyHurt = 0; b.show = 0; b.walk = walk;
-  if (Math.random() < 0.3) say(`${b.name}擋住了去路！`);
+  if (b.inf) say(`被感染的${m[1]}出現了！`, "#FF7AB6");
+  else if (b.elite) say(`精英${m[1]}出現了！`, "#FCEE0A");
+  else if (Math.random() < 0.3) say(`${b.name}擋住了去路！`);
 }
 // 武器外觀表（資料表）：一種外觀一張灰階圖，稀有度只換顏色。b：用哪一套身體（1 手槍類、2 長槍類、3 近戰）；fx：攻擊特效
 const LOOKS = {
@@ -266,9 +281,15 @@ const LOOKS = {
   hydraulic: { n: "強化臂" }, mantis: { n: "刀臂" }, quickdraw: { n: "快拔臂" }, armpod: { n: "飛彈艙" },
   bee: { n: "蜂型" }, shield: { n: "盾型" }, turret: { n: "炮台" },
 };
+// 開發者模式的「看武器外觀」：只換畫面上拿的武器，不動存檔、不影響數值，重新整理就回到身上的裝備
+const PV_KEYS = Object.keys(LOOKS).filter((k) => LOOKS[k].b);
+let PV = null, PV_R = 3;
 function weapon() {
   const one = (it, def) => (it ? { w: it.w || def, r: it.r, L: LOOKS[it.w] && LOOKS[it.w].b ? LOOKS[it.w] : LOOKS[def] } : null);
-  return SV ? { gun: one(SV.eq.gun, "pistol"), blade: one(SV.eq.blade, "knife"), drone: one(SV.eq.drone, "bee") } : {};
+  if (!SV) return {};
+  const drone = one(SV.eq.drone, "bee");
+  if (PV) { const it = { w: PV, r: PV_R, L: LOOKS[PV] }; return LOOKS[PV].b === 3 ? { gun: null, blade: it, drone } : { gun: it, blade: null, drone }; }
+  return { gun: one(SV.eq.gun, "pistol"), blade: one(SV.eq.blade, "knife"), drone };
 }
 // ---- 美術檔（有就用，沒有就用程式畫的暫代圖）：/web/game/art.json，格式見企劃書第 8 節 ----
 let ART = {};
@@ -284,6 +305,163 @@ function tinted(src, col) {
   const x = c.getContext("2d"); x.drawImage(im, 0, 0); x.globalCompositeOperation = "multiply"; x.fillStyle = col; x.fillRect(0, 0, c.width, c.height);
   x.globalCompositeOperation = "destination-in"; x.drawImage(im, 0, 0);
   return (TINT[k] = c);
+}
+// 剪影：整張圖塗成同一個顏色（給 RGB 錯位、BOSS 光暈用；工牌上就是把調色盤全部換成一色）
+const SIL = {};
+function sil(src, col) {
+  const k = src + "|" + col;
+  if (SIL[k]) return SIL[k];
+  const im = aimg(src);
+  if (!im) return null;
+  const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+  const x = c.getContext("2d"); x.drawImage(im, 0, 0); x.globalCompositeOperation = "source-in"; x.fillStyle = col; x.fillRect(0, 0, c.width, c.height);
+  return (SIL[k] = c);
+}
+// 換色變種：把圖上每個顏色的色相轉一個角度（工牌上就是把調色盤換一組，不多佔空間）
+const HUE = {};
+function hued(src, deg) {
+  const k = src + "@" + deg;
+  if (HUE[k]) return HUE[k];
+  const im = aimg(src);
+  if (!im) return null;
+  const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+  const x = c.getContext("2d"); x.drawImage(im, 0, 0);
+  const d = x.getImageData(0, 0, c.width, c.height), p = d.data, h0 = deg / 360;
+  for (let i = 0; i < p.length; i += 4) {
+    if (!p[i + 3]) continue;
+    const r = p[i] / 255, gg = p[i + 1] / 255, b = p[i + 2] / 255, mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), l = (mx + mn) / 2, dd = mx - mn;
+    if (dd < 0.08) continue; // 黑白灰（外框、金屬）不換
+    const sa = l > 0.5 ? dd / (2 - mx - mn) : dd / (mx + mn);
+    let h = mx === r ? (gg - b) / dd + (gg < b ? 6 : 0) : mx === gg ? (b - r) / dd + 2 : (r - gg) / dd + 4;
+    h = (h / 6 + h0) % 1;
+    const q = l < 0.5 ? l * (1 + sa) : l + sa - l * sa, pp = 2 * l - q;
+    const f = (tt) => { tt = (tt + 1) % 1; return tt < 1 / 6 ? pp + (q - pp) * 6 * tt : tt < 1 / 2 ? q : tt < 2 / 3 ? pp + (q - pp) * (2 / 3 - tt) * 6 : pp; };
+    p[i] = Math.round(f(h + 1 / 3) * 255); p[i + 1] = Math.round(f(h) * 255); p[i + 2] = Math.round(f(h - 1 / 3) * 255);
+  }
+  x.putImageData(d, 0, 0);
+  return (HUE[k] = c);
+}
+// BOSS 眼睛位置：沒在調整畫面點過的話，自動找圖上半部最亮的紅點（沒有紅的就找青藍色的燈），最多兩個
+const EYES = {};
+function eyeSpots(src) {
+  if (EYES[src]) return EYES[src];
+  const im = aimg(src);
+  if (!im) return [];
+  const w = im.width, h = im.height, c = document.createElement("canvas"); c.width = w; c.height = h;
+  const x = c.getContext("2d"); x.drawImage(im, 0, 0);
+  let d; try { d = x.getImageData(0, 0, w, Math.ceil(h * 0.45)).data; } catch (e) { return (EYES[src] = []); }
+  const pick = (test) => { const p = []; for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 0 && test(d[i], d[i + 1], d[i + 2])) p.push([(i / 4) % w, Math.floor(i / 4 / w)]); return p; };
+  let pts = pick((r, g2, b2) => r >= 150 && r - g2 >= 60 && r - b2 >= 40);
+  if (!pts.length) pts = pick((r, g2, b2) => r <= 140 && g2 >= 150 && b2 >= 170);
+  const gs = [];
+  for (const q of pts) { const gr = gs.find((G) => G.some((o) => Math.abs(o[0] - q[0]) <= 2 && Math.abs(o[1] - q[1]) <= 2)); gr ? gr.push(q) : gs.push([q]); }
+  gs.sort((a, b) => b.length - a.length);
+  const cen = (G) => [G.reduce((s2, o) => s2 + o[0], 0) / G.length / w, G.reduce((s2, o) => s2 + o[1], 0) / G.length / h];
+  const out = gs.length ? [cen(gs[0])] : [];
+  if (gs[1] && gs[1].length * 2 >= gs[0].length) { const e2 = cen(gs[1]); if (Math.abs(e2[0] - out[0][0]) * w > 2) out.push(e2); }
+  return (EYES[src] = out);
+}
+const hash = (n) => { n = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); n ^= n >>> 13; return ((Math.imul(n, 0xc2b2ae35) ^ (n >>> 16)) >>> 0) / 4294967296; };
+// 感染特效：每一區一個主題，同一區的精英和 BOSS 長一樣（精英是輕版，BOSS 是完整版再加紅眼和光暈）
+//   virus 數位病毒：畫面撕裂、洋紅青藍錯位、綠色程式碼碎片
+//   bio   生化感染：綠紫色脈動、往下滴的黏液、冒泡
+//   rogue 失控 AI：紅色掃描線掃過身體、閃爍
+//   void  虛空侵蝕：黑紫煙往上飄、身體變暗
+//   volt  電流過載：身上跳電弧、閃白光
+// art.json："fxTheme": ["virus","virus","void",…]（第 0~9 區各一個，可以改），"fx": { "elite": false } 或 { "boss": false } 可以關，"fx": false 全關
+const FX_THEME = ["virus", "virus", "void", "bio", "rogue", "bio", "void", "bio", "volt", "rogue"];
+const FX_COL = { virus: "#ff2bd6", bio: "#7dff3a", rogue: "#ff2a2a", void: "#8a3cff", volt: "#33e6ff" };
+let A0 = 1;
+function fxPix(x, y, w, h, c, a) { g.globalAlpha = A0 * a; g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), w, h); }
+function fxLine(x0, y0, x1, y1, c, a) { const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1); for (let i = 0; i <= n; i++) fxPix(x0 + ((x1 - x0) * i) / n, y0 + ((y1 - y0) * i) / n, 1, 1, c, a); }
+function enemyFx(src, im, dx, dy, ew, eh, tier, t, fit, theme) {
+  A0 = g.globalAlpha;
+  const F = ART.fx === false ? {} : Object.assign({ elite: true, boss: true, eyes: true, rage: true, infect: true, area: true }, ART.fx || {});
+  // tier：area 第二輪整區感染、inf 感染體、elite 精英、boss BOSS 平常、rage 暴走（rage 設 false 的話 BOSS 一直全開）
+  const sw = { area: "area", inf: "infect", elite: "elite", boss: "boss", rage: "boss" }[tier];
+  const on = !!(sw && F[sw]), boss = on && (tier === "rage" || (tier === "boss" && F.rage === false)), aura = on && (boss || tier === "boss" || tier === "inf"), k2 = ew / im.width, th = FX_COL[theme] ? theme : "virus", col = FX_COL[th];
+  const step = Math.floor(t * 12), seed = step * 977 + dx;
+  const behind = () => {
+    if (!on) return;
+    // 煙、泡泡這類畫在身體後面
+    if (th === "void") for (let i = 0, n = boss ? 18 : 7; i < n; i++) {
+      const ph = (t * 0.45 + i * 0.137) % 1, px = dx + ew * (0.1 + 0.8 * hash(i * 31 + 5)) + Math.sin(t * 2 + i) * 2, py = dy + eh * (0.95 - ph * 1.05);
+      fxPix(px, py, ph < 0.5 ? 2 : 1, ph < 0.5 ? 2 : 1, i % 3 === 0 ? "#000" : i % 3 === 1 ? "#5a1fb8" : "#b04dff", (1 - ph) * 0.7);
+    }
+    if (th === "bio" && boss) for (let i = 0; i < 6; i++) {
+      const ph = (t * 0.35 + i * 0.21) % 1, px = dx + ew * (0.15 + 0.7 * hash(i * 17 + 3)), py = dy + eh * (0.7 - ph * 0.8);
+      fxPix(px, py, 2, 2, i % 2 ? "#b04dff" : "#7dff3a", (1 - ph) * 0.6);
+    }
+    if (aura) {
+      // 光暈：主題色的剪影往外描兩圈，一閃一閃（暴走全亮，平常的 BOSS 和感染體淡一點）
+      const au = sil(src, th === "void" ? "#7a2cff" : col);
+      if (au) {
+        const a = (boss ? 0.3 + 0.18 * Math.sin(t * 3) : 0.16 + 0.08 * Math.sin(t * 3));
+        for (const [ox, oy, aa] of [[-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1], [-2, 0, 0.45], [2, 0, 0.45], [0, -2, 0.45], [-1, -1, 0.6], [1, -1, 0.6]]) { g.globalAlpha = A0 * (a * aa); g.drawImage(au, dx + ox, dy + oy, ew, eh); }
+      }
+    }
+  };
+  behind();
+  // 身體：病毒是撕裂錯位；其他主題偶爾小抖一下
+  const lite = tier === "area" ? 0.45 : 1;   // 第二輪整區感染：同樣的特效，出現得少一點
+  const burst = on && (th === "virus" ? hash(seed) < (boss ? 0.32 : 0.26) * lite : (th === "rogue" || th === "volt") && hash(seed) < (boss ? 0.1 : 0.05) * lite);
+  g.globalAlpha = A0 * (1);
+  if (burst) {
+    if (th === "virus") {
+      const m = sil(src, "#ff2bd6"), c = sil(src, "#22f3ff"), o = boss ? 2 : 1;
+      g.globalAlpha = A0 * (0.55); if (m) g.drawImage(m, dx - o, dy, ew, eh); if (c) g.drawImage(c, dx + o, dy, ew, eh); g.globalAlpha = A0 * (1);
+    }
+    for (let yy = 0; yy < eh;) {
+      const bh = 2 + Math.floor(hash(seed * 13 + yy) * 4), off = hash(seed * 7 + yy * 3) < (th === "virus" ? 0.35 : 0.2) ? Math.round((hash(yy + seed) - 0.5) * (th === "virus" ? 8 : 4)) : 0, hh = Math.min(bh, eh - yy);
+      g.drawImage(im, 0, yy / k2, im.width, hh / k2, dx + off, dy + yy, ew, hh);
+      yy += bh;
+    }
+  } else g.drawImage(im, dx, dy, ew, eh);
+  if (on) {
+    // 畫在身體上面的
+    if (th === "virus") for (let i = 0, n = boss ? 10 : 4; i < n; i++) { // 綠色程式碼碎片往下掉
+      const ph = (t * 0.8 + i * 0.173) % 1, px = dx + ew * hash(i * 13 + 1), py = dy + eh * (ph * 1.1 - 0.05);
+      fxPix(px, py, hash(i + step) < 0.5 ? 1 : 2, hash(i * 3 + step) < 0.5 ? 2 : 1, "#39ff14", 0.85 * (1 - ph));
+    }
+    if (th === "bio") {
+      const v = sil(src, hash(step >> 2) < 0.5 ? "#7dff3a" : "#b04dff"); // 綠紫色脈動
+      if (v) { g.globalAlpha = A0 * ((boss ? 0.14 : 0.12) + (boss ? 0.1 : 0.08) * Math.sin(t * 4)); g.drawImage(v, dx, dy, ew, eh); }
+      for (let i = 0, n = boss ? 7 : 3; i < n; i++) { // 往下滴
+        const ph = (t * 0.6 + i * 0.29) % 1, px = dx + ew * (0.2 + 0.6 * hash(i * 7 + 2)), py = dy + eh * (0.35 + 0.6 * hash(i * 5 + 9)) + ph * 10;
+        fxPix(px, py, 1, 2, "#7dff3a", 0.8 * (1 - ph));
+      }
+    }
+    if (th === "rogue") {
+      const rs = sil(src, "#ff2a2a"); // 紅色掃描線掃過身體
+      if (rs) for (let j = 0, n = boss ? 2 : 1; j < n; j++) {
+        const yy = Math.floor(((t * 0.7 + j * 0.5) % 1) * eh);
+        for (const [d, a] of [[0, 0.9], [-1, 0.45], [-2, 0.2]]) { const r2 = yy + d; if (r2 >= 0 && r2 < eh) { g.globalAlpha = A0 * (a); g.drawImage(rs, 0, r2 / k2, im.width, 1 / k2, dx, dy + r2, ew, 1); } }
+      }
+      if (boss && hash(seed + 5) < 0.08) { const v = sil(src, "#ff2a2a"); if (v) { g.globalAlpha = A0 * (0.25); g.drawImage(v, dx, dy, ew, eh); } }
+    }
+    if (th === "void" && boss) { const v = sil(src, "#000"); if (v) { g.globalAlpha = A0 * (0.18 + 0.08 * Math.sin(t * 2)); g.drawImage(v, dx, dy, ew, eh); } }
+    if (th === "volt" && hash(seed + 11) < (boss ? 0.45 : 0.18)) { // 電弧
+      for (let j = 0, n = boss ? 3 : 1; j < n; j++) {
+        let px = dx + ew * hash(seed + j * 41), py = dy + eh * hash(seed + j * 43);
+        for (let s2 = 0; s2 < 4; s2++) { const nx = px + (hash(seed + j * 7 + s2) - 0.5) * 10, ny = py + (hash(seed + j * 9 + s2) - 0.5) * 10; fxLine(px, py, nx, ny, s2 % 2 ? "#fff6a0" : "#33e6ff", 0.95); px = nx; py = ny; }
+      }
+      if (boss && hash(seed + 3) < 0.2) { const v = sil(src, "#e8fbff"); if (v) { g.globalAlpha = A0 * (0.3); g.drawImage(v, dx, dy, ew, eh); } }
+    }
+    if (tier === "elite" && th === "virus" && burst && hash(step + 99) < 0.5) { const v = sil(src, "#39ff14"); if (v) { g.globalAlpha = A0 * (0.18); g.drawImage(v, dx, dy, ew, eh); } }
+  }
+  g.globalAlpha = A0 * (1);
+  if (boss && F.eyes) {
+    // 紅眼：調整畫面點的位置優先，沒有就自動找
+    const ey = Array.isArray(fit.eyes) && fit.eyes.length ? fit.eyes.map((e) => (e[0] <= 1 && e[1] <= 1 ? e : [e[0] / im.width, e[1] / im.height])) : eyeSpots(src);
+    const a = 0.75 + 0.25 * Math.sin(t * 6);
+    for (const [fx3, fy3] of ey) {
+      const ex = Math.round(dx + fx3 * ew), eyy = Math.round(dy + fy3 * eh);
+      fxPix(ex - 3, eyy - 2, 7, 5, "#ff1a1a", 0.22 * a); fxPix(ex - 2, eyy - 1, 5, 3, "#ff1a1a", 0.5 * a); fxPix(ex - 6, eyy, 4, 1, "#ff1a1a", 0.5 * a);
+      fxPix(ex - 1, eyy, 2, 1, "#ff4a3a", 1); fxPix(ex, eyy, 1, 1, "#ffd6c8", 1);
+    }
+  }
+  g.globalAlpha = A0 * (1);
+  return burst;
 }
 // 武器圖：保留原本的顏色，外面描一圈稀有度顏色（art.json 寫 "weaponTint": "full" 的話，改成整把染成稀有度顏色）
 const OUTL = {};
@@ -305,7 +483,93 @@ function outlined(src, col) {
 // 稀有度上色後的武器圖；ox = 圖往右下移了幾格（握把、槍口的座標要跟著加）
 function wimg(def, col) { if (!def || !def.src) return null; return def.color ? outlined(def.src, col) : tinted(def.src, col); }
 const wpt = (p, tw) => (p ? [p[0] + (tw.ox || 0), p[1] + (tw.ox || 0)] : null);
-fetch("/web/game/art.json").then((r) => (r.ok ? r.json() : {})).then((j) => { ART = j || {}; }).catch(() => {});
+fetch("/web/game/art.json").then((r) => (r.ok ? r.json() : {})).then((j) => { ART = j || {}; applyTweak(); }).catch(() => {});
+// ---- 開發者模式「調整位置」（只有網頁版）：在戰鬥畫面上拖武器、無人機，改的東西先記在這台瀏覽器，
+// 按「複製套用指令」拿到一段 PowerShell，貼上就寫進 web/art/art.json（每把武器各自記 offset、angle）----
+const TW_KEY = "gn_artTweak", MOB_K = ["punk", "dog", "drone", "bot", "skater", "vendor", "psycho", "agent", "rat", "eel", "diver", "mutant", "crow", "ninja", "spark", "sentry", "crawler", "jelly", "spore", "hound", "crystal", "halo", "cube", "monolith"], BOSS_K = ["cleaner", "brute", "surgeon", "crab", "volt", "guard", "captain", "mirror", "mech"];
+let LAST_ER = null, EYEPICK = false;
+let LAST_E = null; // 剛畫的敵人（精英是 <代號>_big），給拖移調整用
+let EDIT = false, EDT = "weapon", DRAG = null;
+function getTweak() { try { return JSON.parse(localStorage.getItem(TW_KEY)) || {}; } catch (e) { return {}; } }
+function setTweak(t) { try { localStorage.setItem(TW_KEY, JSON.stringify(t)); } catch (e) {} }
+function applyTweak() {
+  const t = getTweak();
+  if (t.weapon) { ART.weapon = ART.weapon || {}; for (const k in t.weapon) ART.weapon[k] = Object.assign({}, ART.weapon[k] || {}, t.weapon[k]); }
+  if (Array.isArray(t.drone)) ART.drone = t.drone.slice();
+  if (t.enemyFit) { ART.enemyFit = ART.enemyFit || {}; for (const k in t.enemyFit) ART.enemyFit[k] = Object.assign({}, ART.enemyFit[k] || {}, t.enemyFit[k]); }
+}
+function tweakEnemy(k, o) {
+  const t = getTweak();
+  t.enemyFit = t.enemyFit || {}; t.enemyFit[k] = Object.assign(t.enemyFit[k] || {}, o); setTweak(t);
+  ART.enemyFit = ART.enemyFit || {}; ART.enemyFit[k] = Object.assign(ART.enemyFit[k] || {}, o);
+}
+function tweakWeapon(k, o) {
+  const t = getTweak();
+  t.weapon = t.weapon || {}; t.weapon[k] = Object.assign(t.weapon[k] || {}, o); setTweak(t);
+  ART.weapon = ART.weapon || {}; ART.weapon[k] = Object.assign(ART.weapon[k] || {}, o);
+}
+function tweakDrone(v) { const t = getTweak(); t.drone = v; setTweak(t); ART.drone = v.slice(); }
+function tweakCmd() {
+  const t = getTweak(), js = JSON.stringify({ weapon: t.weapon || {}, drone: t.drone || null, enemyFit: t.enemyFit || {} });
+  return [
+    "cd $HOME\\ai-passport\\tools\\passport-relay",
+    "@'",
+    'const fs=require("fs"),p="web/art/art.json",t=' + js + ";",
+    "let j={};if(fs.existsSync(p)){try{j=JSON.parse(fs.readFileSync(p,\"utf8\").replace(/^\\uFEFF/,\"\"))}catch(e){console.log(\"FAILED: art.json is not valid JSON, nothing changed\");process.exit(1)}}",
+    "j.weapon=j.weapon||{};for(const k in t.weapon)j.weapon[k]=Object.assign(j.weapon[k]||{},t.weapon[k]);",
+    "if(t.drone)j.drone=t.drone;j.enemyFit=j.enemyFit||{};for(const k in t.enemyFit)j.enemyFit[k]=Object.assign(j.enemyFit[k]||{},t.enemyFit[k]);if(!Object.keys(j.enemyFit).length)delete j.enemyFit;",
+    "fs.writeFileSync(p,JSON.stringify(j,null,2)+\"\\n\");console.log(\"OK art.json updated: \"+Object.keys(t.weapon).concat(t.drone?[\"drone\"]:[],Object.keys(t.enemyFit)).join(\" \"));",
+    "'@ | node -",
+    "node tools\\make_game_art.mjs",
+  ].join("\n");
+}
+function editInfo() {
+  const P = SV && heroPose(), w = SV && weapon();
+  if (EDT === "enemy") {
+    if (!LAST_E) return "敵人：畫面上還沒有敵人";
+    const f = (ART.enemyFit && ART.enemyFit[LAST_E]) || {}, o = xy(f.offset), sc = +f.scale > 0 ? +f.scale : 1;
+    return `敵人：${LAST_E.replace("_big", "（精英）")} 大小 ${Math.round(sc * 100)}% 位置 [${o[0]}, ${o[1]}]${Array.isArray(f.eyes) && f.eyes.length ? `，眼睛 ${f.eyes.length} 個（手點）` : ""}`;
+  }
+  if (EDT === "drone") {
+    const v = xy(ART.drone);
+    return !w || !w.drone ? "無人機：現在沒有裝無人機" : `無人機（${LOOKS[w.drone.w].n}）位置 [${v[0]}, ${v[1]}]`;
+  }
+  if (!P || !P.cur) return "武器：現在手上沒有武器";
+  const def = ART.weapon && ART.weapon[P.cur.w], o = xy(def && def.offset);
+  return `武器：${LOOKS[P.cur.w].n}（${P.cur.w}）位置 [${o[0]}, ${o[1]}] 角度 ${tiltDeg(P, def)}°`;
+}
+function editUI() {
+  const el = $("edit");
+  el.hidden = !EDIT;
+  if (!EDIT) return;
+  $("edInfo").textContent = editInfo() + "　在戰鬥畫面上拖曳";
+  $("edTgt").textContent = `拖的是：${{ weapon: "武器", drone: "無人機", enemy: "敵人" }[EDT]}（換）`;
+  $("edTgt").onclick = () => { EDT = { weapon: "drone", drone: "enemy", enemy: "weapon" }[EDT]; editUI(); };
+  $("edAm").hidden = $("edAp").hidden = EDT === "drone";
+  $("edEye").hidden = EDT !== "enemy";
+  $("edEye").textContent = EYEPICK ? "點眼睛：點 BOSS 的眼睛（最多兩個，再點從頭來）" : "點眼睛";
+  $("edEye").onclick = () => { EYEPICK = !EYEPICK; editUI(); };
+  $("edAm").textContent = EDT === "enemy" ? "大小 −5%" : "角度 −5";
+  $("edAp").textContent = EDT === "enemy" ? "大小 +5%" : "角度 +5";
+  const turn = (d) => {
+    if (EDT === "enemy") {
+      if (!LAST_E) return;
+      const f = (ART.enemyFit && ART.enemyFit[LAST_E]) || {}, sc = +f.scale > 0 ? +f.scale : 1;
+      tweakEnemy(LAST_E, { scale: Math.round(Math.min(3, Math.max(0.3, sc + d / 100)) * 100) / 100 }); editUI(); return;
+    }
+    const P = heroPose(); if (!P.cur) return; const def = ART.weapon && ART.weapon[P.cur.w]; tweakWeapon(P.cur.w, { angle: tiltDeg(P, def) + d }); editUI(); };
+  $("edAm").onclick = () => turn(-5);
+  $("edAp").onclick = () => turn(5);
+  const out = $("edOut");
+  $("edCopy").onclick = () => {
+    const t = getTweak();
+    if (!t.drone && !Object.keys(t.weapon || {}).length && !Object.keys(t.enemyFit || {}).length) { $("edInfo").textContent = "還沒有調整任何東西"; return; }
+    out.value = tweakCmd(); out.hidden = false; out.select();
+    const ok = () => ($("edCopy").textContent = "已複製，貼到 PowerShell");
+    (navigator.clipboard ? navigator.clipboard.writeText(out.value).then(ok) : Promise.reject()).catch(() => { try { document.execCommand("copy"); ok(); } catch (e) {} });
+  };
+  $("edClr").onclick = () => { localStorage.removeItem(TW_KEY); location.reload(); };
+}
 function heroAttack() {
   const w = weapon(), b = battle;
   b.hitN++;
@@ -332,7 +596,7 @@ function hitEnemy(frac, crit) {
   b.enemyHurt = 0.2;
   if (crit) fx.push({ k: "num", t: 0, v: "爆擊！", x: E.cx, y: E.y });
   if (b.boss) return;   // BOSS 戰的血量照伺服器算好的結果跑
-  b.hp = Math.max(0, b.hp - frac * (crit ? 1.6 : 1));
+  b.hp = Math.max(0, b.hp - frac * (crit ? 1.6 : 1) / (b.inf ? SV.infHp || 2 : b.elite ? SV.eliteMobHp || 3 : 1));
   if (b.hp <= 0 && !b.dead) { b.dead = 0.8; if (Math.random() < 0.5) say(`${b.name}倒下了！`); }
 }
 const SKFX = { ovl: "過載脈衝", frz: "系統凍結", brn: "神經燒灼", fw: "防火牆", chn: "連鎖駭入", ice: "黑冰" };
@@ -354,6 +618,7 @@ function step(dt) {
     B.t += dt;
     const q = Math.min(1, B.t / B.dur);
     b.hp = B.win ? 1 - q : 1 - q * (1 - B.left);
+    if (!B.rage && b.hp < (s.rageAt || 0.3) && b.hp > 0) { B.rage = 1; b.shake = 0.3; say(`${b.name}暴走了！`, "#FF2A6D"); }   // BOSS 暴走：特效全開、紅眼、攻擊變快
     if (q >= 1 && !B.done) bossEnd();
   }
   if (b.walk > 0) { b.walk -= dt; return; }
@@ -373,7 +638,7 @@ function step(dt) {
   }
   b.nextEnemy -= dt;
   if (b.nextEnemy <= 0) {
-    b.nextEnemy = 1.6 + Math.random();
+    b.nextEnemy = b.boss && b.boss.rage ? 0.9 + Math.random() * 0.5 : 1.6 + Math.random();
     b.hurt = 0.25; b.hits = (b.hits || 0) + 1;
     const loss = Math.min(0.5, (s.fight.taken / Math.max(1, s.stats.hp)) / Math.max(1, s.fight.tk / 1.6));
     b.heroHp = Math.max(0.08, b.heroHp - Math.max(0.03, loss));
@@ -447,7 +712,7 @@ function heroOrigin() {
   return [x + (b.shake > 0 ? Math.round(Math.random() * 2 - 1) : 0), y];
 }
 function muzzle() {
-  const P = heroPose(), o = heroOrigin(), cur = P.cur;
+  const P = heroPose(), o0 = heroOrigin(), cur = P.cur, wo = weaponOff(P), o = [o0[0] + wo[0], o0[1] + wo[1]];
   const def = cur && ART.weapon && ART.weapon[cur.w];
   if (def && def.grip && def.muzzle) {
     const a = heroAngle(P, def), mx = def.muzzle[0] - def.grip[0], my = def.muzzle[1] - def.grip[1];
@@ -459,11 +724,22 @@ function muzzle() {
 // 武器往敵人那邊（右上）抬幾度，正數 = 槍口、刀尖往上。
 // art.json 那一套（"1" 手槍、"2" 長槍、"3" 近戰）寫 "weaponAngle": 25 就用那一套的；沒寫看最外層的 "weaponAngle"；都沒寫 = 20 度。
 // 長槍有綠點前手的話，角度已經照前手對好，最外層的 weaponAngle 和預設都不加（要加就寫在 "2" 那一套裡）
-function weaponTilt(P, def) {
+// 單一把武器寫 "weapon": { "pistol": { "angle": 15 } } 最優先（開發者模式的「調整位置」改的就是這個）
+function tiltDeg(P, def) {
   const S = P.set;
-  let v = S && S.weaponAngle != null ? S.weaponAngle : null;
+  let v = def && def.angle != null ? def.angle : S && S.weaponAngle != null ? S.weaponAngle : null;
   if (v == null && !(P.fore && def && def.fore)) v = ART.weaponAngle != null ? ART.weaponAngle : 20;
-  return -(+v || 0) * Math.PI / 180;
+  return +v || 0;
+}
+function weaponTilt(P, def) { return -tiltDeg(P, def) * Math.PI / 180; }
+// 武器位置微調（不改圖）：art.json 那一套寫 "weaponOffset": [0, -2]，或最外層寫給全部。
+// 第一個數字往右、第二個往下，負數反過來；單位是戰鬥畫面的一格。防禦圖照洋紅點，不受影響
+// 單一把武器再寫 "weapon": { "pistol": { "offset": [0, -2] } }，會加在上面那個之上（開發者模式拖移改的就是這個）
+const xy = (v) => (Array.isArray(v) ? [Math.round(+v[0] || 0), Math.round(+v[1] || 0)] : [0, 0]);
+function weaponOff(P) {
+  const a = xy(P.set && P.set.weaponOffset != null ? P.set.weaponOffset : ART.weaponOffset);
+  const def = P.cur && ART.weapon && ART.weapon[P.cur.w], b = xy(def && def.offset);
+  return [a[0] + b[0], a[1] + b[1]];
 }
 function heroAngle(P, def) { return gripAngle(P, def) + weaponTilt(P, def); }
 function gripAngle(P, def) {
@@ -566,9 +842,11 @@ function phHero(P, ox, oy, t) {
 function drawWeapon(P, o, t) {
   const cur = P.cur;
   if (!cur) return;
-  const L = cur.L || {}, c = RCOL[cur.r], hx = o[0] + P.hand[0], hy = o[1] + P.hand[1];
+  const L = cur.L || {}, c = RCOL[cur.r];
+  let hx = o[0] + P.hand[0], hy = o[1] + P.hand[1];
   const def = ART.weapon && ART.weapon[cur.w], tw = wimg(def, c);
   if (P.guard) { guardWeapon(P, cur, def, tw, hx, hy, t); return; }
+  const wo = weaponOff(P); hx += wo[0]; hy += wo[1];
   if (tw) {
     const gp = wpt(def.grip, tw) || [0, tw.height], a = heroAngle(P, def);
     if (a) {   // 轉角度（往上抬、長槍對前手）：一個像素一個像素轉（不模糊）
@@ -640,10 +918,20 @@ function rotNN(src, gp, a) {
   oc.putImageData(od, 0, 0);
   return { cv: out, gp: [gp[0] - x0, gp[1] - y0] };
 }
+// 無人機（裝備欄的「無人機」）：跟在晞亞左上方飄。有圖（web/art/drone/bee.png、shield.png、turret.png）就用圖，
+// 外面描一圈稀有度顏色；沒有圖就是程式畫的小長條（中間的顏色 = 稀有度）。
+// art.json 寫 "drone": false 不畫；寫 "drone": [右, 下] 從預設位置再移幾格（負數往左、往上）
+function droneBase(o) {   // 頭的左上方：頭大約在格子正中間，往左 24 格、比格子頂端低 4 格（畫面最左邊留 4 格）
+  const S = heroPose().set, fh = S && S.src ? S.fh || 64 : 64;
+  return [Math.max(4, o[0] + 32 - 24), o[1] + 64 - fh + 4];
+}
 function drawDrone(o, t) {
   const w = weapon();
-  if (!w.drone) return;
-  const c = RCOL[w.drone.r], dx = o[0] + 50 + Math.sin(t * 2) * 3, dy = o[1] + 4 + Math.cos(t * 3) * 2;
+  if (!w.drone || ART.drone === false) return;
+  const mv = xy(ART.drone), [bx, by] = droneBase(o);
+  const c = RCOL[w.drone.r], dx = Math.round(bx + mv[0] + Math.sin(t * 2) * 3), dy = Math.round(by + mv[1] + Math.cos(t * 3) * 2);
+  const pic = ART.dronePic && (ART.dronePic[w.drone.w] || ART.dronePic.bee), im = pic && outlined(pic.src, c);
+  if (im) { g.drawImage(im, dx - (im.width >> 1) + 3, dy - (im.height >> 1) + 1); return; }
   R(dx, dy, 7, 3, "#30384A"); R(dx + 1, dy + 1, 5, 1, c);
   if (w.drone.w === "shield") R(dx - 1, dy + 3, 9, 1, "#00F0FF66");
   if (w.drone.w === "turret") R(dx + 7, dy + 1, 3, 1, "#8A94A6");
@@ -656,14 +944,45 @@ function cover(sc) {
   const ca = coverArt(sc), cim = ca && aimg(ca.src);
   if (cim) g.drawImage(cim, HERO_X - 6 + (ca.dx || 0), 108 - cim.height + (ca.dy || 0));
 }
+// 新小怪沒有圖的時候，借舊的程式畫法（人形、野獸、飛的、機器）；會飛的上下飄比較多
+const MOB_FB = { skater: "punk", psycho: "punk", agent: "punk", ninja: "punk", diver: "punk", vendor: "bot", sentry: "bot", cube: "bot", monolith: "bot",
+  rat: "dog", eel: "dog", mutant: "dog", crawler: "dog", hound: "dog", spore: "dog", crow: "drone", jelly: "drone", spark: "drone", crystal: "drone", halo: "drone" };
+const MOB_FLY = ["drone", "crow", "jelly", "spark", "crystal", "halo", "monolith"];
 function enemy(kind, pal, x, y, t, big) {
   const P = PALS[pal] || PALS[0], b = battle;
-  const sc = big ? 2 : 1, bob = Math.round(Math.sin(t * 2.5 + 1) * (kind === "drone" ? 2 : 1));
+  const sc = big ? 2 : 1, bob = Math.round(Math.sin(t * 2.5 + 1) * (MOB_FLY.includes(kind) ? 2 : 1));
   if (b.enemyHurt > 0 && Math.floor(t * 20) % 2) return;
   g.save();
   g.globalAlpha = b.dead > 0 ? Math.max(0, b.dead / 0.8) : b.show;
   const r = (px, py, w, h, c) => R(x + px * sc, y + (py + bob) * sc, w * sc, h * sc, c);
-  r(4, 30, 24, 2, "#00000088");
+  // 敵人圖（web/art/enemy/<代號>.png，或某一區專用的 <代號>_<區號>.png）：腳底貼影子、左右置中；頭目（小怪放大）畫兩倍大
+  const bgi = SV && SV.stage && SV.stage.scene ? SV.stage.scene.bg : -1;
+  const E = ART.enemy || {}, bigE = big && (E[kind + "_big_" + bgi] || (!E[kind + "_" + bgi] && E[kind + "_big"])), ep = bigE || E[kind + "_" + bgi] || E[kind], eim = ep && aimg(ep.src);
+  const fk = big && MOB_K.includes(kind) ? kind + "_big" : kind, fit = (ART.enemyFit && ART.enemyFit[fk]) || {}, fo = xy(fit.offset);
+  LAST_E = fk;
+  // BOSS 有圖的話站前面一點（往下 20 格），可以畫得比較大又不碰到上面的名條
+  const drop = eim && BOSS_K.includes(kind) ? 20 : 0;
+  R(x + 4 * sc, y + drop + (30 + bob) * sc, 24 * sc, 2 * sc, "#00000088");
+  if (eim) {
+    const k2 = (big && !bigE && eim.height <= 40 ? 1.4 : 1) * (+fit.scale > 0 ? +fit.scale : 1), ew = Math.round(eim.width * k2), eh = Math.round(eim.height * k2);
+    const dx = Math.round(x + 16 * sc - ew / 2) + fo[0], dy = Math.round(y + drop + (31 + bob) * sc - eh) + fo[1];
+    // 特效等級：BOSS 和精英平常是輕的，暴走（血剩三成）才全開＋紅眼；感染體有輕特效＋淡光暈；第 11 關起整區感染，每隻都帶輕特效
+    const n2 = SV && +SV.g > 10, rage = big && b.boss && b.boss.rage;
+    const tier = big ? (rage ? "rage" : BOSS_K.includes(kind) ? "boss" : "elite") : b.inf ? "inf" : n2 ? "area" : "";
+    LAST_ER = { k: fk, dx, dy, k2, w: eim.width, h: eim.height };
+    const ga = g.globalAlpha;
+    const thm = ((Array.isArray(ART.fxTheme) && ART.fxTheme) || FX_THEME)[bgi >= 0 ? bgi % 10 : 0];
+    // 換色：第 11 關以後的小怪換一組顏色當新變種；精英沒有專用圖時，放大的小怪也換色。art.json 的 recolor 可改角度，設 false 關掉
+    // 換色：第 11 關起兩輪都會出的小怪換一組顏色當變種；感染體再換一次；精英沒有專用圖時，放大的小怪也換色。art.json 的 recolor 可改角度，設 false 全關
+    const RC = ART.recolor === false ? {} : Object.assign({ loop2: 150, elite: 40, infect: 90 }, ART.recolor || {});
+    const mob = MOB_K.includes(kind);
+    const deg = mob ? (big ? (bigE ? 0 : +RC.elite || 0) + (n2 ? +RC.loop2 || 0 : 0) : (b.rc ? +RC.loop2 || 0 : 0) + (b.inf ? +RC.infect || 0 : 0)) : 0;
+    const dim = (deg % 360 && hued(ep.src, deg % 360)) || eim;
+    enemyFx(ep.src, dim, dx, dy, ew, eh, tier, t, fit, thm);
+    g.globalAlpha = ga;
+    g.restore(); return;
+  }
+  if (MOB_FB[kind]) kind = MOB_FB[kind];
   if (kind === "punk" || kind === "brute" || kind === "captain" || kind === "guard" || kind === "surgeon") {
     r(10, 8, 12, 9, "#D9B8A8"); r(10, 5, 12, 4, P.a); r(14, 1, 4, 4, P.a);
     r(12, 11, 3, 2, "#000"); r(17, 11, 3, 2, P.c);
@@ -825,7 +1144,7 @@ let gconf = null;           // 抽獎第二次確認：{ n, until }
 let toast = null;           // 對話框暫時顯示的通知：{ pages: [[行…]], i, until, c, done }
 const toastQ = [];
 const recent = [];          // 冒險頁的紀錄
-let flashW = 0, flashV = 0, lastFetch = 0, lastNow = 0;
+let flashW = 0, flashV = 0, flashS = 0, lastFetch = 0, lastNow = 0;
 const LS = (k) => "gn_" + k + (TEST && TEST.on ? "_t" : "");
 function lsGet(k, d) { try { const v = JSON.parse(localStorage.getItem(LS(k))); return v == null ? d : v; } catch (e) { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(LS(k), JSON.stringify(v)); } catch (e) {} }
@@ -909,6 +1228,7 @@ function apply(s) {
   } else {
     if ((old.eq.gun && old.eq.gun.id) !== (s.eq.gun && s.eq.gun.id) || (old.eq.blade && old.eq.blade.id) !== (s.eq.blade && s.eq.blade.id)) flashW = performance.now() + 3000;
     if (old.veh.i !== s.veh.i) flashV = performance.now() + 3000;
+    if (s.keys.length > old.keys.length) flashS = performance.now() + 3000;   // 合成出新的關鍵字：星星閃
     if (old.g !== s.g && !battle.boss) newMob(0.6);
   }
   if (!old || old.g !== s.g) logLine(`第 ${s.g} 關・${s.stage.scene.name}`, th.accent);
@@ -958,14 +1278,16 @@ function rows() {
   }
   if (pg === 1) {
     R.push({ t: `戰力 ${fmt(s.stats.cp)}　Lv.${s.lv}　DPS ${fmt(s.stats.dps)}`, c: th.accent });
+    R.push({ t: `信用點 ${fmt(s.cr)}`, c: th.ink });
     R.push({ t: "查看裝備（九宮格）", a: () => { insp = { i: 0, last: performance.now() }; } });
     R.push({ t: `自動賣出：${SELL[s.sell]}`, a: () => act({ a: "sellMode", m: (s.sell + 1) % 4 }) });
     return R;
   }
   if (pg === 2) {
+    R.push({ t: `信用點 ${fmt(s.cr)}`, c: th.accent });
     s.veh.list.forEach((v, i) => {
       if (!i) return;
-      const st = i === s.veh.i ? "使用中" : i < s.veh.i ? "已擁有" : `${fmt(v.cost)} 信用點、${fmt(v.scrap)} 廢料`;
+      const st = i === s.veh.i ? "使用中" : i < s.veh.i ? "已擁有" : `${fmt(v.cost)} 信用點${v.scrap ? `、${fmt(v.scrap)} 零件` : ""}`;
       R.push({ t: `${v.n.replace(/「.*」/, "")}「+${v.pct}%」${st}`, c: i === s.veh.i ? th.accent : i < s.veh.i ? th.ink : th.dim });
     });
     for (const b of s.boosts) {
@@ -976,6 +1298,15 @@ function rows() {
   }
   if (pg === 3) {
     const G = s.gacha;
+    if (G.one) {   // v32：一種錢，一鍵抽到錢用完（留下一台載具的錢）
+      const P = G.plan, armed = gconf && gconf.n === "all" && gconf.until > performance.now();
+      R.push({ t: `信用點 ${fmt(s.cr)}　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
+      R.push({ t: `一抽 ${fmt(P.cost)}，可抽 ${P.n} 次`, c: th.ink });
+      R.push({ t: P.n < 1 ? "錢還不夠抽" : armed ? `再按一次：全部抽（${P.n} 次）` : `全部抽（${P.n} 次）`, c: P.n < 1 ? th.dim : armed ? th.rec : th.ink, a: () => gachaGo("all") });
+      if (P.keep) R.push({ t: `先留 ${fmt(P.keep)} 買下一台載具`, c: th.dim });
+      R.push({ t: "比身上好的自動換上，其他直接賣掉", c: th.dim });
+      return R;
+    }
     R.push({ t: `霓晶 ${fmt(s.sh)}　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
     for (const n of [1, 10]) {
       const cost = n === 10 ? G.cost10 : G.cost, armed = gconf && gconf.n === n && gconf.until > performance.now();
@@ -1006,6 +1337,15 @@ async function gachaGo(n) {
   const j = await act({ a: "gacha", n }, true);
   if (!j || !j.r) return;
   if (!j.r.ok) { pushToast(j.r.msg, th.rec); return; }
+  if (n === "all") {   // 一鍵抽：只報結果，好的已經換上、其他賣掉了
+    const got = j.r.got || [], eq = got.filter((it) => it.where === "equip");
+    let mr = 0; for (const it of got) mr = Math.max(mr, it.r);
+    fx.push({ k: "gacha", t: 0, r: mr });
+    const best = eq.slice().sort((a, b) => b.r - a.r).slice(0, 2).map((it) => `${RAR[it.r]}「${it.n}」`);
+    pushToast(`抽了 ${got.length} 次，換上 ${eq.length} 件${best.length ? `：${best.join("、")}${eq.length > 2 ? " 等" : ""}` : ""}。其他賣回 ${fmt(j.r.back || 0)} 信用點`, RCOL[mr], 5000);
+    for (const it of eq) logLine(`扭蛋換上：${RAR[it.r]}「${it.n}」`, RCOL[it.r]);
+    return;
+  }
   const got = j.r.got || [];
   let mr = 0;
   for (const it of got) mr = Math.max(mr, it.r);
@@ -1150,6 +1490,28 @@ function iconStrip(t) {
     rect(x, y, 18, 1, c); rect(x, y + 17, 18, 1, c); rect(x, y, 1, 18, c); rect(x + 17, y, 1, 18, c);
     icon8(ic, x + 1, y + 1, 2, on ? th.bg : c);
   });
+  starBox();
+}
+// 線索碎片星星（v32）：這關鑰匙謎題的碎片，一片亮一角，5 片合成關鍵字時整顆閃一下。工牌上就是 10 條線，很省
+const STAR = Array.from({ length: 10 }, (_, i) => { const a = (-90 + i * 36) * Math.PI / 180, r = i % 2 ? 3 : 7; return [Math.round(Math.cos(a) * r), Math.round(Math.sin(a) * r)]; });
+function starProg() {
+  const q = SV.stage.gate, F = SV.frags || [], need = (F[0] && F[0].need) || 5;
+  let n = 0;
+  for (const f of F) if (!q || f.q === q) n = Math.max(n, f.n);
+  return { n: Math.min(5, Math.round(n * 5 / need)), need };
+}
+function starBox() {
+  const x = 176, y = 34, now = performance.now(), fl = flashS > now, on = fl && Math.floor(now / 150) % 2;
+  const P = starProg(), lit = fl ? 5 : P.n, c = "#00FF9C", fc = lit ? c : th.dim;
+  rect(x, y, 18, 18, on ? c : th.card, on ? 1 : 0.85);
+  rect(x, y, 18, 1, fc); rect(x, y + 17, 18, 1, fc); rect(x, y, 1, 18, fc); rect(x + 17, y, 1, 18, fc);
+  const cx = x + 9, cy = y + 9, ink = on ? th.bg : c;
+  for (let i = 0; i < 10; i++) { const a = STAR[i], b = STAR[(i + 1) % 10]; line(cx + a[0], cy + a[1], cx + b[0], cy + b[1], th.dim); }
+  for (let k = 0; k < lit; k++) {   // 亮的角：角的兩條邊＋往中心的一條線
+    const tip = STAR[k * 2], l = STAR[(k * 2 + 9) % 10], r = STAR[k * 2 + 1];
+    line(cx + l[0], cy + l[1], cx + tip[0], cy + tip[1], ink); line(cx + tip[0], cy + tip[1], cx + r[0], cy + r[1], ink);
+    line(cx + tip[0], cy + tip[1], cx + Math.round(tip[0] / 3), cy + Math.round(tip[1] / 3), ink);
+  }
 }
 // 測試加速和跳過鑰匙只有網頁版有，放在框外（框裡只放工牌會顯示的東西）
 function devUI() {
@@ -1163,6 +1525,17 @@ function devUI() {
   bs.onclick = () => testAct({ a: "testSpeed", m: nx });
   bk.textContent = `跳過鑰匙：${TEST.skip ? "開" : "關"}`;
   bk.onclick = () => testAct({ a: "testSkip", on: !TEST.skip });
+  const bl = document.getElementById("devLook"), br = document.getElementById("devRare");
+  const i = PV ? PV_KEYS.indexOf(PV) : -1, nk = PV_KEYS[i + 1] || null;
+  bl.textContent = `看武器：${PV ? LOOKS[PV].n : "身上的"} → ${nk ? LOOKS[nk].n : "身上的"}`;
+  bl.onclick = () => { PV = nk; battle.swap = 0; devUI(); };
+  br.hidden = !PV;
+  br.textContent = `稀有度顏色 ${PV_R + 1}/${RCOL.length}`;
+  br.onclick = () => { PV_R = (PV_R + 1) % RCOL.length; devUI(); };
+  const be = $("devEdit");
+  be.textContent = `調整位置：${EDIT ? "開" : "關"}`;
+  be.onclick = () => { EDIT = !EDIT; devUI(); };
+  editUI();
 }
 function drawNums() {
   for (const e of fx) if (e.k === "num") {
@@ -1268,7 +1641,7 @@ function render(t) {
     bg(SV.stage.scene, t);
     g.clearRect(0, 0, 120, 112);
     const E = en();
-    enemy(battle.boss ? battle.boss.k : battle.kind, battle.pal, E.x, E.y, t, !!battle.boss);
+    enemy(battle.boss ? battle.boss.k : battle.kind, battle.pal, E.x, E.y, t, !!(battle.boss || battle.elite));
     hero(t);
     drawFx(t);
     const sh = battle.shake > 0 ? Math.round(Math.random() * 2 - 1) * 2 : 0;
@@ -1334,6 +1707,36 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowLeft") { if (!anyKeyEatsToast()) setPage(pg - 1); }
   else if (e.key === "Escape") { if (insp) insp = null; else location.href = "/web"; }
 });
+// 調整位置開著的時候，在戰鬥畫面上按住拖 = 移武器／無人機（一格 = 戰鬥畫面的一格，也就是螢幕上的 2 點）
+cv.addEventListener("pointerdown", (e) => {
+  if (!EDIT || !SV || pg !== 0) return;
+  const r = cv.getBoundingClientRect(), y = (e.clientY - r.top) * H / r.height;
+  if (y < BT || y >= BT + BH) return;
+  e.stopImmediatePropagation(); e.preventDefault();
+  const P = heroPose(), k = EDT === "weapon" ? (P.cur ? P.cur.w : null) : EDT === "enemy" ? LAST_E : null;
+  if (EDT !== "drone" && !k) return;
+  if (EDT === "enemy" && EYEPICK) {
+    // 點眼睛：把點的位置換算成在敵人圖上的比例位置，存進 enemyFit.<代號>.eyes
+    const R2 = LAST_ER; if (!R2) return;
+    const bx = (e.clientX - r.left) * W / r.width / 2, by = (y - BT) / 2;
+    const ix = Math.round((bx - R2.dx) / R2.k2), iy = Math.round((by - R2.dy) / R2.k2);
+    if (ix < 0 || iy < 0 || ix >= R2.w || iy >= R2.h) return;
+    const f = (ART.enemyFit && ART.enemyFit[R2.k]) || {}, ey = Array.isArray(f.eyes) && f.eyes.length < 2 ? f.eyes.slice() : [];
+    ey.push([Math.round((ix / R2.w) * 1000) / 1000, Math.round((iy / R2.h) * 1000) / 1000]); tweakEnemy(R2.k, { eyes: ey }); editUI(); return; // 存比例（0~1），重新縮圖也對得上
+  }
+  const s0 = EDT === "drone" ? xy(ART.drone) : EDT === "enemy" ? xy(ART.enemyFit && ART.enemyFit[k] && ART.enemyFit[k].offset) : xy(ART.weapon && ART.weapon[k] && ART.weapon[k].offset);
+  DRAG = { id: e.pointerId, k, t: EDT, s0, x0: e.clientX, y0: e.clientY, sx: W / r.width / 2, sy: H / r.height / 2 };
+  cv.setPointerCapture && cv.setPointerCapture(e.pointerId);
+}, true);
+cv.addEventListener("pointermove", (e) => {
+  if (!DRAG || e.pointerId !== DRAG.id) return;
+  const v = [DRAG.s0[0] + Math.round((e.clientX - DRAG.x0) * DRAG.sx), DRAG.s0[1] + Math.round((e.clientY - DRAG.y0) * DRAG.sy)];
+  if (DRAG.t === "enemy") tweakEnemy(DRAG.k, { offset: v }); else if (DRAG.k) tweakWeapon(DRAG.k, { offset: v }); else tweakDrone(v);
+  editUI();
+});
+const dragEnd = (e) => { if (DRAG && e.pointerId === DRAG.id) { DRAG = null; editUI(); } };
+cv.addEventListener("pointerup", dragEnd);
+cv.addEventListener("pointercancel", dragEnd);
 // 點畫面：名字標籤換頁、小格跳頁、點選項、點九宮格
 cv.addEventListener("pointerdown", (e) => {
   const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;

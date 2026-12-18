@@ -22,7 +22,7 @@ static const setting_def_t DEFS[SET_COUNT] = {
     [SET_SPEAK]  = { "語音", "speak", 0, 2, { "開啟", "關閉" } },
     [SET_VOICE]  = { "聲音", "voice", 0, 2, { "曉臻", "曉雨" } },
     [SET_PITCH]  = { "音調", "pitch", 2, 4, { "原聲", "稍高", "高", "更高" } },
-    [SET_SPEED]  = { "語速", "speed", 1, 3, { "慢", "正常", "快" } },
+    [SET_SPEED]  = { "語速", "speed", 2, 3, { "慢", "正常", "快" } },
     [SET_DEV]    = { "開發者模式", "dev", 0, 3, { "關閉", "開啟", "開+Edge" } },
 };
 
