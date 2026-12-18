@@ -912,7 +912,7 @@ function keyDown(k) {
     }
     return;
   }
-  // 上下鍵：音量 ±10；上下上下 2 秒內按完＝隱藏表情；按住 2 秒＝設定（下）／關螢幕（上）
+  // 上下鍵：音量 ±10；上下上下 2 秒內按完＝隱藏表情；按住 2 秒＝設定（下）／去冒險（上，v26）
   eggKeys.push({ k, t: Date.now() });
   if (eggKeys.length > 4) eggKeys.shift();
   if (eggKeys.length === 4 && eggKeys.map((e) => e.k).join() === "up,down,up,down" && eggKeys[3].t - eggKeys[0].t < EGG_SEQ_MS) {
@@ -926,7 +926,7 @@ function keyDown(k) {
     if (!held[k] || turn || rec) return;
     volume = volBefore; localStorage.setItem("vol", String(volume)); setVolumeOut();
     if (k === "down") openMenu();
-    else { screenOff = true; applyBright(); }
+    else location.href = "/web/game";
   }, HOLD_MS);
 }
 function keyUp(k) {

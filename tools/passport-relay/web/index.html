@@ -18,6 +18,7 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
 .bar input{flex:1;min-width:0;background:var(--card);color:var(--ink);border:1px solid var(--c);padding:10px;font:16px inherit;font-family:inherit;border-radius:0}
 .bar button{background:var(--card);color:var(--c);border:1px solid var(--c);padding:0 14px;font:15px inherit;font-family:inherit;cursor:pointer}
 .hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.5}
+.adv{display:inline-block;margin-top:6px;color:#FCEE0A;border:1px solid #FCEE0A;padding:3px 12px;text-decoration:none;font-size:13px}
 #login{position:fixed;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center}
 #login .box{width:280px;border:1px solid var(--c);padding:16px;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px))}
 #login .tag{display:inline-block;background:var(--c);color:var(--bg);font-weight:700;padding:2px 10px}
@@ -34,7 +35,7 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
     <div class="key" id="kDn">▼</div>
   </div>
   <div class="bar" id="bar"><input id="in" maxlength="200" placeholder="打字跟晞亞說…" autocomplete="off" enterkeyhint="send"><button id="send">送出</button></div>
-  <div class="hint">按住「確認」或空白鍵說話，▲▼ 或方向鍵調音量<br>按住 ▼ 2 秒打開設定，按住 ▲ 2 秒關螢幕</div>
+  <div class="hint">按住「確認」或空白鍵說話，▲▼ 或方向鍵調音量<br>按住 ▼ 2 秒打開設定，按住 ▲ 2 秒去冒險<br><a class="adv" href="/web/game">⚔ 冒險（公測）</a></div>
 </div>
 <div id="login"><div class="box"><span class="tag">晞亞811</span>
   <input id="pw" type="password" placeholder="密碼" autocomplete="current-password">

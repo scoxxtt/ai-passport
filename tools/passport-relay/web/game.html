@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05060A">
+<title>晞亞・霓港夜行</title>
+<style>
+:root{--c:#00F0FF;--y:#FCEE0A;--bg:#05060A;--card:#0E1018;--ink:#E6F9FF;--dim:#5F7A85;--rec:#FF2A6D;--line:#1a2230}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:#000;color:var(--ink);font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;font-size:14px}
+.wrap{max-width:500px;margin:0 auto;padding:8px 8px calc(16px + env(safe-area-inset-bottom))}
+.top{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.top a{color:var(--c);text-decoration:none;border:1px solid var(--c);padding:3px 8px;font-size:13px}
+.top .t{flex:1;color:var(--y);font-weight:700;letter-spacing:1px}
+#cv{width:100%;aspect-ratio:240/180;display:block;background:var(--bg);image-rendering:pixelated;image-rendering:crisp-edges;border:1px solid var(--line)}
+.res{display:flex;flex-wrap:wrap;gap:4px 10px;margin:6px 0;font-size:12.5px;color:var(--dim)}
+.res b{color:var(--ink);font-weight:600}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin:8px 0}
+.tabs button{flex:1 0 18%;background:var(--card);color:var(--dim);border:1px solid var(--line);padding:7px 0;font:inherit;cursor:pointer}
+.tabs button.on{color:var(--bg);background:var(--c);border-color:var(--c);font-weight:700}
+.panel{background:var(--card);border:1px solid var(--line);padding:10px;min-height:120px}
+.row{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row .m{flex:1;min-width:0}
+.row .s{font-size:12px;color:var(--dim)}
+button.b{background:transparent;color:var(--c);border:1px solid var(--c);padding:4px 10px;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}
+button.b.y{color:var(--y);border-color:var(--y)}
+button.b.r{color:var(--rec);border-color:var(--rec)}
+button.b:disabled{opacity:.35;cursor:default}
+h3{margin:4px 0 8px;font-size:14px;color:var(--y)}
+.note{font-size:12px;color:var(--dim);line-height:1.6}
+.r0{color:#9AA6AE}.r1{color:#00F0FF}.r2{color:#B26BFF}.r3{color:#FCEE0A}.r4{color:#FF3D7F}
+.news div{padding:3px 0;font-size:13px;border-bottom:1px dashed var(--line)}
+.kw{display:inline-block;border:1px solid var(--y);color:var(--y);padding:2px 8px;margin:3px;font-weight:700}
+.kw.used{border-color:var(--dim);color:var(--dim);text-decoration:line-through}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--c);color:var(--bg);padding:8px 14px;font-weight:700;display:none;z-index:9;max-width:90%}
+#dlg{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;z-index:8}
+#dlg .box{width:min(92vw,420px);border:1px solid var(--y);background:var(--bg);padding:14px}
+#dlg .box p{line-height:1.7;margin:8px 0 14px}
+select{background:var(--card);color:var(--ink);border:1px solid var(--c);padding:4px;font:inherit}
+.bar{height:6px;background:#1b2330;margin-top:4px}.bar i{display:block;height:100%;background:var(--c)}
+</style></head><body>
+<div class="wrap">
+  <div class="top"><a href="/web">← 回到晞亞</a><span class="t">霓港夜行 <span style="font-size:11px;color:var(--dim)">公測</span></span><a href="/web/game/save">備份</a></div>
+  <canvas id="cv" width="240" height="180"></canvas>
+  <div class="res" id="res"></div>
+  <div class="tabs" id="tabs"></div>
+  <div class="panel" id="panel">讀取中…</div>
+</div>
+<div id="toast"></div>
+<div id="dlg"><div class="box"><div id="dlgt" style="color:var(--y);font-weight:700"></div><p id="dlgb"></p><button class="b y" id="dlgok">好</button></div></div>
+<script>
+"use strict";
+// ============ 小工具 ============
+const $ = (id) => document.getElementById(id);
+const RAR = ["N", "R", "SR", "SSR", "UR"];
+const RCOL = ["#9AA6AE", "#00F0FF", "#B26BFF", "#FCEE0A", "#FF3D7F"];
+const SLOT = { gun: "主武器", blade: "近戰武器", arm: "手臂義體", neural: "神經義體", frame: "骨架義體", chip: "戰術晶片", drone: "無人機" };
+const SLOTS = Object.keys(SLOT);
+const UNITS = [[1e16, "京"], [1e12, "兆"], [1e8, "億"], [1e4, "萬"]];
+function fmt(n) {
+  n = Number(n) || 0;
+  if (Math.abs(n) >= 1e20) return n.toExponential(2).replace("e+", "e");
+  for (const [v, u] of UNITS) if (Math.abs(n) >= v) { const x = n / v; return (x >= 100 ? x.toFixed(0) : x.toFixed(x >= 10 ? 1 : 2)) + u; }
+  return Math.round(n).toLocaleString();
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function toast(m) { const t = $("toast"); t.textContent = m; t.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => (t.style.display = "none"), 2200); }
+function dialog(title, body, cb) { $("dlgt").textContent = title; $("dlgb").textContent = body; $("dlg").style.display = "flex"; $("dlgok").onclick = () => { $("dlg").style.display = "none"; cb && cb(); }; }
+function ago(ms) { const m = Math.round(ms / 60000); return m < 60 ? m + " 分鐘" : (m / 60).toFixed(1) + " 小時"; }
+function statLine(st) {
+  const o = [];
+  if (st.atk) o.push("攻 " + fmt(st.atk)); if (st.hp) o.push("血 " + fmt(st.hp)); if (st.def) o.push("防 " + fmt(st.def)); if (st.ddps) o.push("無人機 " + fmt(st.ddps) + "/秒");
+  if (st.aps) o.push("攻速 " + (st.aps > 0 ? "+" : "") + Math.round(st.aps * 100) + "%"); if (st.crit) o.push("爆擊 +" + Math.round(st.crit * 100) + "%"); if (st.cdmg) o.push("爆傷 +" + Math.round(st.cdmg * 100) + "%");
+  if (st.ram) o.push("RAM +" + Math.round(st.ram)); if (st.regen) o.push("RAM 回復 +" + st.regen.toFixed(1)); if (st.drop) o.push("掉寶 +" + Math.round(st.drop * 100) + "%");
+  if (st.aoe) o.push("範圍 +" + Math.round(st.aoe * 100) + "%"); if (st.brk) o.push("破甲 +" + Math.round(st.brk * 100) + "%"); if (st.hack) o.push("駭客 +" + Math.round(st.hack * 100) + "%"); if (st.stun) o.push("暈眩 +" + Math.round(st.stun * 100) + "%");
+  if (st.cr) o.push("信用點 +" + Math.round(st.cr * 100) + "%"); if (st.xp) o.push("經驗 +" + Math.round(st.xp * 100) + "%"); if (st.shield) o.push("護盾 +" + Math.round(st.shield * 100) + "%");
+  return o.join("・");
+}
+
+// ============ 伺服器 ============
+let S = null, tab = "adv", busy = false, lastFetch = 0;
+async function api(path, body) {
+  const r = await fetch("/web/game/" + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
+  if (r.status === 401) { location.href = "/web"; throw new Error("login"); }
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || "伺服器錯誤");
+  return j;
+}
+async function refresh(first) {
+  try {
+    const j = await api("state");
+    setState(j.s);
+    lastFetch = Date.now();
+    if (j.s.rep && first) {
+      const r = j.s.rep;
+      toast(`離開的 ${ago(r.ms)}：打倒 ${fmt(r.kills)} 個敵人，信用點 +${fmt(r.cr)}` + (r.capped ? "（到離線上限了）" : ""));
+    }
+  } catch (e) { if (e.message !== "login") $("panel").textContent = "讀取失敗：" + e.message; }
+}
+async function act(a) {
+  if (busy) return;
+  busy = true;
+  try {
+    const j = await api("act", a);
+    if (j.r && j.r.msg) toast(j.r.msg);
+    if (j.r && j.r.got) showGot(j.r.got);
+    setState(j.s);
+  } catch (e) { if (e.message !== "login") toast(e.message); }
+  busy = false;
+}
+function showGot(list) {
+  const best = list.reduce((m, x) => Math.max(m, x.r), 0);
+  dialog("抽到了", list.map((x) => `${RAR[x.r]}「${x.n}」`).join("、"));
+  fx.push({ k: "gacha", t: 0, r: best });
+}
+function setState(s) {
+  const prevG = S ? S.g : s.g;
+  S = s;
+  if (battle.g !== s.g || battle.boss !== !!s.boss) newEnemy(prevG !== s.g);
+  renderRes();
+  renderPanel();
+  if (!s.region.seen) dialog(s.region.name, s.region.intro, () => act({ a: "seen", r: s.region.id }));
+}
+
+// ============ 資源列、分頁 ============
+function renderRes() {
+  const s = S;
+  const buff = s.buffs.chat ? `<span style="color:var(--y)">聊天加成 +${s.buffs.chat}%</span>` : `<span>跟她聊天可得加成</span>`;
+  $("res").innerHTML = `<span>Lv <b>${s.lv}</b></span><span>戰力 <b>${fmt(s.stats.cp)}</b></span><span>信用點 <b>${fmt(s.cr)}</b></span>` +
+    `<span>霓晶 <b>${fmt(s.sh)}</b></span><span>零件 <b>${fmt(s.scrap)}</b></span><span>原始碼 <b>${fmt(s.code)}</b></span>${buff}`;
+}
+const TABS = [["adv", "冒險"], ["gear", "裝備"], ["hack", "駭客"], ["shop", "商店"], ["gacha", "抽獎"], ["veh", "載具"], ["clue", "線索"], ["task", "任務"]];
+function renderTabs() {
+  $("tabs").innerHTML = TABS.map(([k, n]) => `<button data-t="${k}" class="${k === tab ? "on" : ""}">${n}</button>`).join("");
+}
+$("tabs").onclick = (e) => { const t = e.target.dataset.t; if (t) { tab = t; renderTabs(); renderPanel(); } };
+$("panel").onclick = (e) => {
+  const b = e.target.closest("button[data-a]");
+  if (!b || b.disabled) return;
+  const a = JSON.parse(b.dataset.a);
+  if (b.dataset.ask && !confirm(b.dataset.ask)) return;
+  act(a);
+};
+$("panel").onchange = (e) => { if (e.target.id === "sellMode") act({ a: "sellMode", m: +e.target.value }); };
+const B = (label, a, cls = "", dis = false, ask = "") => `<button class="b ${cls}" data-a='${esc(JSON.stringify(a))}' ${dis ? "disabled" : ""} ${ask ? `data-ask="${esc(ask)}"` : ""}>${label}</button>`;
+
+function renderPanel() {
+  if (!S) return;
+  const s = S, P = $("panel");
+  const f = { adv: pAdv, gear: pGear, hack: pHack, shop: pShop, gacha: pGacha, veh: pVeh, clue: pClue, task: pTask }[tab];
+  P.innerHTML = f(s);
+}
+function pAdv(s) {
+  const nb = s.nextBoss;
+  let st = `<h3>${esc(s.region.name)}・第 ${s.g} 關</h3>`;
+  st += `<div class="note">這關進度 ${s.k}/${s.need}　最遠第 ${s.best} 關　平均 ${s.fight.tk} 秒打倒一隻</div>`;
+  if (s.blocked === "gate" && nb) st += `<div class="note" style="color:var(--y)">前面的 BOSS「${esc(nb.n)}」被擋住了：要先跟晞亞解開${esc(nb.gateName)}的謎題（劇情模式）。線索分頁的關鍵字可以拿去問她。</div>`;
+  else if (s.blocked === "boss" && nb) st += `<div class="note" style="color:var(--rec)">BOSS「${esc(nb.n)}」打輸了，正在前一關練功，${s.bossAt > s.now ? "大約 " + ago(s.bossAt - s.now) + " 後" : "等一下"}會自動再挑戰。</div>`;
+  else if (s.blocked === "slow" || s.blocked === "weak") st += `<div class="note" style="color:var(--rec)">這裡的敵人有點硬，先掛機變強：強化部位、升級駭客程式或換載具都有幫助。</div>`;
+  st += `<div style="margin:8px 0;display:flex;gap:6px">${s.hold ? B("繼續往前推", { a: "push" }, "y") : B("停在這關掛機", { a: "farm" })}</div>`;
+  st += `<div class="note">離線最多補算 ${ago(s.offCap)}（換更好的載具可以拉長）。${s.buffs.chat ? "" : "今天跟晞亞聊過天，接下來 4 小時攻擊和掉寶都會提升。"}</div>`;
+  st += `<h3 style="margin-top:12px">最近發生的事</h3><div class="news">` + (s.news.map((n) => `<div>${esc(n.m)}</div>`).join("") || `<div class="note">還沒有</div>`) + "</div>";
+  return st;
+}
+function itemRow(it, btns) {
+  const look = it.w || it.role ? ` <span class="s">[${esc(LOOKS[it.w] ? LOOKS[it.w].n : "")}${it.w && it.role ? "・" : ""}${esc(it.role || "")}]</span>` : "";
+  return `<div class="row"><div class="m"><span class="r${it.r}">${RAR[it.r]}「${esc(it.n)}」</span>${look} <span class="s">關卡 ${it.ilv}${it.lock ? "・已鎖" : ""}</span><div class="s">${statLine(it.st)}</div></div>${btns}</div>`;
+}
+function pGear(s) {
+  let h = `<h3>身上的裝備</h3><div class="note">強化的是「部位」：換了更好的裝備，強化等級還在。每級 ×1.05。</div>`;
+  for (const sl of SLOTS) {
+    const it = s.eq[sl], u = s.slv[sl];
+    const enh = B(`強化 +${u.lv}（${fmt(u.cost.cr)}）`, { a: "enhance", slot: sl }, "y", s.cr < u.cost.cr);
+    h += it ? itemRow(it, enh).replace('<div class="m">', `<div class="m"><span class="s">${SLOT[sl]}</span><br>`) : `<div class="row"><div class="m"><span class="s">${SLOT[sl]}</span><br>（空）</div>${enh}</div>`;
+  }
+  h += `<h3 style="margin-top:12px">設定</h3><div class="row"><div class="m">自動換上比較強的裝備</div>${B(s.auto ? "開" : "關", { a: "auto", on: !s.auto }, s.auto ? "y" : "")}</div>`;
+  h += `<div class="row"><div class="m">自動賣掉比較弱的</div><select id="sellMode">${["關", "N", "N、R", "SR 以下"].map((x, i) => `<option value="${i}" ${s.sell === i ? "selected" : ""}>${x}</option>`).join("")}</select></div>`;
+  h += `<div class="row"><div class="m">${B("全部換上最強的", { a: "autoEquipNow" })}</div>${B("賣掉背包裡比較弱的", { a: "sellWeak" }, "r", false, "背包裡比身上弱、沒上鎖的裝備全部賣掉？")}</div>`;
+  const bag = [...s.bag].sort((a, b) => b.r - a.r || b.ilv - a.ilv);
+  h += `<h3 style="margin-top:12px">背包（${bag.length}）</h3><div class="note">沒有格數限制；超過 400 件時會自動賣掉最舊最弱、沒上鎖的（UR 不會動）。</div>`;
+  for (const it of bag.slice(0, 60)) h += itemRow(it, `<div style="display:flex;flex-direction:column;gap:4px">${B("裝上", { a: "equip", id: it.id })}${B(it.lock ? "解鎖" : "上鎖", { a: "lock", id: it.id })}${B("賣 " + fmt(it.sell.cr), { a: "sell", id: it.id }, "r", it.lock)}</div>`);
+  if (bag.length > 60) h += `<div class="note">還有 ${bag.length - 60} 件比較弱的沒列出來</div>`;
+  return h;
+}
+function pHack(s) {
+  let h = `<h3>駭客程式</h3><div class="note">最多同時裝 3 個，戰鬥中自動施放，共用 RAM（${s.stats.ram}，每秒回復 ${s.stats.regen}）。RAM 不夠時施放會變慢，現在效率 ${s.stats.util}%。</div>`;
+  const on = s.skills.filter((x) => x.on).length;
+  for (const k of s.skills) {
+    const btn = !k.learned ? `<span class="s">Lv ${k.lv} 解鎖</span>`
+      : `<div style="display:flex;flex-direction:column;gap:4px">${B(k.on ? "卸下" : "裝上", { a: "skill", id: k.id, on: !k.on }, k.on ? "y" : "", !k.on && on >= 3)}${B(`升級（${k.cost.code} 原始碼、${fmt(k.cost.cr)}）`, { a: "skillUp", id: k.id }, "", s.code < k.cost.code || s.cr < k.cost.cr)}</div>`;
+    h += `<div class="row"><div class="m">${k.on ? "▶ " : ""}<b>${esc(k.n)}</b> <span class="s">Lv.${k.slv}・RAM ${k.ram}・冷卻 ${k.cd} 秒</span><div class="s">${esc(k.d)}</div></div>${btn}</div>`;
+  }
+  return h;
+}
+function pShop(s) {
+  let h = `<h3>黑市</h3><div class="note">每 4 小時換一批，${ago(Math.max(0, s.shop.next - s.now))}後更新。</div>`;
+  for (const it of s.shop.items) h += itemRow(it, it.sold ? `<span class="s">已買</span>` : B("買 " + fmt(it.price), { a: "shopBuy", id: it.id }, "y", s.cr < it.price));
+  h += `<div style="margin:8px 0">${B(`花 ${s.shop.rr} 霓晶換一批`, { a: "shopReroll" }, "", s.sh < s.shop.rr)}</div>`;
+  h += `<h3 style="margin-top:12px">消耗品</h3>`;
+  for (const b of s.boosts) h += `<div class="row"><div class="m"><b>${esc(b.n)}</b><div class="s">${esc(b.d)}${b.until > s.now ? "・還剩 " + ago(b.until - s.now) : ""}</div></div>${B("買 " + fmt(b.price), { a: "boost", k: b.k }, "y", s.cr < b.price)}</div>`;
+  h += `<div class="note" style="margin-top:8px">黑市和抽獎都不賣線索：線索只能在冒險裡打。</div>`;
+  return h;
+}
+function pGacha(s) {
+  const g = s.gacha;
+  let h = `<h3>神經彩券</h3><div class="note">用霓晶抽裝備，裝備等級跟著你目前最遠的關卡。機率：R ${g.rates[1]}%・SR ${g.rates[2]}%・SSR ${g.rates[3]}%・UR ${g.rates[4]}%。<br>保底：${g.pityMax} 抽內一定有 SSR 以上（目前 ${g.pity}/${g.pityMax}）。</div>`;
+  h += `<div style="display:flex;gap:8px;margin:10px 0">${B(`抽 1 次（${g.cost} 霓晶）`, { a: "gacha", n: 1 }, "", s.sh < g.cost)}${B(`抽 10 次（${g.cost10} 霓晶）`, { a: "gacha", n: 10 }, "y", s.sh < g.cost10)}</div>`;
+  h += `<div class="note">霓晶來源：打怪偶爾掉、第一次打倒 BOSS、每日任務。</div>`;
+  return h;
+}
+function pVeh(s) {
+  const v = s.veh;
+  let h = `<h3>載具</h3><div class="note">載具讓晞亞在敵人之間移動更快，也能拉長離線補算的時間。</div>`;
+  h += `<div class="row"><div class="m">現在：<b>${esc(v.cur.n)}</b><div class="s">移動 ×${v.cur.speed}・離線上限 ${v.cur.off} 小時${v.cur.cr ? "・信用點 +" + Math.round(v.cur.cr * 100) + "%" : ""}${v.cur.drop ? "・掉寶 +" + Math.round(v.cur.drop * 100) + "%" : ""}</div></div></div>`;
+  if (v.next) h += `<div class="row"><div class="m">下一台：<b>${esc(v.next.n)}</b><div class="s">移動 ×${v.next.speed}・離線上限 ${v.next.off} 小時${v.next.cr ? "・信用點 +" + Math.round(v.next.cr * 100) + "%" : ""}${v.next.drop ? "・掉寶 +" + Math.round(v.next.drop * 100) + "%" : ""}<br>需要 ${fmt(v.next.cost)} 信用點、${fmt(v.next.scrap)} 零件</div></div>${B("買下", { a: "vehicle" }, "y", s.cr < v.next.cost || s.scrap < v.next.scrap)}</div>`;
+  else h += `<div class="note">已經是最好的載具了。</div>`;
+  h += `<div class="note" style="margin-top:8px">零件來源：賣裝備、打 BOSS。</div>`;
+  return h;
+}
+function pClue(s) {
+  let h = `<h3>關鍵字</h3><div class="note">冒險裡掉的線索碎片集滿 3 片會合成一個關鍵字。在劇情模式跟晞亞聊天時說出這個詞，就算問中那條線索。關鍵字只是提示，不是答案。</div><div style="margin:8px 0">`;
+  h += s.keys.map((k) => `<span class="kw ${k.used ? "used" : ""}" title="${esc(k.qn)}">${esc(k.w)}</span>`).join("") || `<span class="note">還沒有關鍵字</span>`;
+  h += `</div><h3>碎片</h3>`;
+  h += s.frags.map((f) => `<div class="row"><div class="m">${esc(f.qn)} 的線索碎片<div class="bar"><i style="width:${(100 * f.n) / f.need}%"></i></div></div><span class="s">${f.n}/${f.need}</span></div>`).join("") || `<div class="note">還沒有碎片。碎片只在還沒解開的謎題所在區域掉落；每區最後兩隻 BOSS 會直接掉主線的關鍵線索。</div>`;
+  return h;
+}
+function pTask(s) {
+  let h = `<h3>每日任務</h3><div class="note">台灣時間每天 0 點重置。</div>`;
+  for (const m of s.missions) h += `<div class="row"><div class="m">${esc(m.n)}<div class="bar"><i style="width:${(100 * m.prog) / m.need}%"></i></div></div>${m.done ? `<span class="s">已領</span>` : B(`領 ${m.sh} 霓晶`, { a: "claim", k: m.k }, "y", m.prog < m.need)}</div>`;
+  h += `<h3 style="margin-top:12px">紀錄</h3><div class="note">打倒敵人 ${fmt(s.stat.kills)}・BOSS ${s.stat.bosses}・抽獎 ${s.stat.pulls} 次・總掛機 ${ago(s.stat.play)}</div>`;
+  h += `<div class="note" style="margin-top:8px">公測不刪檔：之後改版存檔會自動升級。右上角「備份」可以下載一份存檔。</div>`;
+  return h;
+}
+
+// ============ 戰鬥畫面（畫布 240×180，像素用程式畫的暫代圖）============
+const cv = $("cv"), g = cv.getContext("2d");
+g.imageSmoothingEnabled = false;
+const battle = { g: 0, boss: false, hp: 1, max: 1, name: "", kind: "", pal: 0, bossKind: "", t: 0, nextHit: 0, nextSkill: {}, nextEnemy: 1.5, lines: [], heroHp: 1, swing: 0, hurt: 0, enemyHurt: 0, dead: 0, walk: 0, cast: null, hitN: 0, show: 0 };
+const fx = [];
+const PALS = [   // 每區的怪物顏色（同一張圖換色）
+  { a: "#FF2A6D", b: "#2A2F45", c: "#FCEE0A" },
+  { a: "#3FA7A0", b: "#2C2A24", c: "#FF8A3D" },
+  { a: "#E8F0F5", b: "#4A5A70", c: "#00F0FF" },
+  { a: "#9B5CFF", b: "#121022", c: "#00FF9C" },
+];
+function say(t) { battle.lines.push(t); if (battle.lines.length > 2) battle.lines.shift(); }
+function newEnemy(stageChanged) {
+  const s = S;
+  if (!s) return;
+  battle.g = s.g;
+  battle.boss = !!s.boss;
+  battle.max = battle.hp = 1;
+  battle.name = s.boss ? s.boss.n : s.mob.n;
+  battle.kind = s.boss ? s.boss.k : s.mob.k;
+  battle.pal = s.mob.pal;
+  battle.enemyHurt = 0; battle.dead = 0; battle.walk = stageChanged ? 1.2 : 0.6;
+  battle.heroHp = 1;
+  battle.show = 0;
+  if (s.boss) { say(`BOSS「${s.boss.n}」出現了！`); if (s.boss.line) say(`「${s.boss.line}」`); }
+  else say(`野生的${s.mob.n}出現了！`);
+}
+// 武器外觀表（資料表，之後可以自己加新的一行）：一種外觀一張灰階圖，稀有度只換顏色。
+//   b：她拿這把武器時用哪一套身體（1 手槍類單手、2 長槍類雙手、3 近戰單手；左手扶膝）；fx：攻擊特效（shot 子彈、burst 連發、pellet 散彈、beam 光束、rail 電磁軌、
+//   lob 拋射爆炸、slash 斬擊波、wave 大斬擊波、whip 甩線、shock 拳壓衝擊波、zap 電流）；len/th：沒有美術檔時程式畫的長度和粗細
+// 她不會衝到敵人面前：躲在掩體後面，起身攻擊，近戰武器也是把斬擊波、衝擊波打過去。
+const LOOKS = {
+  pistol: { n: "手槍", b: 1, fx: "shot", len: 7, th: 2 },
+  smart: { n: "智慧槍", b: 1, fx: "shot", home: 1, len: 8, th: 2, dot: 1 },
+  smg: { n: "衝鋒槍", b: 1, fx: "burst", len: 9, th: 3 },
+  disruptor: { n: "干擾槍", b: 1, fx: "zap", len: 9, th: 3, dot: 1 },
+  rifle: { n: "步槍", b: 2, fx: "burst", len: 15, th: 2 },
+  shotgun: { n: "霰彈槍", b: 2, fx: "pellet", len: 13, th: 3 },
+  sniper: { n: "狙擊槍", b: 2, fx: "beam", thin: 1, len: 19, th: 2 },
+  rail: { n: "軌道槍", b: 2, fx: "rail", len: 16, th: 3, coil: 1 },
+  launcher: { n: "發射器", b: 2, fx: "lob", len: 14, th: 4 },
+  cannon: { n: "重砲", b: 2, fx: "beam", len: 18, th: 5, coil: 1 },
+  knife: { n: "短刀", b: 3, fx: "slash", len: 7, th: 1, blade: 1 },
+  katana: { n: "太刀", b: 3, fx: "slash", big: 1, len: 16, th: 1, blade: 1 },
+  baton: { n: "警棍", b: 3, fx: "zap", len: 10, th: 2, blade: 1, dot: 1 },
+  wire: { n: "單分子線", b: 3, fx: "whip", len: 4, th: 2 },
+  fist: { n: "動力拳套", b: 3, fx: "shock", fist: 1 },
+  saw: { n: "鏈鋸", b: 3, fx: "wave", len: 13, th: 3, blade: 1 },
+  glaive: { n: "長柄刀", b: 3, fx: "wave", big: 1, len: 20, th: 1, blade: 1 },
+  hydraulic: { n: "強化臂" }, mantis: { n: "刀臂" }, quickdraw: { n: "快拔臂" }, armpod: { n: "飛彈艙" },
+  bee: { n: "蜂型" }, shield: { n: "盾型" }, turret: { n: "炮台" },
+};
+function weapon() {   // 畫面上的武器（顏色看稀有度）；沒寫在表裡的新外觀：槍用手槍的樣子、刀用短刀的樣子
+  const one = (it, def) => (it ? { w: it.w || def, r: it.r, L: LOOKS[it.w] && LOOKS[it.w].b ? LOOKS[it.w] : LOOKS[def] } : null);
+  return S ? { gun: one(S.eq.gun, "pistol"), blade: one(S.eq.blade, "knife"), drone: one(S.eq.drone, "bee") } : {};
+}
+// ---- 美術檔（有就用，沒有就用程式畫的暫代圖）：/web/game/art.json ----
+// { hero: { "1": 手槍類, "2": 長槍類, "3": 近戰 }，每套身體 = { src, fw, fh,
+//            rows: { idle:[列,張數,每秒], attack:[...], hurt:[...], special:[...] },
+//            hand: { idle:[[x,y],[x,y]], attack:[[x,y],[x,y]], hurt:[[x,y]], special:[[x,y]] },   ← 每一格的握把位置（格子裡的像素座標；建議一格 80x80，腳底在第 78 列）
+//            fore: { idle:[[x,y],...], ... },   ← 長槍類才要：每一格前手（扶護木那隻手）的位置
+//            front: { src },   ← 長槍類才要：前手那一層，跟身體同樣的格子排法，畫在武器上面
+//            flip: false }   ← flip：整組左右翻轉（注意：連瞄準方向也會翻）
+//          "guard": { src, fw, fh, n, flip }   ← 受傷（擋格）：雙手交叉擋在臉前、不拿武器；三套身體共用，n 張橫排輪流用
+//          "hack": { src, cast:[x,y], flip }   ← 駭客技能：畫面右邊那隻手往前伸、張開手掌；三套共用一張，cast = 手掌位置
+//          （沒有 guard／hack 時，退回用每套身體表裡的 hurt／special 那一列）
+//   weapon: { <外觀>: { src, grip:[x,y], muzzle:[x,y], fore:[x,y] } }（灰階、槍口朝右上，畫面上依稀有度上色；
+//            長槍有 fore（護木位置）時，會轉一點角度讓握把和護木都對上她的兩隻手）,
+//   cover: { <區域編號>: { src, dx, dy } }（掩體，一區一張）,
+//   mob: { <種類>: { src, fw, fh, n } }, boss: { <種類>: {...} } }
+let ART = {};
+const IMG = {};
+function img(src) { if (!IMG[src]) { const i = new Image(); i.src = src; IMG[src] = i; } return IMG[src].complete && IMG[src].naturalWidth ? IMG[src] : null; }
+const TINT = {};
+function tinted(src, col) {   // 灰階武器圖 × 稀有度顏色
+  const k = src + col;
+  if (TINT[k]) return TINT[k];
+  const im = img(src);
+  if (!im) return null;
+  const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+  const x = c.getContext("2d"); x.drawImage(im, 0, 0); x.globalCompositeOperation = "multiply"; x.fillStyle = col; x.fillRect(0, 0, c.width, c.height);
+  x.globalCompositeOperation = "destination-in"; x.drawImage(im, 0, 0);
+  return (TINT[k] = c);
+}
+function sheet(def, anim, t, x, y) {   // 畫一張動畫格；沒有圖回傳 false
+  if (!def) return false;
+  const im = img(def.src), a = (def.anim && (def.anim[anim] || def.anim.idle)) || [0, def.n || 1, 6];
+  if (!im) return false;
+  const f = Math.floor(t * a[2]) % a[1];
+  g.drawImage(im, f * def.fw, a[0] * def.fh, def.fw, def.fh, Math.round(x), Math.round(y), def.fw, def.fh);
+  return true;
+}
+fetch("/web/game/art.json").then((r) => (r.ok ? r.json() : {})).then((j) => { ART = j || {}; }).catch(() => {});
+// 攻擊：主武器打幾下、換近戰武器打幾下（有裝才換）。起身瞄準 → 開火那一格才出特效和扣血
+function heroAttack() {
+  const w = weapon(), b = battle;
+  b.hitN++;
+  if (b.useMelee ? b.hitN % 2 === 0 : b.hitN % 4 === 0) { if (w.blade && w.gun) { b.useMelee = !b.useMelee; b.swap = 0.2; } }
+  if (!w.gun) b.useMelee = true;
+  if (!w.blade) b.useMelee = false;
+  const cur = b.useMelee ? w.blade : w.gun;
+  b.swing = 0.42;
+  b.pend = { cur, crit: Math.random() < S.stats.crit / 100 };
+}
+function fire(p) {
+  const b = battle, s = S, L = p.cur ? p.cur.L : null, r = p.cur ? p.cur.r : 0;
+  const m = muzzle(), tx = b.boss ? 180 : 182, ty = b.boss ? 38 : 50;
+  const e = { k: L ? L.fx : "shock", t: 0, r, x0: m[0], y0: m[1], x1: tx, y1: ty, L: L || {}, cr: p.crit ? 1.6 : 1 };   // 爆擊：特效放大、畫面震一下
+  fx.push(e);
+  fx.push({ k: "flash", t: 0, x: m[0], y: m[1], r, big: L && L.b === 2 });
+  if ((L && (L.fx === "beam" || L.fx === "rail" || L.fx === "lob") && L.th >= 3) || p.crit) b.shake = 0.18;
+  const per = 1 / Math.max(0.3, s.fight.tk * s.stats.aps);
+  const delay = e.k === "beam" || e.k === "rail" || e.k === "zap" || e.k === "whip" ? 0.02 : e.k === "lob" ? 0.35 : 0.16;
+  b.hitAt = { t: delay, frac: per * (0.85 + Math.random() * 0.3), crit: p.crit };
+  if (b.hitN % 4 === 1) say(`晞亞用${L ? L.n : "拳頭"}攻擊！`);
+}
+function hitEnemy(frac, crit) {
+  battle.hp = Math.max(0, battle.hp - frac * (crit ? 1.6 : 1));
+  battle.enemyHurt = 0.2;
+  fx.push({ k: "num", t: 0, v: crit ? "爆擊！" : "", x: 180, y: 40 });
+  if (battle.hp <= 0 && !battle.dead) { battle.dead = 0.8; say(`${battle.name}倒下了！`); }
+}
+const SKFX = { ovl: "過載脈衝", frz: "系統凍結", brn: "神經燒灼", fw: "防火牆", chn: "連鎖駭入", ice: "黑冰" };
+function castSkill(id) {
+  battle.cast = { id, t: 0 };
+  fx.push({ k: "sk_" + id, t: 0 });
+  say(`晞亞使用了 ${SKFX[id]}！`);
+  if (id === "fw") return;
+  if (id === "frz") { battle.nextEnemy += 2; return; }
+  const s = S;
+  hitEnemy(id === "ice" ? 0.5 : id === "chn" && battle.hp < 0.25 ? 1 : 0.18 / Math.max(0.3, s.fight.tk / 4), false);
+}
+function step(dt) {
+  if (!S) return;
+  const s = S, b = battle;
+  b.t += dt;
+  if (b.walk > 0) { b.walk -= dt; return; }
+  if (b.dead > 0) {
+    b.dead -= dt;
+    if (b.dead <= 0) {
+      if (b.boss) { b.boss = false; b.name = s.mob.n; }
+      const MOB_NAMES = s.mob.k;
+      b.kind = ["punk", "drone", "dog", "bot"][Math.floor(Math.random() * 4)];
+      b.name = (S.region.id <= 4 ? ["街頭混混", "偵察無人機", "改造野狗", "保全機器人", "走私打手", "海鷗偵察機", "鏽牙鬣狗", "碼頭裝卸機", "白鷺保全", "監控蜂群", "實驗獵犬", "鎮暴機兵", "殘響程式", "幽靈無人機", "資料野獸", "防火牆守衛"][(S.region.id - 1) * 4 + ["punk", "drone", "dog", "bot"].indexOf(b.kind)] : s.mob.n);
+      b.hp = 1; b.walk = 0.9 / (s.veh.cur.speed || 1); b.show = 0;
+      if (Math.random() < 0.3) say(`${b.name}擋住了去路！`);
+    }
+    return;
+  }
+  b.show = Math.min(1, b.show + dt * 4);
+  // 打不贏（BOSS 卡關）的時候：敵人會更痛
+  const aps = Math.min(4, Math.max(0.4, s.stats.aps));
+  b.nextHit -= dt;
+  if (b.nextHit <= 0) { heroAttack(); b.nextHit = 1 / aps + 0.25; }
+  for (const k of s.skills) if (k.on && k.learned) {
+    if (b.nextSkill[k.id] == null) b.nextSkill[k.id] = k.cd * (0.3 + Math.random() * 0.5);
+    b.nextSkill[k.id] -= dt * (s.stats.util / 100);
+    if (b.nextSkill[k.id] <= 0) { castSkill(k.id); b.nextSkill[k.id] = k.cd; break; }
+  }
+  b.nextEnemy -= dt;
+  if (b.nextEnemy <= 0) {
+    b.nextEnemy = 1.6 + Math.random();
+    b.hurt = 0.25; b.hits = (b.hits || 0) + 1;
+    const loss = Math.min(0.5, (s.fight.taken / Math.max(1, s.stats.hp)) / Math.max(1, s.fight.tk / 1.6));
+    b.heroHp = Math.max(0.08, b.heroHp - Math.max(0.03, loss));
+    fx.push({ k: "hitme", t: 0 });
+    if (Math.random() < 0.4) say(`${b.name}的攻擊！`);
+  }
+  b.heroHp = Math.min(1, b.heroHp + dt * 0.03);
+  if (b.pend && b.swing <= 0.24) { fire(b.pend); b.pend = null; }
+  if (b.hitAt) { b.hitAt.t -= dt; if (b.hitAt.t <= 0) { hitEnemy(b.hitAt.frac, b.hitAt.crit); b.hitAt = null; } }
+  b.shake = Math.max(0, (b.shake || 0) - dt); b.swap = Math.max(0, (b.swap || 0) - dt);
+  b.swing = Math.max(0, b.swing - dt); b.hurt = Math.max(0, b.hurt - dt); b.enemyHurt = Math.max(0, b.enemyHurt - dt);
+  if (b.cast) { b.cast.t += dt; if (b.cast.t > 0.6) b.cast = null; }
+}
+
+// ---- 畫圖 ----
+function R(x, y, w, h, c) { g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), w, h); }
+function txt(t, x, y, c = "#E6F9FF", size = 9, align = "left") { g.fillStyle = c; g.font = `${size}px "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif`; g.textAlign = align; g.textBaseline = "top"; g.fillText(t, x, y); }
+function bg(id, t) {
+  const sky = ["#0A0614", "#061014", "#0C0E16", "#05020C"][id - 1] || "#05020C";
+  R(0, 0, 240, 132, sky);
+  // 遠景：大樓剪影＋霓虹窗
+  const tone = ["#141026", "#0F1E22", "#1A1F2C", "#0E0A20"][id - 1] || "#0E0A20";
+  for (let i = 0; i < 12; i++) {
+    const x = ((i * 23 - t * 3) % 264 + 264) % 264 - 24, h = 30 + ((i * 37) % 40);
+    R(x, 92 - h, 20, h, tone);
+    for (let j = 0; j < h / 8; j++) if ((i + j) % 3 === 0) R(x + 4 + (j % 2) * 8, 96 - h + j * 8, 3, 2, (i + j) % 2 ? "#00F0FF55" : "#FF2A6D55");
+  }
+  if (id === 2) for (let i = 0; i < 240; i += 6) R(i, 118 + Math.sin(i / 9 + t * 2) * 1.5, 4, 1, "#1E4A55");   // 碼頭的水
+  if (id === 4) for (let i = 0; i < 14; i++) R(((i * 31 + t * 20) % 240), (i * 17) % 120, 1, 6, "#00FF9C44");   // 深網的資料雨
+  // 地面
+  R(0, 100, 240, 32, ["#120A1C", "#0B1416", "#151822", "#08060F"][id - 1] || "#08060F");
+  for (let i = 0; i < 240; i += 12) R(((i - t * 30) % 240 + 240) % 240, 112, 6, 1, "#00F0FF33");
+}
+// ---- 晞亞（背影、躲在掩體後面）----
+// 三套身體：1 手槍類（手槍、衝鋒槍）、2 長槍類（步槍、霰彈、重砲；槍托頂右肩、左手扶護木）、3 近戰（刀、劍、線、拳套；只用右手，左手彎肘收在身前看不到）。
+// 每套 4 格：蹲姿待機 2、起身攻擊 2（瞄準、開火）。受傷（擋格）和駭客技能各一張，三套共用，這兩格不畫武器。
+// 一格 64x64，腳底在第 62 列。武器是另外一張圖，掛在每一格的「握把點」上（PH_HAND，有美術檔就用 art.json 裡的 hand）。
+const HERO_X = 14, HERO_Y = 68;
+const PH_HAND = {
+  1: { idle: [[44, 38], [44, 39]], attack: [[49, 15], [48, 16]], hurt: [[43, 42]], special: [[45, 34]] },
+  2: { idle: [[40, 36], [40, 37]], attack: [[42, 21], [41, 22]], hurt: [[39, 40]], special: [[43, 32]] },
+};
+PH_HAND[3] = PH_HAND[1];
+const PH_CAST = [52, 9];   // 暫代圖：伸出去的手掌
+function heroPose() {   // 現在是哪一個姿勢的哪一格
+  const b = battle, w = weapon(), cur = b.useMelee ? w.blade : w.gun;
+  const base = cur && cur.L && [1, 2, 3].includes(cur.L.b) ? cur.L.b : 1;
+  let anim = "idle", f = Math.floor(b.t * 2) % 2;
+  if (b.hurt > 0) { anim = "hurt"; f = 0; }
+  else if (b.cast) { anim = "special"; f = 0; }
+  else if (b.swing > 0) { anim = "attack"; f = b.swing > 0.24 ? 0 : 1; }
+  let A = ART.hero && (ART.hero[base] || (base === 3 && ART.hero[1]) || ART.hero[1] || ART.hero[2] || ART.hero[3]);
+  const SH = ART.hero && (anim === "hurt" ? ART.hero.guard : anim === "special" ? ART.hero.hack : null);   // 共用的受傷／技能圖
+  const one = !!(SH && SH.src);
+  if (one) { A = Object.assign({ fw: SH.w0 || 80, fh: SH.h0 || 80 }, SH); f = anim === "hurt" ? (b.hits || 0) % (A.n || 1) : 0; }   // 擋格有好幾張時輪流用
+  // 美術檔的格子（建議 80x80）跟暫代圖（64x64）對齊方式：左右置中、腳底貼齊同一條地平線
+  const off = A ? [Math.round((64 - (A.fw || 64)) / 2), 64 - (A.fh || 64)] : [0, 0];
+  const hl = ((A && A.hand) || PH_HAND[base])[anim] || PH_HAND[base][anim] || PH_HAND[base].idle;
+  let h = hl[Math.min(f, hl.length - 1)], c = (A && A.cast) || PH_CAST;
+  const fl = A && A.fore && (A.fore[anim] || A.fore.idle);
+  let fo = fl ? fl[Math.min(f, fl.length - 1)] : null;
+  if (A && A.flip) { h = [A.fw - 1 - h[0], h[1]]; c = [A.fw - 1 - c[0], c[1]]; if (fo) fo = [A.fw - 1 - fo[0], fo[1]]; }   // 左右翻轉（握把點也跟著翻）
+  return { base, anim, f, A, one, cur, off, hand: [h[0] + off[0], h[1] + off[1]], cast: [c[0] + off[0], c[1] + off[1]], fore: fo ? [fo[0] + off[0], fo[1] + off[1]] : null };
+}
+function heroOrigin() { const b = battle; return [HERO_X + (b.swing > 0 && b.swing <= 0.24 ? -1 : 0) + (b.shake > 0 ? Math.round(Math.random() * 2 - 1) : 0), HERO_Y]; }
+function muzzle() {   // 槍口（特效從這裡出去）
+  const P = heroPose(), o = heroOrigin(), cur = P.cur;
+  const def = cur && ART.weapon && ART.weapon[cur.w];
+  if (def && def.grip && def.muzzle) {
+    const a = gripAngle(P, def), mx = def.muzzle[0] - def.grip[0], my = def.muzzle[1] - def.grip[1];
+    return [o[0] + P.hand[0] + Math.round(mx * Math.cos(a) - my * Math.sin(a)), o[1] + P.hand[1] + Math.round(mx * Math.sin(a) + my * Math.cos(a))];
+  }
+  const L = cur ? cur.L : null, len = L ? L.len || 6 : 2, slope = L && L.blade ? 0.8 : 0.35;
+  return [o[0] + P.hand[0] + len, o[1] + P.hand[1] - Math.round(len * slope)];
+}
+// 長槍：武器圖的「握把→護木」方向對齊她這一格的「後手→前手」方向，差多少就把武器轉多少
+function gripAngle(P, def) {
+  if (!P.fore || !def || !def.grip || !def.fore) return 0;
+  const a = Math.atan2(P.fore[1] - P.hand[1], P.fore[0] - P.hand[0]) - Math.atan2(def.fore[1] - def.grip[1], def.fore[0] - def.grip[0]);
+  return Math.abs(a) < 0.03 ? 0 : a;
+}
+function heroSheet(src, P, o, row) {   // 畫身體表（或前手那一層）的這一格
+  const im = img(src);
+  if (!im || !row) return false;
+  const f = Math.min(P.f, row[1] - 1), dx = o[0] + P.off[0], dy = o[1] + P.off[1];
+  if (P.A.flip) { g.save(); g.translate(dx + P.A.fw, dy); g.scale(-1, 1); g.drawImage(im, f * P.A.fw, row[0] * P.A.fh, P.A.fw, P.A.fh, 0, 0, P.A.fw, P.A.fh); g.restore(); }
+  else g.drawImage(im, f * P.A.fw, row[0] * P.A.fh, P.A.fw, P.A.fh, dx, dy, P.A.fw, P.A.fh);
+  return true;
+}
+function hero(t) {
+  const b = battle, P = heroPose(), o = heroOrigin();
+  R(HERO_X + 6, HERO_Y + 60, 44, 3, "#00000088");   // 影子
+  if (!(b.hurt > 0 && Math.floor(t * 20) % 2)) {
+    let drawn = false;
+    const row = P.one ? [0, P.A.n || 1, 1] : P.A && P.A.rows && (P.A.rows[P.anim] || P.A.rows.idle);
+    const free = P.anim === "hurt" || P.anim === "special";   // 擋格和駭客技能：手上沒有武器
+    if (row) drawn = heroSheet(P.A.src, P, o, row);   // 第 1 層：身體和後手
+    if (!drawn) phHero(P, o[0], o[1], t);
+    if (!free && !(b.swap > 0)) drawWeapon(P, o, t);   // 第 2 層：武器
+    if (drawn && !free && !P.one && P.A.front && P.A.front.src) heroSheet(P.A.front.src, P, o, row);   // 第 3 層：前手（長槍類）
+    if (P.anim === "special" && b.cast) hackHud(o[0] + P.cast[0], o[1] + P.cast[1], b.cast, t);
+  }
+  drawDrone(o, t);
+  cover(S.region.id);
+  if (b.cast && b.cast.t < 0.35) glitch(SKCOL[b.cast.id] || "#00F0FF", b.cast.t);
+}
+// 駭客技能：手掌前面的全息介面（程式畫，顏色看技能）
+const SKCOL = { ovl: "#00F0FF", frz: "#9FE8FF", brn: "#FF8A3D", fw: "#FCEE0A", chn: "#00FF9C", ice: "#B26BFF" };
+function castPt() { const P = heroPose(), o = heroOrigin(); return [o[0] + P.cast[0], o[1] + P.cast[1]]; }
+function hackHud(x, y, c, t) {
+  const col = SKCOL[c.id] || "#00F0FF", k = Math.min(1, c.t * 6), w = Math.round(22 * k), h = Math.round(14 * k);
+  const hx = x + 3, hy = y - h / 2;
+  g.globalAlpha = 0.25; R(hx, hy, w, h, col); g.globalAlpha = 1;
+  R(hx, hy, w, 1, col); R(hx, hy + h - 1, w, 1, col); R(hx, hy, 1, h, col); R(hx + w - 1, hy, 1, h, col);
+  for (let i = 0; i < 3 && k >= 1; i++) R(hx + 3, hy + 3 + i * 3, 4 + ((Math.floor(t * 20) + i * 5) % 13), 1, col);   // 跑動的程式碼行
+  if (k >= 1) { const a = t * 8; R(Math.round(hx + w - 6 + Math.cos(a) * 3), Math.round(hy + h / 2 + Math.sin(a) * 3), 2, 2, "#FFFFFF"); }   // 轉動的游標
+  R(x - 1, y - 1, 3, 3, col);   // 手掌的光
+}
+// 干擾特效：畫面切幾條橫向錯位、加幾條雜訊色條
+function glitch(col, p) {
+  const cv = g.canvas, n = 3 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < n; i++) {
+    const y = Math.floor(Math.random() * 130), h = 2 + Math.floor(Math.random() * 6), dx = Math.round((Math.random() - 0.5) * 12);
+    g.drawImage(cv, 0, y, 240, h, dx, y, 240, h);
+  }
+  g.globalAlpha = 0.5 * (1 - p / 0.35);
+  for (let i = 0; i < 2; i++) R(0, Math.floor(Math.random() * 130), 240, 1, i ? "#FF2A6D" : col);
+  g.globalAlpha = 1;
+}
+// 暫代圖：合成皮膚的義體（看得到接縫和發光線條），配戰術服；頭髮粉紅到藍、黃色髮尾，青色耳機在左耳
+function phHero(P, ox, oy, t) {
+  const p = (x, y, w, h, c) => R(ox + x, oy + y, w, h, c);
+  const suit = "#1A1C2A", line = "#00F0FF", skin = "#E7CFC6", seam = "#B89A94";
+  const up = P.anim === "attack" || P.anim === "special";
+  const dy = up ? 0 : P.anim === "hurt" ? 22 : 18 + P.f;
+  // 身體
+  p(17, 22 + dy, 26, 20, suit); p(18, 23 + dy, 24, 2, line); p(29, 25 + dy, 2, 15, line); p(17, 38 + dy, 26, 2, "#2B2E40");
+  p(20, 20 + dy, 20, 3, skin); p(29, 20 + dy, 1, 3, seam);                 // 肩頸：合成皮膚和接縫
+  p(18, 42 + dy, 10, 18 - Math.max(0, dy - 6), suit); p(32, 42 + dy, 10, 18 - Math.max(0, dy - 6), suit);
+  // 手
+  if (up && P.anim === "special") {   // 畫面右邊那隻手往前伸、張開手掌，前臂有光紋；左邊那隻手看不到
+    const lc = (battle.cast && SKCOL[battle.cast.id]) || line;
+    p(40, 21, 4, 4, skin); p(43, 18, 4, 4, skin); p(46, 15, 4, 4, skin); p(49, 12, 3, 3, skin); p(51, 8, 3, 4, skin);
+    p(42, 21, 1, 1, lc); p(45, 18, 1, 1, lc); p(48, 15, 1, 1, lc);
+  }
+  else if (up && P.base !== 2) { p(14, 24, 4, 14, skin); p(14, 30, 4, 1, line); p(40, 20, 4, 4, skin); p(44, 17, 4, 4, skin); p(46, 18, 2, 1, line); p(48, 14, 3, 3, skin); }
+  else if (up) { p(38, 21, 6, 4, skin); p(28, 20, 12, 3, skin); p(33, 20, 1, 3, line); }
+  else if (P.anim === "hurt") { p(13, 9 + dy, 8, 3, skin); p(39, 9 + dy, 8, 3, skin); p(16, 9 + dy, 1, 1, line); p(43, 9 + dy, 1, 1, line); }   // 擋格：雙手交叉擋在臉前（從背後只看得到兩邊的手肘）
+  else { p(36, 34 + (dy - 18), 8, 3, skin); p(40, 35 + (dy - 18), 1, 1, line); if (P.base === 2) p(26, 33 + (dy - 18), 10, 3, skin); }
+  // 頭髮：粉紅往下變藍，青色耳機
+  const hy = 6 + dy;
+  p(20, hy, 20, 8, "#FF8CC4"); p(19, hy + 7, 22, 6, "#C79BE0"); p(19, hy + 12, 22, 4, "#6FB8F0"); p(21, hy + 16, 18, 2, "#F2E6C9");
+  p(20, hy + 1, 20, 2, line);   // 耳機在左耳（她朝右上方的敵人，耳機被頭擋住），只看得到頭頂的頭帶
+  if (P.anim === "hurt") p(19, hy - 1, 22, 1, "#FF2A6D");
+}
+// 武器疊在手上：灰階圖 × 稀有度顏色，握把對準這一格的握把點
+function drawWeapon(P, o, t) {
+  const cur = P.cur;
+  if (!cur) return;
+  const L = cur.L || {}, c = RCOL[cur.r], hx = o[0] + P.hand[0], hy = o[1] + P.hand[1];
+  const def = ART.weapon && ART.weapon[cur.w], tw = def && tinted(def.src, c);
+  if (tw) {
+    const gp = def.grip || [0, tw.height], a = gripAngle(P, def);
+    if (a) { g.save(); g.translate(hx, hy); g.rotate(a); g.drawImage(tw, -gp[0], -gp[1]); g.restore(); }
+    else g.drawImage(tw, hx - gp[0], hy - gp[1]);
+  }
+  else if (L.fist) { R(hx - 3, hy - 3, 6, 5, "#30384A"); R(hx - 2, hy - 2, 4, 1, c); }
+  else if (L.fx === "whip") { R(hx - 1, hy - 1, 3, 3, "#30384A"); R(hx, hy, 1, 1, c); if (Math.floor(t * 4) % 2) R(hx + 2, hy - 2, 1, 1, c); }
+  else {
+    const len = L.len || 8, th = L.th || 2, slope = L.blade ? 0.8 : 0.35;
+    for (let i = 0; i < len; i++) R(hx + i, hy - Math.round(i * slope) - (L.blade ? 0 : th - 1), 1, L.blade ? 1 : th, i < 2 && L.blade ? "#30384A" : L.blade ? c : i % 4 === 1 ? c : "#30384A");
+    if (!L.blade) R(hx + 1, hy - Math.round(slope) - th, len - 2, 1, c);
+    if (L.coil) for (let i = 3; i < len - 2; i += 3) R(hx + i, hy - Math.round(i * slope) - th - 1, 1, 1, c);
+    if (L.dot && Math.floor(t * 3) % 2) R(hx + len + 2, hy - Math.round(len * slope) - 1, 1, 1, "#FF2A6D");
+  }
+  if (cur.r === 4 && Math.floor(t * 6) % 2) R(hx + 4, hy - 6, 1, 1, "#FFFFFF");
+}
+function drawDrone(o, t) {
+  const w = weapon();
+  if (!w.drone) return;
+  const c = RCOL[w.drone.r], dx = o[0] + 50 + Math.sin(t * 2) * 3, dy = o[1] + 4 + Math.cos(t * 3) * 2;
+  R(dx, dy, 7, 3, "#30384A"); R(dx + 1, dy + 1, 5, 1, c);
+  if (w.drone.w === "shield") R(dx - 1, dy + 3, 9, 1, "#00F0FF66");
+  if (w.drone.w === "turret") R(dx + 7, dy + 1, 3, 1, "#8A94A6");
+  if (Math.floor(t * 10) % 2) R(dx - 1, dy - 1, 9, 1, "#FFFFFF44");
+}
+// 掩體：另一層圖，蓋在她的下半身前面（她的圖裡不要畫掩體）。每區一張：art.json 的 cover: { "1": { src }, ... }，
+// 圖的左下角貼在 (HERO_X - 6, 132)；沒有圖就用程式畫的
+function cover(id) {
+  const ca = ART.cover && (ART.cover[id] || ART.cover.all), cim = ca && img(ca.src);
+  if (cim) { g.drawImage(cim, HERO_X - 6 + (ca.dx || 0), 132 - cim.height + (ca.dy || 0)); return; }
+  const top = HERO_Y + 42, x = HERO_X - 4, w = 66;
+  const body = ["#3A3F52", "#4A3B2A", "#D6DEE6", "#1C1636"][id - 1] || "#1C1636", edge = ["#FCEE0A", "#FF8A3D", "#00F0FF", "#00FF9C"][id - 1] || "#00FF9C";
+  R(x, top, w, 132 - top, body); R(x, top, w, 2, edge);
+  if (id === 1) for (let i = 0; i < w; i += 8) R(x + i, top + 6, 4, 3, "#11131C");     // 水泥護欄的警示條
+  else if (id === 2) { R(x + w / 2, top, 1, 132 - top, "#2C2A24"); R(x, top + 10, w, 1, "#2C2A24"); }   // 貨箱
+  else if (id === 3) { R(x + 4, top + 4, w - 8, 2, "#9FB0BF"); }                              // 白色花台
+  else for (let i = 0; i < 5; i++) R(x + 6 + i * 12, top + 6 + (i % 2) * 4, 6, 2, "#00FF9C66");   // 資料方塊
+}
+// 敵人（暫代圖）：四種小怪換色，BOSS 放大
+function enemy(kind, pal, x, y, t, big) {
+  const P = PALS[pal] || PALS[0], b = battle;
+  const sc = big ? 2 : 1, bob = Math.round(Math.sin(t * 2.5 + 1) * (kind === "drone" ? 2 : 1));
+  if (b.enemyHurt > 0 && Math.floor(t * 20) % 2) return;
+  g.save();
+  g.globalAlpha = b.dead > 0 ? Math.max(0, b.dead / 0.8) : b.show;
+  const r = (px, py, w, h, c) => R(x + px * sc, y + (py + bob) * sc, w * sc, h * sc, c);
+  r(4, 30, 24, 2, "#00000088");
+  if (kind === "punk" || kind === "brute" || kind === "captain" || kind === "guard" || kind === "surgeon") {
+    r(10, 8, 12, 9, "#D9B8A8"); r(10, 5, 12, 4, P.a); r(14, 1, 4, 4, P.a);          // 頭、雞冠頭
+    r(12, 11, 3, 2, "#000"); r(17, 11, 3, 2, P.c);                                     // 眼睛（一隻義眼）
+    r(8, 17, 16, 10, P.b); r(8, 17, 16, 2, P.a);                                       // 外套
+    r(4, 18, 4, 9, kind === "brute" ? "#8A94A6" : "#D9B8A8"); r(24, 18, 4, 9, "#8A94A6");   // 手（義體）
+    r(10, 27, 5, 4, "#22252F"); r(17, 27, 5, 4, "#22252F");
+    if (kind === "surgeon") { r(26, 14, 2, 10, "#E8F0F5"); r(2, 14, 2, 10, "#E8F0F5"); }
+    if (kind === "captain") { r(8, 3, 16, 3, "#2C2A24"); }
+  } else if (kind === "drone" || kind === "cleaner" || kind === "mirror") {
+    r(8, 10, 16, 10, P.b); r(10, 12, 12, 6, P.a); r(14, 14, 4, 2, P.c);
+    r(2, 8, 8, 2, "#8A94A6"); r(22, 8, 8, 2, "#8A94A6");
+    if (Math.floor(t * 12) % 2) { r(1, 7, 10, 1, "#FFFFFF55"); r(21, 7, 10, 1, "#FFFFFF55"); }
+    r(15, 20, 2, 5, "#8A94A6");
+    if (kind === "cleaner") { r(6, 20, 20, 6, P.b); r(8, 26, 4, 3, "#22252F"); r(20, 26, 4, 3, "#22252F"); }
+    if (kind === "mirror") { r(10, 4, 12, 6, "#FF7AB6"); r(10, 10, 12, 2, "#00F0FF"); }
+  } else if (kind === "dog" || kind === "crab") {
+    r(4, 14, 20, 9, P.b); r(20, 9, 9, 8, P.b); r(26, 11, 2, 2, P.c); r(24, 15, 6, 2, P.a);
+    r(5, 23, 3, 6, "#22252F"); r(19, 23, 3, 6, "#22252F"); r(0, 12, 5, 2, P.a);
+    if (kind === "crab") { r(0, 6, 6, 6, P.a); r(26, 4, 6, 6, P.a); }
+  } else {   // bot、volt、mech
+    r(9, 4, 14, 9, P.b); r(11, 7, 10, 3, P.c); r(7, 13, 18, 13, P.b); r(9, 15, 14, 2, P.a);
+    r(3, 13, 4, 12, "#8A94A6"); r(25, 13, 4, 12, "#8A94A6"); r(10, 26, 5, 5, "#22252F"); r(17, 26, 5, 5, "#22252F");
+    if (kind === "volt") for (let i = 0; i < 3; i++) r(4 + i * 10 + (Math.floor(t * 10) % 3), 0, 1, 4, P.c);
+    if (kind === "mech") { r(5, 0, 22, 4, "#E8F0F5"); r(14, -4, 4, 4, "#FF2A6D"); }
+  }
+  g.restore();
+}
+function box(x, y, w, h) { R(x, y, w, h, "#05060Acc"); R(x, y, w, 1, "#00F0FF"); R(x, y + h - 1, w, 1, "#00F0FF"); R(x, y, 1, h, "#00F0FF"); R(x + w - 1, y, 1, h, "#00F0FF"); }
+function hpBar(x, y, w, v, c) { R(x, y, w, 4, "#1b2330"); R(x, y, Math.max(0, Math.round(w * v)), 4, v > 0.5 ? c : v > 0.2 ? "#FCEE0A" : "#FF2A6D"); }
+function drawFx(t) {
+  for (let i = fx.length - 1; i >= 0; i--) {
+    const e = fx[i];
+    e.t += 1 / 60;
+    const p = e.t;
+    const lerp = (q) => [e.x0 + (e.x1 - e.x0) * q, e.y0 + (e.y1 - e.y0) * q], c = RCOL[e.r];
+    if (e.k === "flash") { if (p > 0.08) { fx.splice(i, 1); continue; } R(e.x - 2, e.y - 2, e.big ? 6 : 4, e.big ? 6 : 4, "#FFFFFF"); R(e.x - 3, e.y - 1, e.big ? 8 : 6, 2, "#FCEE0A"); }
+    else if (e.k === "shot" || e.k === "burst" || e.k === "pellet") {
+      const n = e.k === "burst" ? 3 : e.k === "pellet" ? 4 : 1, life = 0.16 + (e.k === "burst" ? 0.12 : 0);
+      if (p > life) { fx.splice(i, 1); continue; }
+      for (let k = 0; k < n; k++) {
+        const q = Math.min(1, (p - (e.k === "burst" ? k * 0.05 : 0)) / 0.16);
+        if (q <= 0 || q >= 1) continue;
+        const sp = e.k === "pellet" ? (k - 1.5) * 6 * q : 0, bend = e.L.home ? Math.sin(q * Math.PI) * -14 : 0;
+        const [x, y] = lerp(q);
+        R(x - 4, y + sp + bend, 5, e.cr > 1 ? 2 : 1, c); R(x, y + sp + bend, 2, 1, "#FFFFFF");
+      }
+    }
+    else if (e.k === "beam" || e.k === "rail") {
+      if (p > 0.22) { fx.splice(i, 1); continue; }
+      const wdt = Math.round((e.L.thin ? 1 : e.k === "rail" ? 2 : 4) * e.cr);
+      g.globalAlpha = 1 - p / 0.22; g.strokeStyle = c; g.lineWidth = wdt; g.beginPath(); g.moveTo(e.x0, e.y0); g.lineTo(e.x1, e.y1); g.stroke();
+      g.strokeStyle = "#FFFFFF"; g.lineWidth = Math.max(1, wdt / 2); g.beginPath(); g.moveTo(e.x0, e.y0); g.lineTo(e.x1, e.y1); g.stroke();
+      if (e.k === "rail") for (let q = 0.1; q < 1; q += 0.15) { const [x, y] = lerp(q); g.strokeStyle = c; g.lineWidth = 1; g.beginPath(); g.arc(x, y, 3, 0, Math.PI * 2); g.stroke(); }
+      g.globalAlpha = 1;
+    }
+    else if (e.k === "lob") {
+      if (p > 0.6) { fx.splice(i, 1); continue; }
+      if (p < 0.35) { const q = p / 0.35, [x, y] = lerp(q); R(x - 1, y - Math.sin(q * Math.PI) * 30 - 1, 3, 3, c); }
+      else { const q = (p - 0.35) / 0.25; g.globalAlpha = 1 - q; g.fillStyle = c; g.beginPath(); g.arc(e.x1, e.y1, 6 + q * 18, 0, Math.PI * 2); g.fill(); g.globalAlpha = 1; }
+    }
+    else if (e.k === "slash" || e.k === "wave") {
+      if (p > 0.26) { fx.splice(i, 1); continue; }
+      const q = p / 0.26, [x, y] = lerp(q), rad = ((e.k === "wave" ? 12 : 8) + (e.L.big ? 5 : 0)) * e.cr;
+      g.strokeStyle = c; g.lineWidth = e.k === "wave" ? 3 : 2; g.beginPath(); g.arc(x - rad / 2, y, rad, -1.1, 1.1); g.stroke();
+      g.strokeStyle = "#FFFFFF"; g.lineWidth = 1; g.beginPath(); g.arc(x - rad / 2 - 1, y, rad - 2, -0.8, 0.8); g.stroke();
+      if (e.k === "wave") { g.globalAlpha = 0.5; g.strokeStyle = c; g.beginPath(); g.arc(x - rad, y, rad, -1, 1); g.stroke(); g.globalAlpha = 1; }
+    }
+    else if (e.k === "whip") {
+      if (p > 0.3) { fx.splice(i, 1); continue; }
+      const q = Math.min(1, p / 0.12);
+      g.strokeStyle = c; g.lineWidth = 1; g.beginPath(); g.moveTo(e.x0, e.y0);
+      g.quadraticCurveTo((e.x0 + e.x1) / 2, Math.min(e.y0, e.y1) - 40 + p * 60, e.x0 + (e.x1 - e.x0) * q, e.y0 + (e.y1 - e.y0) * q); g.stroke();
+    }
+    else if (e.k === "shock") {
+      if (p > 0.3) { fx.splice(i, 1); continue; }
+      const q = Math.min(1, p / 0.2), [x, y] = lerp(q);
+      g.strokeStyle = c; g.lineWidth = 2; g.beginPath(); g.ellipse(x, y, (3 + q * 8) * e.cr, (5 + q * 10) * e.cr, 0, 0, Math.PI * 2); g.stroke();
+    }
+    else if (e.k === "zap") {
+      if (p > 0.2) { fx.splice(i, 1); continue; }
+      g.strokeStyle = Math.floor(p * 40) % 2 ? c : "#FFFFFF"; g.lineWidth = 1; g.beginPath(); g.moveTo(e.x0, e.y0);
+      for (let k = 1; k <= 8; k++) { const [x, y] = lerp(k / 8); g.lineTo(x, y + (k < 8 ? (Math.random() - 0.5) * 10 : 0)); }
+      g.stroke();
+    }
+    else if (e.k === "num") { if (p > 0.7) { fx.splice(i, 1); continue; } if (e.v) txt(e.v, e.x, e.y - p * 20, "#FCEE0A", 9, "center"); }
+    else if (e.k === "hitme") { if (p > 0.2) { fx.splice(i, 1); continue; } R(HERO_X + 16 + Math.random() * 30, HERO_Y + 14 + Math.random() * 24, 3, 3, "#FF2A6D"); }
+    else if (e.k === "sk_ovl") { if (p > 0.5) { fx.splice(i, 1); continue; } let [x, y] = castPt(); g.strokeStyle = "#00F0FF"; g.lineWidth = 1; g.beginPath(); g.moveTo(x, y); for (let k = 0; k < 8; k++) { x += 13; y += (Math.random() - 0.65) * 12; g.lineTo(x, y); } g.stroke(); }
+    else if (e.k === "sk_frz") { if (p > 0.9) { fx.splice(i, 1); continue; } for (let k = 0; k < 10; k++) R(160 + ((k * 13) % 44), 15 + ((k * 7 + Math.floor(p * 30)) % 50), 4, 3, k % 2 ? "#00F0FFaa" : "#E6F9FFaa"); }
+    else if (e.k === "sk_brn") { if (p > 0.7) { fx.splice(i, 1); continue; } for (let k = 0; k < 8; k++) R(165 + Math.random() * 34, 55 - Math.random() * 40 * p, 2, 4, k % 2 ? "#FF8A3D" : "#FCEE0A"); }
+    else if (e.k === "sk_fw") { if (p > 0.8) { fx.splice(i, 1); continue; } g.strokeStyle = "#00F0FF"; g.globalAlpha = 1 - p; g.lineWidth = 1; g.beginPath(); for (let k = 0; k <= 6; k++) { const a = (k / 6) * Math.PI * 2; g[k ? "lineTo" : "moveTo"](HERO_X + 32 + Math.cos(a) * 34, HERO_Y + 34 + Math.sin(a) * 30); } g.stroke(); g.globalAlpha = 1; }
+    else if (e.k === "sk_chn") { if (p > 0.5) { fx.splice(i, 1); continue; } for (let k = 0; k < 10; k++) R(HERO_X + 18 + k * 15, HERO_Y + 4 - k * 2.5 + ((k % 2) * 3), 6, 1, "#00FF9C"); }
+    else if (e.k === "sk_ice") { if (p > 0.9) { fx.splice(i, 1); continue; } g.globalAlpha = 0.85; R(150, 8, 60, 70, "#000000"); for (let k = 0; k < 9; k++) R(152 + k * 6, 76 - ((k * 11) % 50) * Math.min(1, p * 3), 3, ((k * 11) % 50) * Math.min(1, p * 3), "#00F0FF"); g.globalAlpha = 1; }
+    else if (e.k === "gacha") { if (p > 1.2) { fx.splice(i, 1); continue; } g.globalAlpha = Math.max(0, 1 - p); R(0, 0, 240, 180, RCOL[e.r]); g.globalAlpha = 1; }
+    else fx.splice(i, 1);
+  }
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  step(dt);
+  const t = now / 1000;
+  g.clearRect(0, 0, 240, 180);
+  if (!S) { requestAnimationFrame(frame); return; }
+  bg(S.region.id, t);
+  const big = battle.boss;
+  enemy(battle.kind, battle.pal, big ? 148 : 166, big ? 4 : 34, t, big);
+  hero(t);
+  drawFx(t);
+  // 敵人的名字和血條（左上）
+  box(4, 4, 112, 24);
+  txt((battle.boss ? "★" : "") + battle.name, 8, 6, battle.boss ? "#FCEE0A" : "#E6F9FF", 9);
+  txt("關 " + S.g, 112, 6, "#5F7A85", 8, "right");
+  hpBar(8, 20, 104, battle.hp, "#00FF9C");
+  // 晞亞的血條（右下）
+  box(128, 96, 108, 30);
+  txt("晞亞", 132, 98, "#FF7AB6", 9);
+  txt("Lv" + S.lv, 232, 98, "#E6F9FF", 8, "right");
+  hpBar(132, 111, 100, battle.heroHp, "#00F0FF");
+  const xpv = S.xp / Math.max(1, S.xpNeed);
+  R(132, 118, 100, 2, "#1b2330"); R(132, 118, Math.round(100 * xpv), 2, "#FCEE0A");
+  // 文字框
+  box(2, 132, 236, 46);
+  battle.lines.forEach((l, i) => txt(l, 8, 138 + i * 16, "#E6F9FF", 10));
+  if (Math.floor(t * 2) % 2) R(228, 170, 4, 3, "#00F0FF");
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+renderTabs();
+refresh(true);
+setInterval(() => { if (!document.hidden && Date.now() - lastFetch > 30000) refresh(false); }, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(true); });
+</script>
+</body></html>

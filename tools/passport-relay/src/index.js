@@ -63,8 +63,11 @@ import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyA
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
+import { gameRoom, gameKeys } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
+import GAME_HTML from "../web/game.html";
+import { GAME_ART } from "./gameart.js";
 
-const VERSION = "v25";
+const VERSION = "v26";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -115,8 +118,9 @@ function systemPrompt(env) {
   const aff = env && env.AFF_PROMPT ? "\n" + env.AFF_PROMPT : "";
   const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
   const hint = env && env.HINT_PROMPT ? "\n" + env.HINT_PROMPT : "";
+  const game = env && env.GAME_PROMPT ? "\n" + env.GAME_PROMPT : "";
   const pick = [...PROFILE].sort(() => Math.random() - 0.5).slice(0, 2 + Math.floor(Math.random() * 2));
-  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}`;
+  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}${game}`;
 }
 
 export default {
@@ -557,7 +561,10 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     : affLoad(env, id).catch(() => null);
   const stP = !id || env.STORY === "0" ? Promise.resolve(null)
     : TEST ? Promise.resolve(stFix(TEST.st)) : stGet(env, id).catch(() => null);
-  const affReady = async () => { aff = await affP; st = await stP; if (st) stBefore = JSON.stringify(st); };
+  // v26：冒險存檔（她會偶爾聊戰況；劇情模式提到冒險撿到的關鍵字＝問到線索；曖昧腳本可以加「到第幾區」的條件）
+  let game = null, gameQ = null, gameHit = [];
+  const gameP = !id || TEST || env.GAME === "0" ? Promise.resolve(null) : gamePeek(env, id);
+  const affReady = async () => { aff = await affP; st = await stP; game = await gameP; if (st) stBefore = JSON.stringify(st); };
   // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
   const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
   const storyReady = (q) => {
@@ -567,8 +574,17 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       env.STORY_PROMPT = route.prompt;
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
+    if (game && !(route && route.story) && game.prompt) env.GAME_PROMPT = game.prompt;
+    if (game && route && route.story && st && st.q) {
+      gameQ = st.q;
+      gameHit = gameHits(game, st, q);
+      if (gameHit.length) {
+        const n = gameHit.map((i) => i + 1);
+        env.STORY_PROMPT += `\n葬這一問用上了冒險裡撿到的情報，剛好問到關鍵線索 ${n.join("、")}：標籤用 [是#${n.join(",")}]，用一句白話說出這個線索的意思（不能說出湯底），再說他現在找到幾個線索。`;
+      }
+    }
     if (aff && route && route.story) {   // v24：劇情模式才讀葬自己寫的曖昧腳本（Cloudflare 後台的 ROMANCE_SCRIPT）
-      const r = romancePrompt(env, aff);
+      const r = romancePrompt(env, aff, game ? game.region | 0 : 0);
       if (r) {
         env.AFF_PROMPT += "\n" + r.text;
         if (r.fired != null && !TEST) { aff.ev = [...(aff.ev || []), r.fired]; hintChanged = true; }   // 事件只演一次：記下來，這一輪最後存
@@ -713,6 +729,17 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     u.gt += trace.gtok || 0;
     u.gm += trace.gm || 0;
     await affPut(env, id, aff);
+  }
+  if (st && gameQ && !TEST) {   // 冒險的關鍵字：這一輪提到了就算問到（她忘了加標籤也算），關鍵字用掉
+    const more = heard ? gameHits(game, { ...st, q: gameQ }, heard) : [];
+    const ids = [...new Set([...gameHit, ...more])];
+    if (ids.length) {
+      const have = new Set(st.clues[gameQ] || []);
+      for (const i of ids) have.add(i);
+      st.clues[gameQ] = [...have].sort((a, b) => a - b);
+      st.miss = 0;
+      await gameCall(env, id, "/game/usekey", { ids: ids.map((i) => gameQ + ":" + i) }).catch(() => {});
+    }
   }
   if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
     if (TEST) TEST.st = st;
@@ -913,6 +940,7 @@ function affPrompt(a, story = false) {
 // 放在 Cloudflare 後台 Workers → passport-relay → 設定 → 變數和祕密，名稱 ROMANCE_SCRIPT（文字）。
 // 一個變數最多 5 KB，太長就接著放 ROMANCE_SCRIPT_2、ROMANCE_SCRIPT_3…（最多到 _9），會照順序接起來。
 // 格式：[通用] 這段每次劇情模式都用；[50] [75] [90] [100]…：好感度到了，就用分數最接近（不超過）的那一段。
+// v26：[75@2] 這種寫法＝好感度 75 而且冒險到了第 2 區（灰燼港）才用；沒寫 @ 就不管冒險進度。
 // 段落裡以「事件：」開頭的部分只演一次（演過的記在好感度資料裡）；分數一次跳過好幾段時，從低的事件開始一個一個演。
 // 後台改了就生效，不用重新部署。沒設這個變數就照原本內建的語氣。
 function romanceSections(env) {
@@ -921,9 +949,9 @@ function romanceSections(env) {
   const all = [], lv = [];
   let cur = null;
   for (const line of s.replace(/\r/g, "").split("\n")) {
-    const h = /^\s*[\[［]\s*(通用|\d{1,3})\s*[\]］]\s*$/.exec(line);
+    const h = /^\s*[\[［]\s*(通用|\d{1,3})\s*(?:[@＠]\s*(\d))?\s*[\]］]\s*$/.exec(line);
     if (h) {
-      cur = { n: h[1] === "通用" ? -1 : +h[1], body: [], ev: [] };
+      cur = { n: h[1] === "通用" ? -1 : +h[1], r: h[2] ? +h[2] : 0, body: [], ev: [] };
       (cur.n < 0 ? all : lv).push(cur);
       continue;
     }
@@ -932,24 +960,26 @@ function romanceSections(env) {
     if (cur.inEv && /^\s*(語氣|台詞|規則|備註)\s*[：:]/.test(line)) cur.inEv = false;   // 下一個「語氣：」「台詞：」開始，事件結束
     (cur.inEv ? cur.ev : cur.body).push(line);
   }
-  lv.sort((x, y) => x.n - y.n);
+  lv.sort((x, y) => x.n - y.n || x.r - y.r);
   const txt = (arr) => arr.join("\n").trim();
-  return { all: all.map((x) => txt(x.body)).filter(Boolean).join("\n"), lv: lv.map((x) => ({ n: x.n, body: txt(x.body), ev: txt(x.ev) })) };
+  return { all: all.map((x) => txt(x.body)).filter(Boolean).join("\n"), lv: lv.map((x) => ({ n: x.n, r: x.r, body: txt(x.body), ev: txt(x.ev) })) };
 }
 
-function romancePrompt(env, a) {
-  const { all, lv } = romanceSections(env);
+function romancePrompt(env, a, region = 0) {
+  const { all, lv: lv0 } = romanceSections(env);
+  const lv = lv0.filter((x) => x.r <= region);   // 有寫 @區域 的段落：冒險要先到那一區
   const score = a.score | 0;
   const cur = lv.filter((x) => x.n <= score).pop();
   if (!all && !cur) return null;
   const done = a.ev || [];
-  const ev = lv.find((x) => x.n <= score && x.ev && !done.includes(x.n));
+  const key = (x) => (x.r ? x.n + "@" + x.r : x.n);   // 演過的事件：沒有 @ 的照舊記分數
+  const ev = lv.find((x) => x.n <= score && x.ev && !done.includes(key(x)));
   let p = `【劇情模式的親密設定：葬寫的腳本，照著演（現在好感度 ${score}）】`;
   if (all) p += "\n" + all;
   if (cur && cur.body) p += "\n" + cur.body;
   p += "\n台詞是參考：可以照說，也可以改成意思相近的話，不要每次都說同一句。";
   if (ev) p += `\n【這一輪先演這個事件（只演這一次）：用幾句短短的話演完，再回到原本的謎題】\n${ev.ev}`;
-  return { text: p, fired: ev ? ev.n : null };
+  return { text: p, fired: ev ? key(ev) : null };
 }
 
 
@@ -1079,6 +1109,13 @@ async function handleWeb(request, env, url) {
   if (request.method === "GET" && url.pathname === "/web/assets.json") {
     return new Response(WEB_ASSETS, { headers: { "content-type": "application/json; charset=utf-8", ...forever } });
   }
+  // v26 冒險：頁面和美術設定表誰都可以開（裡面沒有資料），存檔要登入
+  if (request.method === "GET" && (url.pathname === "/web/game" || url.pathname === "/web/game/")) {
+    return new Response(GAME_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
+  }
+  if (request.method === "GET" && url.pathname === "/web/game/art.json") {
+    return new Response(JSON.stringify(GAME_ART || {}), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-cache" } });
+  }
   if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
   if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);
   if (request.method === "POST" && url.pathname === "/web/login") {
@@ -1089,6 +1126,13 @@ async function handleWeb(request, env, url) {
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
   if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
+  if (url.pathname === "/web/game/state" && request.method === "GET") return gameCall(env, id, "/game/state");
+  if (url.pathname === "/web/game/save" && request.method === "GET") return gameCall(env, id, "/game/save");
+  if (url.pathname === "/web/game/act" && request.method === "POST") {
+    let a = {};
+    try { a = await request.json(); } catch (e) {}
+    return gameCall(env, id, "/game/act", a);
+  }
   if (request.method === "POST" && url.pathname === "/web/mode") {
     let sm = 0;
     try { sm = (await request.json()).sm ? 1 : 0; } catch (e) {}
@@ -1107,6 +1151,31 @@ async function handleWeb(request, env, url) {
     return talkRoom(env, id).fetch(new Request(`https://room/webchat?${q}`, { method: "POST", body, headers: { "content-type": ct } }));
   }
   return json({ error: "not found" }, 404);
+}
+
+// ---- v26 冒險：存檔放在工牌 ID 那一個 Durable Object（跟好感度、劇情進度同一個），一次只處理一個請求 ----
+function gameCall(env, id, path, body) {
+  const req = new Request("https://room" + path, body ? { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {});
+  if (env.AFF_LOCAL && env.STORE) return gameRoom(env.STORE, path, req);
+  return env.TALK.get(env.TALK.idFromName(id)).fetch(req);
+}
+async function gamePeek(env, id) {   // 聊天前讀一下：戰況（給她聊）、在第幾區、手上還沒用的關鍵字
+  if (!env.TALK && !(env.AFF_LOCAL && env.STORE)) return null;
+  try {
+    const r = await gameCall(env, id, "/game/peek");
+    return r.ok ? await r.json() : null;
+  } catch (e) {
+    console.log("game peek failed:", String(e.message || e).slice(0, 80));
+    return null;
+  }
+}
+// 劇情模式：他說的話裡提到了手上（還沒用過）的關鍵字 → 這一題的線索編號（從 0 開始）
+function gameHits(game, st, q) {
+  if (!game || !game.keys || !st || !st.q || !q) return [];
+  const norm = (x) => String(x).replace(/\s+/g, "").toLowerCase();
+  const K = gameKeys()[st.q] || [], h = norm(q), got = (st.clues && st.clues[st.q]) || [];
+  return game.keys.filter((k) => k.startsWith(st.q + ":")).map((k) => +k.split(":")[1])
+    .filter((i) => K[i] && h.includes(norm(K[i])) && !got.includes(i));
 }
 
 // 在工牌的房間裡回答網頁打的字（對話記憶跟工牌共用）。回傳一行一個 JSON：T 文字、M 表情、A 語音（base64）、E 結束
@@ -1229,6 +1298,7 @@ export class TalkRoom {
       if (request.method === "PUT") { await this.state.storage.put(k, await request.json()); return new Response("ok\n"); }
       return new Response(JSON.stringify((await this.state.storage.get(k)) || null), { headers: { "content-type": "application/json" } });
     }
+    if (url.pathname.startsWith("/game/")) return gameRoom(this.state.storage, url.pathname, request);   // v26 冒險存檔
     if (url.pathname === "/stest") return storyTestSet(this.state, (url.searchParams.get("id") || "").toLowerCase(), url.searchParams.get("on") === "1");
     if (url.pathname === "/webchat") return webChat(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state, request);
     if (url.pathname === "/heard") {
