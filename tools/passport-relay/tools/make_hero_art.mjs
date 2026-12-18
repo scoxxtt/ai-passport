@@ -10,7 +10,7 @@ const ART = path.join(here, "..", "web", "art");
 const HERO = path.join(ART, "hero"), WEAP = path.join(ART, "weapon"), OUT = path.join(ART, "build");
 const FW = 80, FH = 80, FEET = 78;   // 一格 80×80，腳底在第 78 行
 const say = (s) => console.log(s);
-// art.json 裡跟打包有關的設定：weaponScale（武器整體放大倍數，預設 1.5）、weaponSize（單一武器的寬度，例如 { "pistol": 26 }）、
+// art.json 裡跟打包有關的設定：weaponScale（武器整體放大倍數，預設 1）、weaponSize（單一武器的寬度，例如 { "pistol": 26 }）、
 // weaponTint（"full" = 整把染成稀有度顏色；預設保留原色、外面描稀有度顏色的邊）、hudWidth（駭客 HUD 圖的寬度，預設 32）、heroColors（晞亞的圖最多幾色，預設 64）
 const CFG = (() => { try { const f = path.join(ART, "art.json"); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {}; } catch (e) { return {}; } })();
 
@@ -332,7 +332,7 @@ function buildWeapons() {
     const key = fn.replace(/\.png$/i, "").toLowerCase(), src = load(path.join(WEAP, fn));
     const bb = bbox(src.img);
     if (!bb) { say(`  ${fn} 是空的，跳過`); continue; }
-    const tw = Math.round(((CFG.weaponSize || {})[key] || (WSIZE[key] || 24) * (CFG.weaponScale || 1.5))), s = tw / (bb.x1 - bb.x0 + 1);
+    const tw = Math.round(((CFG.weaponSize || {})[key] || (WSIZE[key] || 24) * (CFG.weaponScale || 1))), s = tw / (bb.x1 - bb.x0 + 1);
     const sm = vivid(scale(src.img, s)), b2 = bbox(sm), img = blank(b2.x1 - b2.x0 + 1, b2.y1 - b2.y0 + 1);
     paste(img, sm, -b2.x0, -b2.y0);
     const full = CFG.weaponTint === "full";

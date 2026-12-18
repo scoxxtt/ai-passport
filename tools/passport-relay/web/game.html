@@ -450,12 +450,22 @@ function muzzle() {
   const P = heroPose(), o = heroOrigin(), cur = P.cur;
   const def = cur && ART.weapon && ART.weapon[cur.w];
   if (def && def.grip && def.muzzle) {
-    const a = gripAngle(P, def), mx = def.muzzle[0] - def.grip[0], my = def.muzzle[1] - def.grip[1];
+    const a = heroAngle(P, def), mx = def.muzzle[0] - def.grip[0], my = def.muzzle[1] - def.grip[1];
     return [o[0] + P.hand[0] + Math.round(mx * Math.cos(a) - my * Math.sin(a)), o[1] + P.hand[1] + Math.round(mx * Math.sin(a) + my * Math.cos(a))];
   }
   const L = cur ? cur.L : null, len = L ? L.len || 6 : 2, slope = L && L.blade ? 0.8 : 0.35;
   return [o[0] + P.hand[0] + len, o[1] + P.hand[1] - Math.round(len * slope)];
 }
+// 武器往敵人那邊（右上）抬幾度，正數 = 槍口、刀尖往上。
+// art.json 那一套（"1" 手槍、"2" 長槍、"3" 近戰）寫 "weaponAngle": 25 就用那一套的；沒寫看最外層的 "weaponAngle"；都沒寫 = 20 度。
+// 長槍有綠點前手的話，角度已經照前手對好，最外層的 weaponAngle 和預設都不加（要加就寫在 "2" 那一套裡）
+function weaponTilt(P, def) {
+  const S = P.set;
+  let v = S && S.weaponAngle != null ? S.weaponAngle : null;
+  if (v == null && !(P.fore && def && def.fore)) v = ART.weaponAngle != null ? ART.weaponAngle : 20;
+  return -(+v || 0) * Math.PI / 180;
+}
+function heroAngle(P, def) { return gripAngle(P, def) + weaponTilt(P, def); }
 function gripAngle(P, def) {
   if (!P.fore || !def || !def.grip || !def.fore) return 0;
   const a = Math.atan2(P.fore[1] - P.hand[1], P.fore[0] - P.hand[0]) - Math.atan2(def.fore[1] - def.grip[1], def.fore[0] - def.grip[0]);
@@ -469,6 +479,11 @@ function heroSheet(src, P, o, row) {
   else g.drawImage(im, f * P.A.fw, row[0] * P.A.fh, P.A.fw, P.A.fh, dx, dy, P.A.fw, P.A.fh);
   return true;
 }
+// 武器在身體前還是後：那一套（"1" 手槍、"2" 長槍、"3" 近戰、"guard" 防禦）的 weaponBehind，沒寫的話看最外層的 weaponBehind，都沒寫 = 後面
+function weaponBehind(P) {
+  const v = P.A && P.A.weaponBehind != null ? P.A.weaponBehind : ART.weaponBehind;
+  return v == null ? true : !!v;
+}
 function hero(t) {
   RISE = riseOf(t);
   const b = battle, P = heroPose(), o = heroOrigin();
@@ -477,9 +492,12 @@ function hero(t) {
     let drawn = false;
     const row = P.one ? [0, P.A.n || 1, 1] : P.A && P.A.rows && (P.A.rows[P.anim] || P.A.rows.idle);
     const free = (P.anim === "hurt" && !P.guard) || P.anim === "special";
+    // 背影：武器預設畫在身體後面，只露出超出身體的槍管、刀身（art.json 的那一套寫 "weaponBehind": false 改回畫在前面）
+    const back = !!(row && aimg(P.A.src)) && !free && !(b.swap > 0) && weaponBehind(P);
+    if (back) drawWeapon(P, o, t);
     if (row) drawn = heroSheet(P.A.src, P, o, row);
     if (!drawn) phHero(P, o[0], o[1], t);
-    if (drawn && !free && !(b.swap > 0)) drawWeapon(P, o, t);
+    if (drawn && !free && !(b.swap > 0) && !back) drawWeapon(P, o, t);
     else if (!drawn && P.anim !== "hurt" && P.anim !== "special" && !(b.swap > 0)) drawWeapon(P, o, t);
     if (drawn && !free && (!P.one || P.guard) && P.A.front && P.A.front.src) heroSheet(P.A.front.src, P, o, row);
     if (P.anim === "special" && b.cast) hackHud(o[0] + P.cast[0], o[1] + P.cast[1], b.cast, t);
@@ -552,8 +570,8 @@ function drawWeapon(P, o, t) {
   const def = ART.weapon && ART.weapon[cur.w], tw = wimg(def, c);
   if (P.guard) { guardWeapon(P, cur, def, tw, hx, hy, t); return; }
   if (tw) {
-    const gp = wpt(def.grip, tw) || [0, tw.height], a = gripAngle(P, def);
-    if (a) {   // 長槍轉角度去對前手：一個像素一個像素轉（不模糊）
+    const gp = wpt(def.grip, tw) || [0, tw.height], a = heroAngle(P, def);
+    if (a) {   // 轉角度（往上抬、長槍對前手）：一個像素一個像素轉（不模糊）
       const ra = Math.round(a / 0.02) * 0.02, k = cur.w + "|" + cur.r + "|" + ra.toFixed(2);
       const r = ROTC[k] || (ROTC[k] = rotNN(tw, gp, ra));
       g.drawImage(r.cv, hx - r.gp[0], hy - r.gp[1]);
@@ -595,7 +613,7 @@ function guardWeapon(P, cur, def, tw, hx, hy, t) {
   if (ax && P.aim) a = Math.atan2(P.aim[1] - P.hand[1], P.aim[0] - P.hand[0]) - Math.atan2(ax[1], ax[0]);
   else if (!P.aim && P.set && P.set.hand) {   // 沒有綠點：跟待機時同一個角度（長槍是對前手算出來的角度）
     const ih = P.set.hand.idle && P.set.hand.idle[0], fo = P.set.fore && P.set.fore.idle && P.set.fore.idle[0];
-    if (ih) a = gripAngle({ hand: ih, fore: fo || null }, def);
+    if (ih) a = heroAngle({ hand: ih, fore: fo || null, set: P.set }, def);
   }
   a = Math.round(a / 0.02) * 0.02;
   const k = key && key + "|" + a.toFixed(2);

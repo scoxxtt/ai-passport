@@ -13,6 +13,7 @@ const LABEL_W = BOX_W - 2 * BOX_PAD - 2;
 const WRAP_PX = 206;
 const MS_PER_CHAR = 190, TYPE_FAST_MS = 30, TICK = 60;
 const DLG_IDLE_TICKS = Math.floor(5000 / 60);
+const MOOD_IDLE_TICKS = Math.floor(3000 / 60);   // 講完、字打完後 3 秒，表情換回普通臉
 const HEARTS = 10, HEART_Y = 306;
 const NAME_TEXT = "晞亞811";
 const MENU_ROW_H = 22, MENU_TOP = 32, MENU_VIS = 12;
@@ -351,6 +352,7 @@ function dlgTick() {
   if (!idle) idleTicks = 0;
   else if (idleTicks < DLG_IDLE_TICKS) idleTicks++;
   const hide = idleTicks >= DLG_IDLE_TICKS;
+  if (mood && idleTicks >= MOOD_IDLE_TICKS) mood = 0;
   if (hide && dlgShown) { dlgShown = false; mood = 0; }
   else if (!hide && !dlgShown) dlgShown = true;
 }

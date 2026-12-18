@@ -29,8 +29,17 @@
 【武器】放在 web\art\weapon\，檔名用外觀代號：pistol smart smg disruptor rifle shotgun sniper rail launcher cannon
   knife katana baton wire fist saw glaive（例如 rifle.png）。側面、槍口朝右，保留原本的顏色，外面描一圈稀有度顏色。
   想要以前那種整把染成稀有度顏色：art.json 寫 "weaponTint": "full"。
-  武器大小：art.json 寫 "weaponScale": 1.5（預設 1.5 倍，太大改 1.2、太小改 2）；
+  武器大小：art.json 寫 "weaponScale": 0.8（預設 1，太大改小、太小改大）；
             單把調整寫 "weaponSize": { "pistol": 30 }（那把的寬度，單位是戰鬥畫面的像素）。
+
+  武器預設畫在晞亞身體後面（背影看得到的只有超出身體的部分）。想改回畫在前面：
+  art.json 寫 "weaponBehind": false（全部），或只改一套 "hero": { "1": { "weaponBehind": false } }
+  （"1" 手槍、"2" 長槍、"3" 近戰、"guard" 防禦）。長槍前手那層、防禦的 guard_front 一樣蓋在最上面。
+
+  武器角度：預設往敵人那邊（右上）抬 20 度。改全部寫 "weaponAngle": 30；只改一套寫
+  "hero": { "1": { "weaponAngle": 25 } }（正數 = 槍口往上，0 = 水平，建議 15 到 30）。
+  長槍有綠點前手時，角度照前手對好，不加最外層的數字；長槍想再抬就寫在 "2" 那一套裡。
+  防禦圖有綠點的照綠點指，沒有綠點的跟待機同一個角度。槍口火光、子彈跟著新角度走。
 
 【標記點】在圖上用「純色」點一個小方塊（直徑 5 像素以上），程式會記下位置，再把點塗掉：
     洋紅 #FF00FF  握武器那隻手的握把位置（每張身體圖都要；武器圖上是握把）
