@@ -1,7 +1,9 @@
 // game.js —— 晞亞放置冒險「霓港夜行」（網頁版不刪檔公測）
 //
-// 玩法：晞亞自動往前打，每關 10 隻怪，每 10 關一隻 BOSS，每 30 關一個區域。
-//   區域的最後一隻 BOSS 被海龜湯主線擋著：要先跟晞亞把那一章解開才能打。
+// 玩法（v28）：一共 20 關。晞亞自動打怪，關卡進度從 0% 慢慢累積到 100%，滿了就能挑戰這關的 BOSS（玩家按確認）。
+//   打輸了就繼續在 100% 的這關刷怪變強，想再挑戰隨時可以。打贏進下一關。
+//   第 6、12、20 關的區域 BOSS 被海龜湯主線擋著：要先跟晞亞把那一章解開才能打。
+//   裝備、強化、駭客程式、每日任務獎勵都自動處理；載具讓進度累積變快。
 //   打怪會掉裝備（比較強就自動換上）、信用點、零件、原始碼、霓晶，還有海龜湯的「線索碎片」。
 //   碎片集滿 3 片合成一個「關鍵字」，在劇情模式跟她提到這個詞，就算問中那條線索。
 //
@@ -11,20 +13,26 @@
 // 不刪檔：存檔有版本號 v，改版時在 MIGRATIONS 加一個函式把舊存檔升級；遷移前會備份一份到 "game_bak"。
 // 內容表（裝備、BOSS、技能）只能往後加、不能刪或換順序：存檔裡記的是編號。
 import { Buffer } from "node:buffer";
+import { loreData } from "./story.js";
 import { GAME_KEYS } from "./gamekeys.js";
 
-export const GAME_VER = 1;            // 存檔格式版本
+export const GAME_VER = 2;            // 存檔格式版本
 const MIN = 60e3, HOUR = 3600e3;
 
 // ---------------- 數值（平衡都在這裡調）----------------
 export const BAL = {
-  stageKills: 10,         // 一關幾隻
+  stageKills: 10,         // （v27 以前用：一關幾隻）
+  // v28：每一關進度從 0% 到 100% 要掛機幾小時（步行、戰力夠的時候；載具會變快）。第 0 格不用
+  stageH: [0, 0.5, 1, 2, 3, 4, 5, 6, 7, 8, 26, 28, 30, 30, 32, 32, 34, 60, 65, 70, 75],
+  geStep: 5,              // 第 g 關的怪物等級 = 5g - 4（裝備、信用點都跟著這個等級）
+  autoSpend: 0.25,        // 自動強化：花費不超過手上信用點的這個比例才強化（留錢買載具）
   bossLimit: 30,          // BOSS 戰限時（秒）
   pushKill: 8,            // 一隻怪要在幾秒內打倒，才會自動往下一關推（不然就在這關掛機）
   walk: 3,              // 走到下一隻怪要幾秒（載具會縮短）
   mobHp: 32, mobHpG: 1.17, mobHpL: 0,           // 怪物血量 = 32 × 1.17^(g-1)
   mobAtk: 7, mobAtkG: 1.14, mobAtkL: 0,           // 怪物攻擊 = 7 × 1.14^(g-1)
-  bossHp: 5, bossAtk: 1.6, rbossHp: 9, rbossAtk: 2,   // BOSS 倍率（rboss = 區域 BOSS）
+  bossHp: 16, bossAtk: 1.6, rbossHp: 20, rbossAtk: 2,   // BOSS 倍率（rboss = 區域 BOSS）：剛滿 100% 時大約要打 10~25 秒（限時 30 秒），偶爾會輸
+  eliteHp: 10, eliteAtk: 1.4,                      // 頭目（沒有專屬圖的 BOSS，用小怪的圖放大）
   gearG: 1.08, gearL: 0,                          // 裝備數值 × 1.08^(掉落關卡-1)：比怪物長得慢，差距靠強化補
   rare: [1, 1.4, 2, 3, 4.5],                      // N R SR SSR UR
   up: 1.05, upCost: 4000, upG: 1.12,              // 部位強化：每級 ×1.05（複利），花費 4000 × 1.12^等級（強化跟著部位，換裝不會浪費）
@@ -32,7 +40,8 @@ export const BAL = {
   crKill: 5, crG: 1.10,                           // 信用點 = 5 × 1.10^(g-1)
   xpKill: 2,                                      // 經驗 = 2 + g/2
   drop: 0.02,             // 每隻掉裝機率
-  fragDrop: 0.001,        // 每隻掉線索碎片機率（這區還有碎片可掉時）
+  fragDrop: 0.0006,       // 每隻掉線索碎片機率（還有鑰匙謎題的碎片可掉時）
+  fragLocked: 3,          // 進度 100% 但 BOSS 被鎖住時，碎片掉落倍率
   fragNeed: 3,
   codeDrop: 0.006,        // 原始碼
   shardDrop: 0.002,
@@ -56,40 +65,66 @@ const cap = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 
 // ---------------- 內容表（只能往後加）----------------
 export const RARITY = ["N", "R", "SR", "SSR", "UR"];
-export const REGIONS = [
-  { id: 1, name: "第七區・霓虹下城", from: 1, to: 30, quest: "m1", side: ["s1", "s2"],
+export const MAX_STAGE = 20;   // 這一版開放到第 20 關
+export const REGIONS = [   // 城市：每 10 關一座城（v28）
+  { id: 1, name: "第七區・霓虹下城", from: 1, to: 10,
     intro: "第七區，霓虹比月亮亮的地方。跟緊一點，葬，這裡的人看到義體就會想拆。" },
-  { id: 2, name: "灰燼港・沉沒碼頭", from: 31, to: 60, quest: "m2", side: ["s3", "s4"],
+  { id: 2, name: "灰燼港・沉沒碼頭", from: 11, to: 20,
     intro: "碼頭的廣播還在響……別問，我只是覺得這首歌很吵而已。往前走。" },
-  { id: 3, name: "白鷺塔・上城", from: 61, to: 90, quest: "m3", side: ["s5"],
+  { id: 3, name: "白鷺塔・上城", from: 21, to: 30,
     intro: "上城。乾淨到讓人不舒服。白鷺的保全會掃描一切，你最好別亂碰東西。" },
-  { id: 4, name: "深網・無盡層", from: 91, to: 1e9, quest: null, side: [],
+  { id: 4, name: "深網・無盡層", from: 31, to: 1e9,
     intro: "這裡沒有盡頭。……反正我也沒打算停下來，你要跟就跟。" },
 ];
 export const regionOf = (g) => REGIONS.find((r) => g >= r.from && g <= r.to) || REGIONS[REGIONS.length - 1];
+export const geOf = (g) => Math.max(1, g * BAL.geStep - (BAL.geStep - 1));   // 第 g 關的怪物等級
 
-export const MOBS = [   // 每區四種，用同一組圖換色
-  ["街頭混混", "偵察無人機", "改造野狗", "保全機器人"],
-  ["走私打手", "海鷗偵察機", "鏽牙鬣狗", "碼頭裝卸機"],
-  ["白鷺保全", "監控蜂群", "實驗獵犬", "鎮暴機兵"],
-  ["殘響程式", "幽靈無人機", "資料野獸", "防火牆守衛"],
+// 每一關一個場景：10 套場景＋小怪輪流用，第二座城用同一套換色（pal = 城市）。
+//   bg = 畫面背景編號（網頁照編號畫）；mobs = 這個場景的兩種小怪（圖用 k，名字依城市）
+export const SCENES = [
+  { bg: 0, n: ["霓虹巷口", "鏽巷"], mobs: [["punk", "街頭混混", "鏽巷混混"], ["dog", "改造野狗", "鏽牙鬣狗"]] },
+  { bg: 1, n: ["地下市集", "黑市船屋"], mobs: [["punk", "扒手", "走私打手"], ["drone", "偵察無人機", "海鷗偵察機"]] },
+  { bg: 2, n: ["廢棄地鐵", "沉沒地鐵"], mobs: [["dog", "隧道野狗", "淹水鼠群"], ["bot", "維修機器人", "鏽蝕維修機"]] },
+  { bg: 3, n: ["義體診所街", "漂流診所"], mobs: [["punk", "義體販子", "漂流販子"], ["bot", "保全機器人", "診所看守機"]] },
+  { bg: 4, n: ["屋頂天台", "吊臂頂端"], mobs: [["drone", "監視無人機", "吊臂巡邏機"], ["punk", "天台狙擊手", "吊臂狙擊手"]] },
+  { bg: 5, n: ["黑診所", "鹽水實驗室"], mobs: [["bot", "手術機械臂", "實驗看守機"], ["dog", "實驗獵犬", "鹽水獵犬"]] },
+  { bg: 6, n: ["貨櫃碼頭", "沉沒碼頭"], mobs: [["punk", "碼頭打手", "沉船拾荒者"], ["bot", "碼頭裝卸機", "水下裝卸機"]] },
+  { bg: 7, n: ["排水渠", "潮汐排水口"], mobs: [["dog", "下水道鬣狗", "潮汐鬣狗"], ["drone", "管線無人機", "潮汐無人機"]] },
+  { bg: 8, n: ["變電所", "港區變電站"], mobs: [["drone", "電弧無人機", "港區電弧機"], ["bot", "變電所守衛機", "港區守衛機"]] },
+  { bg: 9, n: ["企業大樓", "灰燼塔"], mobs: [["punk", "企業保全", "灰燼保全"], ["bot", "鎮暴機兵", "灰燼機兵"]] },
 ];
-export const MOB_KIND = ["punk", "drone", "dog", "bot"];
+export const sceneOf = (g) => { const c = Math.max(0, Math.floor((g - 1) / 10)); return { i: (g - 1) % 10, city: c, ...SCENES[(g - 1) % 10], name: SCENES[(g - 1) % 10].n[Math.min(1, c)] }; };
+// 每關 BOSS 的鑰匙＝要先在劇情模式解開的海龜湯。第 1 關是教學（晞亞直接給關鍵字），第 2 關起每關一題；
+//   目前只有 8 題，第 10 關以後先不鎖（之後補謎題時在這裡往後加）。
+export const GATES = { 2: "s1", 3: "s2", 4: "m1", 5: "s3", 6: "s4", 7: "m2", 8: "s5", 9: "m3" };
+// 每一關最後的 BOSS。elite = 頭目（用小怪的圖放大），gate = 要先解開的海龜湯章節，clue = 第一次打倒會給這章倒數第幾條線索的關鍵字
 export const BOSSES = {
-  10: { n: "義體幫老大・鐵牙", k: "brute", line: "就你們兩個？我的手臂比你們整條命還貴。" },
-  20: { n: "失控清潔機 M-4", k: "cleaner", line: "偵測到垃圾。開始清除。" },
-  30: { n: "黑診所主刀・縫合者", k: "surgeon", line: "811……我記得這個編號。", gate: "m1" },
-  40: { n: "走私船長・鹽眼", k: "captain", line: "這片海的東西，全都是我的貨。" },
-  50: { n: "潮汐蟹型機兵", k: "crab", line: "（金屬摩擦的聲音越來越近）" },
-  60: { n: "變電所的雷鬼", k: "volt", line: "這首歌……給我停下來！", gate: "m2" },
-  70: { n: "白鷺保全隊長・霜", k: "guard", line: "未登錄的個體。依規定，回收。" },
-  80: { n: "鏡面複製體", k: "mirror", line: "妳以為，妳才是真的那一個？" },
-  90: { n: "同步失控機甲「白夜」", k: "mech", line: "（駕駛艙裡沒有人，同步率卻是百分之百）", gate: "m3" },
+  1: { n: "混混頭目・刀疤", k: "punk", elite: 1, line: "這條巷子收過路費，妳那身義體剛好抵。" },
+  2: { n: "失控清潔機 M-4", k: "cleaner", line: "偵測到垃圾。開始清除。" },
+  3: { n: "改造野狗王", k: "dog", elite: 1, line: "（低吼聲裡混著齒輪轉動的聲音）" },
+  4: { n: "義體幫老大・鐵牙", k: "brute", line: "就你們兩個？我的手臂比你們整條命還貴。" },
+  5: { n: "天台監視無人機・改", k: "drone", elite: 1, line: "（紅色鏡頭一顆一顆亮起來）" },
+  6: { n: "黑診所主刀・縫合者", k: "surgeon", line: "811……我記得這個編號。" },
+  7: { n: "走私打手頭目", k: "brute", elite: 1, line: "貨還沒卸完，誰准你們靠近碼頭的？" },
+  8: { n: "潮汐蟹型機兵", k: "crab", line: "（金屬摩擦的聲音越來越近）" },
+  9: { n: "變電所的雷鬼", k: "volt", line: "這首歌……給我停下來！" },
+  10: { n: "白鷺保全隊長・霜", k: "guard", line: "未登錄的個體。依規定，回收。", region: 1 },
+  11: { n: "鏽牙鬣狗王", k: "dog", elite: 1, line: "（鏽掉的牙咬合了一下）" },
+  12: { n: "走私船長・鹽眼", k: "captain", line: "這片海的東西，全都是我的貨。" },
+  13: { n: "碼頭裝卸機・改", k: "bot", elite: 1, line: "貨物分類：可回收。" },
+  14: { n: "鏡面複製體", k: "mirror", line: "妳以為，妳才是真的那一個？" },
+  15: { n: "監控蜂后", k: "drone", elite: 1, line: "（成千上萬的鏡頭同時轉向妳們）" },
+  16: { n: "白鷺保全小隊長", k: "punk", elite: 1, line: "身分查核失敗。請不要移動。" },
+  17: { n: "鎮暴機兵・改", k: "bot", elite: 1, line: "鎮壓程序啟動。" },
+  18: { n: "實驗獵犬・原型", k: "dog", elite: 1, line: "（項圈上印著和妳一樣的編號格式）" },
+  19: { n: "監控蜂群・母巢", k: "drone", elite: 1, line: "（嗡嗡聲大到聽不見自己的心跳）" },
+  20: { n: "同步失控機甲「白夜」", k: "mech", line: "（駕駛艙裡沒有人，同步率卻是百分之百）", region: 1 },
 };
 export function bossAt(g) {
-  if (g % 10) return null;
-  if (BOSSES[g]) return { g, ...BOSSES[g], region: g % 30 === 0 && g <= 90 };
-  return { g, n: `深網守門程式 #${(g - 90) / 10}`, k: ["brute", "cleaner", "surgeon", "captain", "crab", "volt", "guard", "mirror", "mech"][((g - 90) / 10 - 1) % 9], line: "存取遭拒。", region: g % 50 === 0 };
+  const b = BOSSES[g];
+  const gate = GATES[g] || null;
+  if (b) return { g, ...b, region: !!b.region, elite: !!b.elite, gate, tut: g === 1 };
+  return { g, n: `深網守門程式 #${g - MAX_STAGE}`, k: "mech", line: "存取遭拒。", region: false, elite: false, gate, tut: false };
 }
 
 // 裝備種類（s = 部位）。這張表就是全部的裝備設定：要加新武器只要在最後面加一行，不用改程式。
@@ -187,19 +222,30 @@ export function gameKeys() {
   KEYS = JSON.parse(b.toString("utf8"));
   return KEYS;
 }
+// 主線章節要好感度多少才能開始（跟劇情模式同一份設定）
+const affGate = (q) => { const m = loreData().main.find((x) => x.id === q); return m ? m.gate | 0 : 0; };
 const QUEST_NAME = { m1: "主線第一章", m2: "主線第二章", m3: "主線第三章", s1: "支線 1", s2: "支線 2", s3: "支線 3", s4: "支線 4", s5: "支線 5" };
-// 這條線索怎麼拿：主線最後兩條只有 BOSS 掉，其他靠碎片
-function bossClue(g) {
-  const r = REGIONS.find((x) => x.quest && (g === x.to - 20 || g === x.to - 10));
-  if (!r) return null;
-  const n = gameKeys()[r.quest].length;
-  return { q: r.quest, i: g === r.to - 20 ? n - 2 : n - 1 };
+// 線索碎片掉哪一題的：這關的鑰匙謎題；這關沒鎖（或已解開）就掉下一個還沒解開的鑰匙謎題
+function gateQuest(g, st) {
+  const solved = (st && st.solved) || [];
+  for (let k = g; k <= MAX_STAGE; k++) if (GATES[k] && !solved.includes(GATES[k])) return GATES[k];
+  return null;
 }
-function fragPool(r) {
-  const K = gameKeys(), out = [];
-  if (r.quest) for (let i = 0; i < K[r.quest].length - 2; i++) out.push(r.quest + ":" + i);
-  for (const q of r.side) for (let i = 0; i < K[q].length; i++) out.push(q + ":" + i);
-  return out;
+function fragPool(g, st) {
+  const q = gateQuest(g, st);
+  if (!q) return [];
+  return gameKeys()[q].map((_, i) => q + ":" + i);
+}
+function haveKey(s, st, id) {
+  const [q, i] = id.split(":");
+  return !!((st && st.clues && (st.clues[q] || []).includes(+i)) || (st && st.solved && st.solved.includes(q)) || s.keys[id]);
+}
+// 送一個關鍵字（教學、BOSS 第一次打倒）：送這題還沒有的第一個
+function giftKey(s, st, q, now) {
+  if (!q) return null;
+  const id = gameKeys()[q].map((_, i) => q + ":" + i).find((x) => !haveKey(s, st, x));
+  if (id) { delete s.frag[id]; giveKey(s, id, now); }
+  return id || null;
 }
 
 // ---------------- 亂數（種子存在存檔裡）----------------
@@ -230,7 +276,9 @@ function binom(s, n, p) {
 export function gameNew(now) {
   return {
     v: GAME_VER, created: now, last: now, seed: (now ^ 0x5f3759df) >>> 0,
-    g: 1, k: 0, best: 1, push: true, hold: false, blocked: "", bossAt: 0,   // hold = 玩家要求停在這關掛機
+    g: 1, k: 0, best: 1, push: true, hold: false, blocked: "", bossAt: 0,   // hold = 玩家要求停在這關掛機（v28 起不用）
+    p: 0, rdy: false, bl: 0,        // v28：這關進度 0~1、已經通知過 BOSS 出現、這關 BOSS 輸了幾次
+    tut: 0,                         // v28：鑰匙教學（第 1 關 BOSS 出現時晞亞直接給關鍵字）的時間
     lv: 1, xp: 0,
     cr: 0, sh: 30, scrap: 0, code: 0,
     eq: {}, slv: {}, bag: [], nid: 1,   // 身上的裝備、各部位強化等級、背包（沒有上限）
@@ -253,7 +301,13 @@ export function gameNew(now) {
 // 舊版存檔 → 新版。新增版本時在這裡加：MIGRATIONS[1] 把 v1 升到 v2，依此類推。
 // 規則：只補欄位、換算數值，不刪玩家的東西。
 export const MIGRATIONS = {
-  // 1: (s) => { s.newField = 0; },
+  // v1 → v2（v28 改成 20 關、每關進度 0~100%）：舊的關卡換算成新關卡（每 5 關算 1 關），裝備、資源全部留著
+  1: (s) => {
+    const ng = Math.max(1, Math.min(MAX_STAGE, Math.floor(((s.best | 0) - 1) / 5) + 1));
+    s.g = ng; s.best = ng; s.k = 0; s.p = 0; s.rdy = false; s.bl = 0;
+    s.bclr = []; for (let i = 1; i < ng; i++) s.bclr.push(i);
+    s.blocked = ""; s.bossAt = 0; s.hold = false; s.tut = ng > 1 ? 1 : 0;
+  },
 };
 
 export function gameFix(raw, now = Date.now()) {
@@ -269,7 +323,8 @@ export function gameFix(raw, now = Date.now()) {
   const d = gameNew(now);
   for (const k of Object.keys(d)) if (s[k] === undefined || s[k] === null || typeof s[k] !== typeof d[k]) s[k] = d[k];
   for (const k of Object.keys(d.st)) if (typeof s.st[k] !== "number") s.st[k] = 0;
-  s.g = Math.max(1, s.g | 0); s.best = Math.max(s.g, s.best | 0); s.lv = Math.max(1, s.lv | 0);
+  s.g = cap(s.g | 0, 1, MAX_STAGE); s.best = cap(Math.max(s.g, s.best | 0), 1, MAX_STAGE); s.lv = Math.max(1, s.lv | 0);
+  s.p = cap(+s.p || 0, 0, 1);
   s.veh = cap(s.veh | 0, 0, VEHICLES.length - 1);
   s.bag = (Array.isArray(s.bag) ? s.bag : []).filter((x) => x && KINDS[x.k] && x.id);
   for (const sl of SLOTS) if (s.eq[sl] && !KINDS[s.eq[sl].k]) delete s.eq[sl];
@@ -349,11 +404,14 @@ export function stats(s, buffs = {}) {
   return P;
 }
 
-export function mobAt(g, boss = null) {
-  const hp = scaleG(g, BAL.mobHp, BAL.mobHpG, BAL.mobHpL), atk = scaleG(g, BAL.mobAtk, BAL.mobAtkG, BAL.mobAtkL);
+// g = 關卡（v28 起 1~20）；怪物強度看等級 geOf(g)。lv 直接給等級時用（打不贏時退回去刷比較弱的）
+export function mobAt(g, boss = null, lv = 0) {
+  const e = lv || geOf(g);
+  const hp = scaleG(e, BAL.mobHp, BAL.mobHpG, BAL.mobHpL), atk = scaleG(e, BAL.mobAtk, BAL.mobAtkG, BAL.mobAtkL);
   if (!boss) return { hp, atk, ref: atk };
-  const r = boss.region;
-  return { hp: hp * (r ? BAL.rbossHp : BAL.bossHp), atk: atk * (r ? BAL.rbossAtk : BAL.bossAtk), ref: atk };
+  const hm = boss.region ? BAL.rbossHp : boss.elite ? BAL.eliteHp : BAL.bossHp;
+  const am = boss.region ? BAL.rbossAtk : boss.elite ? BAL.eliteAtk : BAL.bossAtk;
+  return { hp: hp * hm, atk: atk * am, ref: atk };
 }
 // 一場戰鬥：多久打倒、會不會先倒下
 export function fight(P, m, isBoss) {
@@ -412,9 +470,8 @@ function stash(s, it, now) {
   }
 }
 // 碎片：這一區還沒拿到的線索（聊天已經問出來的、已經合成的都跳過）
-function fragGain(s, st, r, now) {
-  const have = (q, i) => (st && st.clues && (st.clues[q] || []).includes(i)) || (st && st.solved && st.solved.includes(q)) || s.keys[q + ":" + i];
-  const pool = fragPool(r).filter((id) => { const [q, i] = id.split(":"); return !have(q, +i); });
+function fragGain(s, st, g, now) {
+  const pool = fragPool(g, st).filter((id) => !haveKey(s, st, id));
   if (!pool.length) return false;
   const id = pool[Math.floor(rnd(s) * pool.length)];
   s.frag[id] = (s.frag[id] | 0) + 1;
@@ -441,110 +498,134 @@ function buffsAt(s, ctx, t) {
   return b;
 }
 function gateOpen(ctx, boss) {
-  return !boss || !boss.gate || !!(ctx.st && ctx.st.solved && ctx.st.solved.includes(boss.gate));
+  return !boss || !boss.gate || !!ctx.skip || !!(ctx.st && ctx.st.solved && ctx.st.solved.includes(boss.gate));
 }
 export const offlineCap = (s) => VEHICLES[s.veh].off * HOUR;
 
 export function simulate(s, ctx, now) {
-  const rep = { from: s.last, ms: 0, kills: 0, cr: 0, xp: 0, lv: 0, items: 0, equips: 0, frags: 0, bosses: [], capped: false, g0: s.g };
+  const rep = { from: s.last, ms: 0, kills: 0, cr: 0, xp: 0, lv: 0, items: 0, equips: 0, frags: 0, bosses: [], capped: false, g0: s.g, p0: s.p };
   if (now <= s.last) return rep;
   let span = now - s.last;
   if (span > offlineCap(s)) { span = offlineCap(s); rep.capped = true; }
   let t = now - span;   // 模擬時鐘（毫秒）
   const end = now;
-  const cr0 = s.cr, xp0 = s.st.kills;
+  const cr0 = s.cr;
   let genItems = 0, guard = 0;
   daily(s, t);
-  while (t < end && guard++ < 5000) {
-    const reg = regionOf(s.g);
+  upkeep(s, ctx, t);
+  while (t < end - 1 && guard++ < 5000) {
     const buffs = buffsAt(s, ctx, t);
     const P = stats(s, buffs);
-    const boss = bossAt(s.g);
-    const walk = BAL.walk / VEHICLES[s.veh].speed;
-    if (boss && s.k === 0) {
-      // BOSS 關：門關著或還在冷卻就退回上一關掛機
-      if (!gateOpen(ctx, boss)) { s.blocked = "gate"; s.g = Math.max(1, s.g - 1); s.k = 0; s.push = false; continue; }
-      if (t < s.bossAt) { s.g = Math.max(1, s.g - 1); s.k = 0; s.push = false; continue; }
-      const m = mobAt(s.g, boss), f = fight(P, m, true);
-      const dur = Math.min(f.tk, BAL.bossLimit) + walk;
-      t += dur * 1000;
-      s.db++;
-      if (f.win) {
-        s.st.bosses++;
-        const first = !s.bclr.includes(s.g);
-        const crk = scaleG(s.g, BAL.crKill, BAL.crG, 0) * (1 + P.cr);
-        const crG = Math.round(crk * (boss.region ? 40 : 15));
-        s.cr += crG; s.code += boss.region ? 6 : 3;
-        s.sh += first ? (boss.region ? 50 : 20) : 2;
-        s.scrap += boss.region ? 40 : 15;
-        if (first) {
-          s.bclr.push(s.g);
-          const bc = bossClue(s.g);
-          if (bc && !(ctx.st && ctx.st.solved && ctx.st.solved.includes(bc.q))) giveKey(s, bc.q + ":" + bc.i, t);
-          note(s, t, `打倒了 BOSS「${boss.n}」！`, "boss");
-        }
-        gainItem(s, makeItem(s, s.g, BAL.rarityBoss), t, "BOSS 掉落：");
-        rep.bosses.push({ g: s.g, n: boss.n, win: true });
-        s.g++; s.k = 0; s.blocked = ""; s.bossAt = 0;
-        if (s.g > s.best) s.best = s.g;
-        enterRegion(s, t);
-      } else {
-        s.bossAt = t + BAL.bossRetry;
-        s.blocked = "boss";
-        rep.bosses.push({ g: s.g, n: boss.n, win: false });
-        if (!rep.bosses.some((b) => !b.win && b.g === s.g && b !== rep.bosses[rep.bosses.length - 1])) note(s, t, `挑戰「${boss.n}」失敗，先回去練一下`, "lose");
-        s.g = Math.max(1, s.g - 1); s.k = 0; s.push = false;
+    const V = VEHICLES[s.veh];
+    const cleared = s.g >= MAX_STAGE && s.bclr.includes(MAX_STAGE);
+    // 這關的小怪打不打得贏：打不贏就退回去刷弱一點的（進度不動），等變強
+    let lvl = geOf(s.g), m = mobAt(s.g, null, lvl), f = fight(P, m, false);
+    while (!f.win && lvl > 1) { lvl = Math.max(1, lvl - BAL.geStep); m = mobAt(s.g, null, lvl); f = fight(P, m, false); }
+    const weak = lvl < geOf(s.g);
+    const per = (f.tk + BAL.walk) / V.speed * 1000;                 // 打一隻（含走路）多久；載具讓整體變快
+    const pf = weak || !f.win ? 0 : Math.min(1, BAL.pushKill / Math.max(0.01, f.tk));   // 打得太慢進度也會變慢
+    const rate = cleared ? 0 : pf * V.speed / (BAL.stageH[Math.min(s.g, BAL.stageH.length - 1)] * HOUR);   // 每毫秒多少進度
+    let dt = Math.min(end - t, 20 * MIN);
+    if (s.p < 1 && rate > 0) dt = Math.min(dt, Math.max(1000, (1 - s.p) / rate));
+    // 這段時間打了幾隻（小數用亂數決定進位）
+    const n = f.win ? Math.floor(dt / per + rnd(s)) : 0;
+    t += dt;
+    if (s.p < 1 && rate > 0) s.p = Math.min(1, s.p + rate * dt);
+    s.blocked = weak || !f.win ? "weak" : pf < 1 && s.p < 1 ? "slow" : s.blocked === "boss" && s.p >= 1 ? "boss" : "";
+    if (s.p >= 1 && !cleared && !gateOpen(ctx, bossAt(s.g))) s.blocked = "gate";
+    if (s.p >= 1 && !s.rdy && !cleared) {
+      s.rdy = true;
+      const b = bossAt(s.g);
+      note(s, t, `第 ${s.g} 關進度 100%，BOSS「${b.n}」出現了`, "ready");
+      if (b.tut && !s.tut) {   // 鑰匙教學：晞亞直接給下一道鎖的第一個關鍵字
+        s.tut = t;
+        const id = giftKey(s, ctx.st, gateQuest(2, ctx.st), t);
+        note(s, t, id ? `晞亞：之後的 BOSS 會上鎖，要解開我的海龜湯才打得過去。這個關鍵字先給你，拿去劇情模式問我。` : `晞亞：之後的 BOSS 會上鎖，要解開我的海龜湯才打得過去。`, "tut");
       }
-      continue;
     }
-    // 一般關：一隻一隻打（同一關的一批一起算）
-    const m = mobAt(s.g), f = fight(P, m, false);
-    if (!f.win) {   // 打不贏：退一關
-      if (s.g > 1) { s.g--; s.k = 0; s.blocked = "weak"; s.push = false; continue; }
-    }
-    const per = (f.tk + walk) * 1000;
-    const canPush = f.win && f.tk <= BAL.pushKill;
-    const nextBoss = bossAt(s.g + 1);
-    const wantPush = canPush && !s.hold && (!nextBoss || (gateOpen(ctx, nextBoss) && t >= s.bossAt));
-    // 這一批打幾隻：要推進就打到這關結束；掛機就一次算 20 分鐘（之後會重新檢查升級、換裝）
-    let n = wantPush ? BAL.stageKills - s.k : Math.max(1, Math.floor(Math.min(end - t, 20 * MIN) / per));
-    n = Math.max(1, Math.min(n, Math.floor((end - t) / per) || 1));
-    if (t + per > end && !wantPush) break;
-    t += n * per;
-    const crk = scaleG(s.g, BAL.crKill, BAL.crG, 0) * (1 + P.cr);
-    s.cr += Math.round(n * crk);
-    gainXp(s, Math.round(n * (BAL.xpKill + s.g / 2) * (1 + P.xp)), t, rep);
-    s.st.kills += n; s.dk += n; rep.kills += n;
-    // 掉落
-    const nd = binom(s, n, BAL.drop * (1 + P.drop));
-    for (let i = 0; i < nd; i++) {
-      const it = makeItem(s, s.g, BAL.rarityMob);
-      if (genItems++ >= BAL.maxGenItems) { const v = sellValue(it); s.cr += v.cr; s.scrap += v.scrap; continue; }
-      if (gainItem(s, it, t, "") === "equip") rep.equips++;
-      rep.items++;
-    }
-    const nf = binom(s, n, BAL.fragDrop * (1 + P.drop * 0.5));
-    for (let i = 0; i < nf; i++) if (fragGain(s, ctx.st, reg, t)) rep.frags++;
-    s.code += binom(s, n, BAL.codeDrop);
-    s.sh += binom(s, n, BAL.shardDrop);
-    if (wantPush) {
-      s.k += n;
-      if (s.k >= BAL.stageKills) { s.g++; s.k = 0; s.blocked = ""; if (s.g > s.best) s.best = s.g; enterRegion(s, t); }
-    } else {
-      s.k = 0;
-      s.blocked = !f.win || !canPush ? (s.blocked === "weak" ? "weak" : "slow")
-        : nextBoss && !gateOpen(ctx, nextBoss) ? "gate"
-        : nextBoss && t < s.bossAt ? "boss" : "";
-      // 掛機時看能不能再往前推（BOSS 冷卻結束、變強了）
-      if (canPush && nextBoss && t >= s.bossAt && gateOpen(ctx, nextBoss)) s.push = true;
+    if (n > 0) {
+      const crk = scaleG(lvl, BAL.crKill, BAL.crG, 0) * (1 + P.cr);
+      s.cr += Math.round(n * crk);
+      gainXp(s, Math.round(n * (BAL.xpKill + lvl / 2) * (1 + P.xp)), t, rep);
+      s.st.kills += n; s.dk += n; rep.kills += n;
+      const nd = binom(s, n, BAL.drop * (1 + P.drop));
+      for (let i = 0; i < nd; i++) {
+        const it = makeItem(s, lvl, BAL.rarityMob);
+        if (genItems++ >= BAL.maxGenItems) { const v = sellValue(it); s.cr += v.cr; s.scrap += v.scrap; continue; }
+        if (gainItem(s, it, t, "") === "equip") rep.equips++;
+        rep.items++;
+      }
+      const locked = s.p >= 1 && !gateOpen(ctx, bossAt(s.g));   // 卡在鎖住的 BOSS 前面：碎片掉得比較多
+      const nf = binom(s, n, BAL.fragDrop * (locked ? BAL.fragLocked : 1) * (1 + P.drop * 0.5));
+      for (let i = 0; i < nf; i++) if (fragGain(s, ctx.st, s.g, t)) rep.frags++;
+      s.code += binom(s, n, BAL.codeDrop);
+      s.sh += binom(s, n, BAL.shardDrop);
     }
     if (twDay(t) !== s.day) daily(s, t);
+    upkeep(s, ctx, t);
   }
   rep.ms = span;
   rep.cr = s.cr - cr0;
   s.st.play += span;
   s.last = now;
   return rep;
+}
+// 背景自動處理（v28）：領每日任務、換上最新學會的駭客程式、升級程式、強化部位（只花手上信用點的一部分，留錢買載具）
+function upkeep(s, ctx, t) {
+  const nx = VEHICLES[s.veh + 1];   // 載具：錢和零件夠就自動換（v28）
+  if (nx && s.cr >= nx.cost && s.scrap >= nx.scrap) { s.cr -= nx.cost; s.scrap -= nx.scrap; s.veh++; note(s, t, `換了新載具「${nx.n}」，進度 +${Math.round((nx.speed - 1) * 100)}%`, "veh"); }
+  for (const m of MISSIONS) if (!s.dclaim.includes(m.k) && m.prog(s, ctx) >= m.need(s)) { s.dclaim.push(m.k); s.sh += m.sh; }
+  const learned = SKILLS.filter((x) => s.lv >= x.lv).map((x) => x.id);
+  s.sk = learned.slice(-SKILL_SLOTS);
+  for (let i = 0; i < 50; i++) {
+    let best = null, bc = null;
+    for (const id of s.sk) { const c = skillCost(s.skl[id] | 0); if (!bc || c.cr < bc.cr) { bc = c; best = id; } }
+    if (!best || s.code < bc.code || bc.cr > s.cr * BAL.autoSpend) break;
+    s.code -= bc.code; s.cr -= bc.cr; s.skl[best] = (s.skl[best] | 0) + 1;
+  }
+  for (let i = 0; i < 200; i++) {
+    let sl = null, c = null;
+    for (const x of SLOTS) if (s.eq[x]) { const cc = enhanceCost(s.slv[x] | 0); if (!c || cc.cr < c.cr) { c = cc; sl = x; } }
+    if (!sl || c.cr > s.cr * BAL.autoSpend) break;
+    s.cr -= c.cr; s.slv[sl] = (s.slv[sl] | 0) + 1;
+  }
+}
+// 挑戰這關的 BOSS（玩家按的）。進度要 100%、區域 BOSS 要先解開謎題
+export function bossFight(s, ctx, now) {
+  const boss = bossAt(s.g);
+  if (s.g >= MAX_STAGE && s.bclr.includes(MAX_STAGE)) return { ok: false, msg: `目前開放的 ${MAX_STAGE} 關都打完了` };
+  if (s.p < 1) return { ok: false, msg: `進度還沒滿（${Math.floor(s.p * 100)}%）` };
+  if (!gateOpen(ctx, boss)) { s.blocked = "gate"; return { ok: false, msg: `BOSS 被鎖住了：要先在劇情模式跟晞亞解開${QUEST_NAME[boss.gate]}的海龜湯`, gate: boss.gate }; }
+  const P = stats(s, buffsAt(s, ctx, now));
+  const m = mobAt(s.g, boss), f = fight(P, m, true);
+  s.db++;
+  const out = { ok: true, boss: { n: boss.n, k: boss.k, elite: boss.elite, region: boss.region }, win: f.win, tk: +Math.min(f.tk, BAL.bossLimit).toFixed(1),
+    left: f.win ? 0 : Math.max(0.05, Math.min(0.95, 1 - (Math.min(f.tk, BAL.bossLimit) > 0 ? BAL.bossLimit / f.tk : 0))) };
+  if (f.win) {
+    s.st.bosses++;
+    const first = !s.bclr.includes(s.g), e = geOf(s.g);
+    const crk = scaleG(e, BAL.crKill, BAL.crG, 0) * (1 + P.cr);
+    s.cr += Math.round(crk * (boss.region ? 400 : 150));
+    s.code += boss.region ? 6 : 3;
+    s.sh += first ? (boss.region ? 50 : 20) : 2;
+    s.scrap += boss.region ? 40 : 15;
+    if (first) {
+      s.bclr.push(s.g);
+      if (s.g < MAX_STAGE) giftKey(s, ctx.st, gateQuest(s.g + 1, ctx.st), now);   // 先送一個下一道鎖的關鍵字
+    }
+    note(s, now, `打倒了第 ${s.g} 關的 BOSS「${boss.n}」！`, "boss");
+    gainItem(s, makeItem(s, e, BAL.rarityBoss), now, "BOSS 掉落：");
+    if (s.g < MAX_STAGE) { s.g++; s.p = 0; s.rdy = false; enterRegion(s, now); }
+    s.bl = 0; s.blocked = "";
+    if (s.g > s.best) s.best = s.g;
+    out.msg = `打倒了「${boss.n}」！`;
+  } else {
+    s.bl = (s.bl | 0) + 1; s.blocked = "boss";
+    note(s, now, `挑戰「${boss.n}」失敗，先在這關練一下`, "lose");
+    out.msg = `打輸了「${boss.n}」，先在這關練功，隨時可以再挑戰`;
+  }
+  upkeep(s, ctx, now);
+  return out;
 }
 function gainXp(s, xp, t, rep) {
   s.xp += xp;
@@ -577,7 +658,7 @@ export const MISSIONS = [
 ];
 
 // ---------------- 玩家操作 ----------------
-const priceOf = (s, base) => Math.round(base * scaleG(s.best, 1, BAL.crG, 0) * 10);
+const priceOf = (s, base) => Math.round(base * scaleG(geOf(s.best), 1, BAL.crG, 0) * 10);
 function shopRoll(s, now, force = false) {
   const slot = Math.floor(now / BAL.shopEvery);
   if (!force && s.shop.slot === slot && s.shop.items.length) return;
@@ -585,7 +666,7 @@ function shopRoll(s, now, force = false) {
   if (!force) s.shop.rr = 0;
   s.shop.items = [];
   for (let i = 0; i < 4; i++) {
-    const it = makeItem(s, s.best, BAL.rarityShop);
+    const it = makeItem(s, geOf(s.best), BAL.rarityShop);
     const v = sellValue(it);
     s.shop.items.push({ it, price: v.cr * 6 + priceOf(s, 20), sold: false });
   }
@@ -706,7 +787,7 @@ export function gameAct(s, ctx, a, now) {
       const got = [];
       for (let i = 0; i < n; i++) {
         s.gacha.pity++; s.gacha.n++; s.st.pulls++;
-        const it = makeItem(s, s.best, BAL.rarityGacha);
+        const it = makeItem(s, geOf(s.best), BAL.rarityGacha);
         if (s.gacha.pity >= BAL.gachaPity && it.r < 3) it.r = 3;
         if (it.r >= 3) { s.gacha.pity = 0; s.st.ssr++; }
         const where = gainItem(s, it, now, "黑市扭蛋：");
@@ -714,6 +795,7 @@ export function gameAct(s, ctx, a, now) {
       }
       return { ok: true, msg: `抽了 ${n} 次`, got };
     }
+    case "boss": return bossFight(s, ctx, now);
     case "push": s.push = true; s.hold = false; s.bossAt = 0; if (s.blocked === "boss") s.blocked = ""; return { ok: true, msg: "往前推進" };
     case "farm": s.hold = true; return { ok: true, msg: "停在這關掛機" };
     case "claim": {
@@ -723,6 +805,7 @@ export function gameAct(s, ctx, a, now) {
       s.dclaim.push(m.k); s.sh += m.sh;
       return { ok: true, msg: `領到 ${m.sh} 霓晶` };
     }
+    case "noop": return { ok: true };
     case "seen": if (!s.seen.includes(a.r | 0)) s.seen.push(a.r | 0); return { ok: true };
   }
   return fail("不認得的操作");
@@ -741,9 +824,11 @@ export function gameView(s, ctx, now, rep = null) {
   shopRoll(s, now);
   const buffs = buffsAt(s, ctx, now);
   const P = stats(s, buffs), boss = bossAt(s.g), reg = regionOf(s.g);
-  const nb = boss || bossAt(Math.ceil(s.g / 10) * 10);
-  const m = mobAt(s.g, boss && s.k === 0 ? boss : null);
-  const f = fight(P, m, !!(boss && s.k === 0));
+  const m = mobAt(s.g), f = fight(P, m, false);
+  const bf = fight(P, mobAt(s.g, boss), true);
+  const cleared = s.g >= MAX_STAGE && s.bclr.includes(MAX_STAGE);
+  const V = VEHICLES[s.veh];
+  const rate = s.blocked === "weak" ? 0 : Math.min(1, BAL.pushKill / Math.max(0.01, f.tk)) * V.speed / (BAL.stageH[Math.min(s.g, BAL.stageH.length - 1)] * HOUR);
   const K = gameKeys();
   const keys = Object.keys(s.keys).map((id) => {
     const [q, i] = id.split(":");
@@ -751,13 +836,17 @@ export function gameView(s, ctx, now, rep = null) {
     return { id, q, qn: QUEST_NAME[q], w: K[q][+i], used: s.keys[id] === 2 || found };
   });
   const frags = Object.entries(s.frag).map(([id, n]) => { const [q] = id.split(":"); return { id, q, qn: QUEST_NAME[q], n, need: BAL.fragNeed }; });
-  const mobi = (s.g * 7 + s.k) % 4;
+  const sc = sceneOf(s.g), mobi = s.st.kills % sc.mobs.length, mb = sc.mobs[mobi];
   return {
-    v: s.v, now, g: s.g, k: s.k, need: BAL.stageKills, best: s.best, push: s.push, hold: s.hold, blocked: s.blocked, bossAt: s.bossAt,
+    v: s.v, now, g: s.g, best: s.best, max: MAX_STAGE, blocked: s.blocked,
+    p: s.p, ready: s.p >= 1 && !cleared, cleared, losses: s.bl | 0, eta: s.p < 1 && rate > 0 ? Math.round((1 - s.p) / rate) : 0,
+    stage: { n: boss.n, k: boss.k, line: boss.line, elite: boss.elite, region: boss.region, gate: boss.gate || null, gateName: boss.gate ? QUEST_NAME[boss.gate] : null,
+      open: gateOpen(ctx, boss), needAff: boss.gate ? affGate(boss.gate) : 0, aff: ctx.aff ? ctx.aff.score | 0 : 0, tut: boss.tut, tutDone: !!s.tut,
+      scene: { i: sc.i, city: sc.city, name: sc.name, bg: sc.bg, mobs: sc.mobs.map((x) => [x[0], x[1 + Math.min(1, sc.city)]]) },
+      win: bf.win, tk: +bf.tk.toFixed(1), hp: Math.round(mobAt(s.g, boss).hp) },
+    gates: Object.keys(GATES).map(Number).filter((g) => g <= MAX_STAGE).length, skip: !!ctx.skip,
     region: { id: reg.id, name: reg.name, intro: reg.intro, seen: s.seen.includes(reg.id), from: reg.from, to: reg.to },
-    boss: boss && s.k === 0 ? { n: boss.n, k: boss.k, line: boss.line, region: boss.region, gate: boss.gate || null, open: gateOpen(ctx, boss) } : null,
-    nextBoss: nb ? { g: nb.g, n: nb.n, k: nb.k, gate: nb.gate || null, gateName: nb.gate ? QUEST_NAME[nb.gate] : null, open: gateOpen(ctx, nb) } : null,
-    mob: { n: MOBS[Math.min(3, reg.id - 1)][mobi], k: MOB_KIND[mobi], pal: reg.id - 1, hp: Math.round(m.hp), atk: Math.round(m.atk) },
+    mob: { n: mb[1 + Math.min(1, sc.city)], k: mb[0], pal: sc.city, hp: Math.round(m.hp), atk: Math.round(m.atk) },
     fight: { tk: +f.tk.toFixed(2), win: f.win, taken: Math.round(f.taken) },
     lv: s.lv, xp: s.xp, xpNeed: xpNeed(s.lv), cr: s.cr, sh: s.sh, scrap: s.scrap, code: s.code,
     stats: { atk: Math.round(P.atk), hp: Math.round(P.hp), def: Math.round(P.def), aps: +P.aps.toFixed(2), crit: Math.round(P.crit * 100), cdmg: Math.round(150 + P.cdmg * 100 - 50),
@@ -769,7 +858,7 @@ export function gameView(s, ctx, now, rep = null) {
     bag: s.bag.map(view),
     auto: s.auto, sell: s.sell,
     skills: SKILLS.map((x) => ({ id: x.id, n: x.n, d: x.d, lv: x.lv, ram: x.ram, cd: x.cd, on: s.sk.includes(x.id), learned: s.lv >= x.lv, slv: (s.skl[x.id] | 0) + 1, cost: skillCost(s.skl[x.id] | 0) })),
-    veh: { i: s.veh, cur: VEHICLES[s.veh], next: VEHICLES[s.veh + 1] || null, list: VEHICLES.map((x) => x.n) },
+    veh: { i: s.veh, cur: VEHICLES[s.veh], next: VEHICLES[s.veh + 1] || null, list: VEHICLES.map((x) => ({ n: x.n, pct: Math.round((x.speed - 1) * 100), off: x.off, cost: x.cost, scrap: x.scrap })) },
     shop: { items: s.shop.items.map((e) => ({ ...view(e.it), price: e.price, sold: e.sold })), next: (s.shop.slot + 1) * BAL.shopEvery, rr: BAL.shopReroll },
     boosts: BOOSTS.map((b) => ({ k: b.k, n: b.n, d: b.d, price: priceOf(s, b.price), until: s.boost[b.k] | 0 })),
     gacha: { pity: s.gacha.pity, pityMax: BAL.gachaPity, cost: BAL.gachaCost, cost10: BAL.gacha10, rates: BAL.rarityGacha },
@@ -786,10 +875,12 @@ export function gameView(s, ctx, now, rep = null) {
 export function gameRegion(s) { return s ? regionOf(s.best).id : 0; }
 export function gamePrompt(s, ctx, now) {
   if (!s || s.st.kills < 10) return "";
-  const reg = regionOf(s.g), nb = bossAt(Math.ceil(s.g / 10) * 10);
-  let p = `【冒險近況】葬在網頁上帶著你在霓港冒險（掛機遊戲，你是主角）：你們在「${reg.name}」第 ${s.g} 關（最遠到第 ${s.best} 關），你現在 Lv.${s.lv}。`;
-  if (s.blocked === "gate" && nb && nb.gate) p += `前面的 BOSS「${nb.n}」被擋著，要先解開${QUEST_NAME[nb.gate]}的謎題才打得過去。`;
-  else if (s.blocked === "boss" && nb) p += `剛剛打 BOSS「${nb.n}」打輸了，正在練功。`;
+  const reg = regionOf(s.g), nb = bossAt(s.g);
+  let p = `【冒險近況】葬在網頁上帶著你在霓港冒險（掛機遊戲，你是主角）：你們在「${reg.name}」第 ${s.g} 關（共 ${MAX_STAGE} 關），這關進度 ${Math.floor(s.p * 100)}%，你現在 Lv.${s.lv}。`;
+  if (s.p >= 1 && nb.gate && !gateOpen(ctx, nb)) p += `這關的 BOSS「${nb.n}」被鎖著，要先在劇情模式解開你的${QUEST_NAME[nb.gate]}海龜湯才打得過去（關鍵字只是提示，不能直接給答案）。`;
+  else if (s.blocked === "boss") p += `剛剛打 BOSS「${nb.n}」打輸了，正在練功。`;
+  else if (s.p >= 1) p += `BOSS「${nb.n}」已經出現，等葬按下挑戰。`;
+  if (s.tut > 1 && now - s.tut < 24 * HOUR) p += "冒險剛出現第一個 BOSS 時你給了葬一個關鍵字：如果他問起，用一兩句話告訴他之後每關的 BOSS 都上了鎖，要解開你的海龜湯才打得開；打怪會掉線索碎片，集滿合成關鍵字，在劇情模式說出關鍵字就算問中一條線索。";
   const recent = s.news.filter((x) => x.t > now - 12 * HOUR && ["boss", "loot", "key", "veh", "skill"].includes(x.k)).slice(-3).map((x) => x.m);
   if (recent.length) p += "最近：" + recent.join("；") + "。";
   p += "大約每五次回答才提一次冒險，用一句話吐槽或嘴硬地關心戰況，不要每次都講，也不要打斷他正在問的事。";
@@ -807,18 +898,44 @@ export function gameKeyHits(s, q, heard) {
 
 // ---------------- Durable Object 裡的處理（存檔讀寫都在這裡，一次一個請求，不會互相蓋掉）----------------
 // path：/game/state、/game/act、/game/peek（聊天讀）、/game/usekey、/game/save（下載備份）
+// 測試加速（v28）：只有工牌開著開發者模式時能開（"gdev" 由聊天那邊記下）。開著的時候用另一份測試存檔 "game_t"
+//   （開啟當下從正式存檔複製一份），時間乘上倍率；正式存檔、聊天裡她知道的冒險進度都不受影響。關掉就丟掉測試存檔、回到正式存檔。
+//   倍率只是把經過的時間乘大，不會多打任何請求。
+export const TEST_SPEEDS = [1, 10, 30, 100];
 export async function gameRoom(storage, path, request, now = Date.now()) {
-  const [raw, aff, st] = await Promise.all([storage.get("game"), storage.get("aff"), storage.get("st")]);
-  const ctx = { aff: aff || null, st: st || null };
+  const real = path === "/game/peek" || path === "/game/usekey";
+  const [tm0, gdev] = await Promise.all([storage.get("gtm"), storage.get("gdev")]);
+  let tm = tm0 && (tm0.m > 1 || tm0.sk) && !real ? tm0 : null;
+  let body = null;
+  if (path === "/game/act" && request.method === "POST") { try { body = await request.json(); } catch (e) { body = {}; } body = body || {}; }
+  if (body && (body.a === "testSpeed" || body.a === "testSkip")) {
+    const m = body.a === "testSpeed" ? (TEST_SPEEDS.includes(body.m | 0) ? body.m | 0 : 1) : tm ? tm.m : 1;
+    const sk = body.a === "testSkip" ? !!body.on : !!(tm && tm.sk);
+    if ((m > 1 || sk) && !(gdev && gdev.on)) return jres({ r: { ok: false, msg: "測試功能只有在工牌開著開發者模式時能用" }, s: null });
+    if (m === 1 && !sk) { await storage.delete("gtm"); await storage.delete("game_t"); tm = null; }
+    else {
+      if (!tm) { const rs = await storage.get("game"); if (rs) await storage.put("game_t", rs); tm = { m, sk, r0: now, v0: now }; }
+      else tm = { m, sk, r0: now, v0: tm.v0 + (now - tm.r0) * tm.m };
+      await storage.put("gtm", tm);
+    }
+    body = { a: "noop" };
+  }
+  const key = tm ? "game_t" : "game";
+  const rnow = now;
+  if (tm) now = tm.v0 + (rnow - tm.r0) * tm.m;
+  const [raw, aff, st] = await Promise.all([storage.get(key), storage.get("aff"), storage.get("st")]);
+  const ctx = { aff: aff || null, st: st || null, skip: !!(tm && tm.sk) };
   const fx = gameFix(raw, now);
   if (fx.future) return jres({ error: "存檔版本比伺服器新，請重新整理" }, 409);
   const s = fx.s;
-  if (fx.migrated) await storage.put("game_bak", raw);
-  const save = () => storage.put("game", s);
+  if (fx.migrated && !tm) await storage.put("game_bak", raw);
+  const save = () => storage.put(key, s);
+  const test = { m: tm ? tm.m : 1, skip: !!(tm && tm.sk), on: !!tm, dev: !!(gdev && gdev.on), speeds: TEST_SPEEDS };
   if (path === "/game/peek") {
     simulate(s, ctx, now);
     await save();
-    return jres({ prompt: gamePrompt(s, ctx, now), region: gameRegion(s), keys: Object.keys(s.keys).filter((k) => s.keys[k] === 1) });
+    const nb = bossAt(s.g), want = nb.gate && !gateOpen(ctx, nb) ? nb.gate : gateQuest(s.g, ctx.st);
+    return jres({ prompt: gamePrompt(s, ctx, now), region: gameRegion(s), keys: Object.keys(s.keys).filter((k) => s.keys[k] === 1), want: want || null });
   }
   if (path === "/game/usekey") {
     let b = {};
@@ -832,15 +949,13 @@ export async function gameRoom(storage, path, request, now = Date.now()) {
   }
   const rep = simulate(s, ctx, now);
   if (path === "/game/act" && request.method === "POST") {
-    let a = {};
-    try { a = await request.json(); } catch (e) {}
-    const r = gameAct(s, ctx, a || {}, now);
+    const r = body.a === "noop" ? { ok: true, msg: test.on ? `測試存檔：加速 x${test.m}${test.skip ? "、跳過鑰匙" : ""}` : "測試關閉，回到正式存檔" } : gameAct(s, ctx, body, now);
     await save();
-    return jres({ r, s: gameView(s, ctx, now, null) });
+    return jres({ r, s: { ...gameView(s, ctx, now, null), test } });
   }
   if (fx.fresh) note(s, now, "冒險開始：晞亞接下了第七區的第一份委託", "region");
   await save();
-  return jres({ s: gameView(s, ctx, now, rep.kills || rep.bosses.length ? rep : null) });
+  return jres({ s: { ...gameView(s, ctx, now, rep.kills || rep.bosses.length ? rep : null), test } });
 }
 function keyWord(id) { const [q, i] = id.split(":"); return (gameKeys()[q] || [])[+i] || "?"; }
 const jres = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });

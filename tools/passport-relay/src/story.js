@@ -73,8 +73,12 @@ const mainOpen = (q, score) => (score | 0) >= (q.gate | 0);
 function mainNext(s) {
   return loreData().main.find((q) => !s.solved.includes(q.id)) || null;
 }
-// 下一題：主線能玩就主線，否則隨機一題還沒解開的支線
+// 冒險卡住的那道鎖（v28）：storyRoute 每輪設定，pickQuest 優先出這題
+let WANT = null;
+// 下一題：冒險現在要的鑰匙謎題優先；再來主線能玩就主線，否則隨機一題還沒解開的支線
 function pickQuest(s, score, preferMain = true) {
+  const w = WANT && questById(WANT);
+  if (w && !s.solved.includes(w.id) && w.id !== s.q && (w.gate === undefined || mainOpen(w, score))) return w.id;
   const m = mainNext(s);
   if (preferMain && m && mainOpen(m, score)) return m.id;
   const side = loreData().side.filter((q) => !s.solved.includes(q.id) && q.id !== s.q);
@@ -96,7 +100,8 @@ const YES_RE = /^\s*(是|對|嗯|沒錯|就是|當然|是啊|對啊|嗯嗯|是�
 
 // 每輪回答前：看聽到的話決定這一輪用哪個模式、給 AI 什麼劇情內容。
 // 回傳 { prompt, search }，會直接改 s（呼叫的地方負責存）。sm = 工牌／網頁開關送來的 0/1（沒送是 undefined）
-export function storyRoute(s, heard, score, sm) {
+export function storyRoute(s, heard, score, sm, want = null) {
+  WANT = want;
   const h = String(heard || "");
   let note = "";
   let tentative = false;

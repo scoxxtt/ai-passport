@@ -64,10 +64,11 @@ import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 import { gameRoom, gameKeys } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
+const GDEV = new Map();   // v28：每台工牌上次看到的開發者模式（記憶體快取，有變才寫進儲存）
 import GAME_HTML from "../web/game.html";
 import { GAME_ART } from "./gameart.js";
 
-const VERSION = "v26";
+const VERSION = "v28";
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -570,7 +571,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   const storyReady = (q) => {
     env = Object.create(env);
     if (st) {
-      route = storyRoute(st, q, aff ? aff.score : 0, sm);
+      route = storyRoute(st, q, aff ? aff.score : 0, sm, game && game.want);
       env.STORY_PROMPT = route.prompt;
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
@@ -1111,7 +1112,7 @@ async function handleWeb(request, env, url) {
   }
   // v26 冒險：頁面和美術設定表誰都可以開（裡面沒有資料），存檔要登入
   if (request.method === "GET" && (url.pathname === "/web/game" || url.pathname === "/web/game/")) {
-    return new Response(GAME_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
+    return new Response(GAME_HTML.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
   }
   if (request.method === "GET" && url.pathname === "/web/game/art.json") {
     return new Response(JSON.stringify(GAME_ART || {}), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-cache" } });
@@ -1136,8 +1137,8 @@ async function handleWeb(request, env, url) {
   if (request.method === "POST" && url.pathname === "/web/mode") {
     let sm = 0;
     try { sm = (await request.json()).sm ? 1 : 0; } catch (e) {}
-    const [a, st] = await Promise.all([affGet(env, id), stGet(env, id)]);
-    storyRoute(st, "", a && typeof a.score === "number" ? a.score : AFF_START, sm);
+    const [a, st, gm] = await Promise.all([affGet(env, id), stGet(env, id), sm && env.GAME !== "0" ? gamePeek(env, id) : null]);
+    storyRoute(st, "", a && typeof a.score === "number" ? a.score : AFF_START, sm, gm && gm.want);
     await stPut(env, id, st);
     return json(await webState(env, id));
   }
@@ -1366,6 +1367,8 @@ function wsSession(env, id, state = null) {
       if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
       const frame = async (type, data) => send(turn, type, data);
       (async () => {
+        // v28：記下工牌是不是開著開發者模式（冒險的測試加速只有開著時能用）；有變才寫
+        if (state && GDEV.get(id) !== !!turn.opts.dev) { GDEV.set(id, !!turn.opts.dev); state.storage.put("gdev", { on: !!turn.opts.dev, t: Date.now() }).catch(() => {}); }
         // 劇情燒機測試開著（電腦叫的）、工牌又在開發者模式：這一題換成測試題，不動真的進度
         const test = state && turn.opts.dev ? await storyTestNext(state, id) : null;
         if (test) {

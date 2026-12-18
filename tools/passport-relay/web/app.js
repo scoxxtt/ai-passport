@@ -21,8 +21,8 @@ const HOLD_MS = 2000, EGG_SEQ_MS = 2000, MAX_RECORD_MS = 12000;
 const THEMES = [
   { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", idle: "#00F0FF", rec: "#FF2A6D", think: "#00F0FF", speak: "#00F0FF",
     error: "#FF2A6D", offline: "#4F6A75", title: "#00F0FF", accent: "#00F0FF", frame: "#00F0FF", sel_bg: "#00F0FF", sel_ink: "#05060A", value: "#00F0FF" },
-  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", idle: "#FCEE0A", rec: "#FF2A6D", think: "#FCEE0A", speak: "#FCEE0A",
-    error: "#FF2A6D", offline: "#4F6A75", title: "#FCEE0A", accent: "#FCEE0A", frame: "#FCEE0A", sel_bg: "#FCEE0A", sel_ink: "#05060A", value: "#FCEE0A" },
+  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", idle: "#EEAED8", rec: "#FF2A6D", think: "#EEAED8", speak: "#EEAED8",
+    error: "#FF2A6D", offline: "#4F6A75", title: "#EEAED8", accent: "#EEAED8", frame: "#EEAED8", sel_bg: "#EEAED8", sel_ink: "#05060A", value: "#EEAED8" },
 ];
 let th = THEMES[0];
 
@@ -425,6 +425,28 @@ function drawTopbar() {
   rect(ix + 2, iy + 2, fw, 5, bc);
   if (chg) { ctx.save(); ctx.beginPath(); ctx.rect(ix + 2, iy + 2, fw, 5); ctx.clip(); pix(ix + 6, iy + 2, BOLT, "#", th.bg); ctx.restore(); }
 }
+// 劇情模式的粉紅愛心：用黃色那組換色（外框粉紅 #EEAED8，裡面填深一點的粉紅，才分得出來）
+function pinkHearts() {
+  for (const k of Object.keys(IMG)) {
+    if (!k.startsWith("avatar_heart_part_y_")) continue;
+    const im = IMG[k];
+    if (!im.naturalWidth) continue;
+    const c = document.createElement("canvas");
+    c.width = im.naturalWidth; c.height = im.naturalHeight;
+    const x = c.getContext("2d");
+    x.drawImage(im, 0, 0);
+    const d = x.getImageData(0, 0, c.width, c.height), p = d.data;
+    for (let i = 0; i < p.length; i += 4) {
+      if (!p[i + 3]) continue;
+      if (p[i] > 200 && p[i + 1] > 200 && p[i + 2] < 80) { p[i] = 0xEE; p[i + 1] = 0xAE; p[i + 2] = 0xD8; }
+      else if (p[i] > 200 && p[i + 2] > 150) { p[i] = 0xFF; p[i + 1] = 0x4F; p[i + 2] = 0x9A; }
+    }
+    x.putImageData(d, 0, 0);
+    const n = new Image();
+    n.src = c.toDataURL();
+    IMG[k.replace("_y_", "_p_")] = n;
+  }
+}
 function drawHearts() {
   if (affScore < 0) return;
   const hw = C.heart_w, hh = C.heart_h, x0 = W / 2 - (HEARTS * hw + (HEARTS - 1) * 2) / 2;
@@ -434,7 +456,7 @@ function drawHearts() {
     if (hi <= affFloor) name = "avatar_heart_lock";
     else {
       const part = Math.max(0, Math.min(10, affScore - lo));
-      name = (th === THEMES[1] ? "avatar_heart_part_y_" : "avatar_heart_part_") + Math.floor((part * hh + 5) / 10);
+      name = (th === THEMES[1] ? "avatar_heart_part_p_" : "avatar_heart_part_") + Math.floor((part * hh + 5) / 10);
     }
     img(name, x0 + i * (hw + 2), HEART_Y);
   }
@@ -1041,6 +1063,7 @@ async function init() {
   fit();
   applyBright();
   await loadAssets();
+  pinkHearts();
   $("load").style.display = "none";
   typeSet("想問什麼都可以問我！\n按住確認鍵說話，或在下面打字。上下鍵調音量；按住下鍵 2 秒打開設定。", true);
   showIdle();
