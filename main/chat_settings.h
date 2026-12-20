@@ -15,6 +15,8 @@ typedef enum {
     SET_PITCH,        // 音調
     SET_SPEED,        // 語速
     SET_DEV,          // 開發者模式：關閉 / 開啟 / 開啟並只用 Edge 語音
+    SET_ADV_TICK,     // v36 冒險設定：跑馬燈 開啟 / 關閉（設定選單裡不顯示，冒險畫面長按下鍵才看得到）
+    SET_ADV_NUM,      // v36 冒險設定：傷害數字 開啟 / 關閉
     SET_COUNT,
 } chat_setting_t;
 

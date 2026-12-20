@@ -12,6 +12,7 @@
 #include "adv_render.h"
 #include "bsp_display.h"
 #include "chat_relay.h"
+#include "chat_settings.h"
 #include "chat_ui.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -50,7 +51,10 @@ static const char *TAG = "adv";
 #define TK_Y      59        /* v35：跑馬燈框的上緣（敵人名牌 30~55 的下面） */
 #define HIDE_US   5000000   /* v35：沒按鍵這麼久，游標自己收起來 */
 #define SCROLL_US 2500000   /* v35：沒有游標、內容超過三行：每隔這麼久往下捲一行 */
-#define NUMS      4
+#define SETPG     PAGES   /* v36：長按下鍵的「設定」頁（不是伺服器送的頁） */
+#define NSROW     5
+#define FACE_S    22      /* v36：HP 條旁的小頭像 22×22 */
+#define HOLD_DN_US 2000000   /* v36：按住下鍵 2 秒 = 冒險設定（跟對話頁打開設定一樣） */
 #define TICK_MS   100
 #define POLL_MS   30000
 
@@ -93,13 +97,15 @@ static const char *const IC_BLADE[8] = { ".......#", "......#.", ".....#..", "..
 static const char *const IC_VEH[8] = { "........", "....##..", "..####..", ".######.", "#.#..#.#", "###..###", ".#....#.", "........" };
 
 // ---- 操作清單：每一格畫面要疊的東西（解碼器每一行掃一遍）----
-enum { OP_RECT, OP_FRAME, OP_LINE, OP_ICON, OP_BLOCK };
+enum { OP_RECT, OP_FRAME, OP_LINE, OP_ICON, OP_BLOCK, OP_IMG };
 typedef struct {
     uint8_t k, a;              // 種類、透明度 0..32
     uint16_t c, c2;            // 顏色（BLOCK：c = 填色、c2 = 外框，0 = 不畫）
     int16_t x0, y0, x1, y1;    // RECT/FRAME：左上、右下（含）；LINE：兩端；ICON/BLOCK：左上
     uint16_t v;                // BLOCK：填滿程度 0..1000；BLOCK 外框的 flag 放在 a 以外的 v 高位
     const char *const *ic;
+    const uint16_t *px;        // IMG：FACE_S×FACE_S 的圖
+    const uint8_t *msk;        // IMG：每點要不要畫（NULL = 全畫）
 } op_t;
 #define MAXOP 140
 
@@ -107,12 +113,12 @@ typedef struct { const char *t, *act; uint32_t col; } row_t;
 #define C_HOT 0x01000000u   /* v35：不是顏色，是「閃」（黃紅交替）：黑市開新等級、還沒抽過 */
 typedef struct { char *s, *act; uint32_t col; int ms; } toast_t;
 typedef struct { const char *t; uint32_t col; int g; } tick_t;   // v35：跑馬燈一段（g = 第幾則通知）
-static const char *const PNAME[5] = { "冒險", "戰力", "載具", "黑市", "線索" };
+static const char *const PNAME[6] = { "挑戰", "黑市", "裝備", "載具", "線索", "設定" };   /* v36：伺服器照這個順序送頁 */
 
 // 打開時才配置的東西
 typedef struct {
     lv_obj_t *cont, *img;
-    lv_obj_t *lb[ROWS], *tag, *lv, *name, *num[NUMS][2];
+    lv_obj_t *lb[ROWS], *tag, *lv, *name;
     lv_obj_t *ptag, *tkbox, *tkl;   // v35：頁名、跑馬燈（框＋字）
     lv_timer_t *timer;
     const lv_font_t *font;
@@ -130,6 +136,13 @@ typedef struct {
     adv_world_t w;
     row_t row[PAGES][ROWMAX];
     int nrow[PAGES];
+    row_t srow[NSROW];         // v36：冒險設定的列
+    char sval[3][32];
+    int set_prev;              // 打開設定前在哪一頁
+    uint16_t eic[FACE_S * FACE_S];   // v36：敵人小圖示
+    uint8_t eia[FACE_S * FACE_S];
+    bool eic_has;
+    uint32_t eic_sig;
     tick_t tk[TICKMAX];
     int ntk, tk_i;
     int64_t tk_at;             // 這一段開始顯示的時間（往上滑進來）
@@ -137,6 +150,7 @@ typedef struct {
     // 下面框
     int page, sel, top;
     int confirm_row;
+    bool open;                 // v36：確定鍵打開這一頁的選項（下面框），關著時下面框顯示挑戰頁的戰況
     int64_t confirm_until;
     toast_t tq[TOASTMAX];
     int ntq;
@@ -165,6 +179,8 @@ static ui_t *U;
 static SemaphoreHandle_t s_mx;
 static QueueHandle_t s_keys;
 static void (*s_wake)(void);
+static void (*s_cmd)(int);
+extern const uint16_t adv_face_px[];
 static struct {
     bool open, screen;
     char *in;                  // app task 拿回來、還沒給畫面的文字
@@ -273,6 +289,16 @@ static void compose(int Y, int xa, int xb, uint16_t *out)
             }
             continue;
         }
+        case OP_IMG: {   // v36：小頭像、敵人小圖示
+            int r = Y - o->y0;
+            if (r < 0 || r >= FACE_S) continue;
+            for (int k = 0; k < FACE_S; k++) {
+                int x = o->x0 + k;
+                if (x < xa || x > xb || (o->msk && !o->msk[r * FACE_S + k])) continue;
+                out[x - xa] = o->px[r * FACE_S + k];
+            }
+            continue;
+        }
         case OP_BLOCK: {   // 往右斜的平行四邊形（9×8）：網頁版 block()
             int r = Y - o->y0;
             if (r < 0 || r >= 8) continue;
@@ -345,6 +371,11 @@ static void icon(const char *const *ic, int x, int y, uint32_t c)
 {
     op_t *o = op_add(OP_ICON, x, y, x + 15, y + 15, c, 32);
     if (o) o->ic = ic;
+}
+static void pic(const uint16_t *px, const uint8_t *msk, int x, int y)
+{
+    op_t *o = op_add(OP_IMG, x, y, x + FACE_S - 1, y + FACE_S - 1, 0, 32);
+    if (o) { o->px = px; o->msk = msk; }
 }
 static void block(int x, int y, int fill_pm, uint32_t c, int a, uint32_t outline)
 {
@@ -451,6 +482,7 @@ static void toast_push(uint32_t col, const char *text, const char *act, int ms)
     q->ms = ms;
 }
 static void do_act(const char *act, int row);
+static void set_act(char c);
 static void toast_done(void)
 {
     if (!U->cur.s) return;
@@ -475,8 +507,9 @@ static void toast_tick(int64_t now)
 }
 
 // ---------------- 動作 ----------------
-static void set_page(int pg);
+static void close_list(void);
 static bool pressable(int pg, int i);
+static bool page_has(int pg);
 static void queue_act(const char *json)
 {
     xSemaphoreTake(s_mx, portMAX_DELAY);
@@ -486,12 +519,13 @@ static void queue_act(const char *json)
 }
 static void do_act(const char *act, int row)
 {
-    if (!act || !act[0] || !strcmp(act, "-")) return;
+    if (!act || !act[0] || !strcmp(act, "-") || !strcmp(act, ".")) return;   // "."：只給上下看
     if (!strcmp(act, "<")) {   // v34「離開」：其他頁回冒險頁，冒險頁回對話
-        U->sel = -1; U->confirm_row = -1;   // v35 起伺服器不送「離開」了（相容用）：收起游標
+        close_list();   // v35 起伺服器不送「離開」了（相容用）：收起選項
         return;
     }
     if (act[0] == '?') { toast_push(C_ACC, act + 1, NULL, 3500); return; }
+    if (act[0] == '#') { set_act(act[1]); return; }   // v36：冒險設定
     if (act[0] == '!') {   // 要按兩次：第一次先提醒
         int64_t now = esp_timer_get_time();
         if (row >= 0 && U->confirm_row == row && now < U->confirm_until) {
@@ -606,6 +640,7 @@ static void apply(char *txt)
             if (n >= 9) {
                 w.elite_pm = atoi(f[1]); w.inf_pm = atoi(f[2]); w.rage_pm = atoi(f[3]); w.aps100 = atoi(f[4]);
                 w.crit = atoi(f[5]); w.tk100 = atoi(f[6]); w.taken_pm = atoi(f[7]); w.vehpct = atoi(f[8]);
+                if (n >= 12) { w.hitdmg = atoi(f[9]); w.cdmg = atoi(f[10]); w.hpmax = atoi(f[11]); }   // v36 飄字
             }
             break;
         case 'm':
@@ -688,7 +723,8 @@ static void apply(char *txt)
         U->last_keys = U->keys;
         U->w = w;
         adv_render_world(&w, first || old_g != U->g);
-        if (U->sel >= 0 && !pressable(U->page, U->sel)) { U->sel = -1; U->confirm_row = -1; }   // v35：那一列不能按了（例如 BOSS 打完）就收起游標
+        if (U->open && U->page < PAGES && !page_has(U->page)) close_list();   // v36：這頁沒東西了（或變成直接按的一列）：收起選項
+        else if (U->open && U->page < PAGES && U->sel > U->nrow[U->page]) U->sel = U->nrow[U->page];   // 列變少了：游標停在「返回」
     } else {
         free(txt);   // 只有提示（例如錯誤訊息），列不變
     }
@@ -696,35 +732,100 @@ static void apply(char *txt)
 }
 
 // ---------------- 按鍵 ----------------
-// v35：▲／▼ 只停在「能按的列」，跨頁循環（畫面跟著跳到那一頁）；沒有能按的就不出現游標
+// v36：▲／▼ 先選名牌旁的頁名（挑戰、黑市、裝備、載具、線索）。
+//      那頁有選項（能按的列，或裝備、線索這種可以上下看的清單）：下面框照樣顯示戰況，確定鍵打開那頁的選項，▲／▼ 走過每一列（最後一列是「返回」），
+//      按「返回」或 5 秒沒按鍵就收起。那頁沒有能按的（例如載具）：選到就直接在下面框顯示那頁，不用確定鍵。
+//      那頁只有一列能按的（例如挑戰頁可以打 BOSS 時）：直接顯示，確定鍵直接按那列
+static int nrow_of(int pg) { return pg == SETPG ? NSROW : pg >= 0 && pg < PAGES ? U->nrow[pg] : 0; }
+static const row_t *row_of(int pg, int i) { return pg == SETPG ? &U->srow[i] : &U->row[pg][i]; }
 static bool pressable(int pg, int i)
 {
-    if (pg < 0 || pg >= PAGES || i < 0 || i >= U->nrow[pg]) return false;
-    const char *a = U->row[pg][i].act;
-    return a && a[0] && strcmp(a, "-") && strcmp(a, "<");
+    if (pg < 0 || pg > SETPG || i < 0 || i >= nrow_of(pg)) return false;
+    const char *a = row_of(pg, i)->act;
+    return a && a[0] && strcmp(a, "-") && strcmp(a, "<") && strcmp(a, ".");
+}
+// 這頁只有一列、那列又能按（例如挑戰頁的「挑戰 BOSS」）：確定鍵直接按那列，不開清單、沒有「返回」
+static bool page_direct(int pg)
+{
+    return pg >= 0 && pg < PAGES && U->nrow[pg] == 1 && pressable(pg, 0);
+}
+// 這頁要不要用確定鍵打開清單：有能按的列，或伺服器標成「可以上下看」的列（動作 "."，例如裝備、線索）
+static bool page_has(int pg)
+{
+    if (pg == SETPG) return true;
+    if (page_direct(pg)) return false;
+    for (int i = 0; i < nrow_of(pg); i++) {
+        const char *a = row_of(pg, i)->act;
+        if (a && a[0] && strcmp(a, "-")) return true;
+    }
+    return false;
+}
+static int disp_page(void) { return U->open || !page_has(U->page) ? U->page : 0; }   // 下面框現在顯示哪一頁
+static void close_list(void)
+{
+    if (U->page == SETPG) U->page = U->set_prev;   // v36：設定收起來：回到原本那頁
+    U->open = false;
+    U->sel = -1;
+    U->top = 0;
+    U->confirm_row = -1;
+    U->scroll_at = esp_timer_get_time();
+}
+static void open_list(void)
+{
+    int n = nrow_of(U->page);
+    if (!n || !page_has(U->page)) return;
+    U->open = true;
+    U->sel = 0;
+    for (int i = 0; i < n; i++) if (pressable(U->page, i)) { U->sel = i; break; }   // 先停在能按的那列
+    U->top = 0;
+    U->confirm_row = -1;
 }
 static void move_sel(int d)
 {
-    const int tot = PAGES * ROWMAX;
-    int pos = U->sel >= 0 ? U->page * ROWMAX + U->sel : (d > 0 ? U->page * ROWMAX - 1 : U->page * ROWMAX);
     U->confirm_row = -1;
-    for (int k = 0; k < tot; k++) {
-        pos = ((pos + d) % tot + tot) % tot;
-        int pg = pos / ROWMAX, i = pos % ROWMAX;
-        if (!pressable(pg, i)) continue;
-        if (pg != U->page) { U->page = pg; U->top = 0; }
-        U->sel = i;
+    if (U->open) {
+        int n = nrow_of(U->page) + 1;   // 加上「返回」
+        U->sel = ((U->sel < 0 ? 0 : U->sel) + d + n) % n;
         return;
     }
-    U->sel = -1;
+    for (int k = 1; k <= PAGES; k++) {   // 選頁：跳過沒有內容的頁
+        int pg = ((U->page + d * k) % PAGES + PAGES) % PAGES;
+        if (U->nrow[pg]) { U->page = pg; U->top = 0; U->scroll_at = esp_timer_get_time(); return; }
+    }
 }
-static void set_page(int pg)
+// ---- v36 冒險設定（按住下鍵 2 秒）：跑馬燈、傷害數字、亮度、關螢幕、離開冒險，最後是「返回」----
+static void set_rows(void)
 {
-    U->page = pg;
+    snprintf(U->sval[0], sizeof U->sval[0], "跑馬燈：%s", settings_value(SET_ADV_TICK));
+    snprintf(U->sval[1], sizeof U->sval[1], "傷害數字：%s", settings_value(SET_ADV_NUM));
+    snprintf(U->sval[2], sizeof U->sval[2], "亮度：%s", settings_value(SET_BRIGHT));
+    static const char *const ACT[NSROW] = { "#t", "#n", "#b", "#o", "#x" };
+    for (int i = 0; i < NSROW; i++) { U->srow[i].act = ACT[i]; U->srow[i].col = C_INK; }
+    U->srow[0].t = U->sval[0]; U->srow[1].t = U->sval[1]; U->srow[2].t = U->sval[2];
+    U->srow[3].t = "關螢幕"; U->srow[4].t = "離開冒險";
+}
+static void open_settings(void)
+{
+    if (U->page != SETPG) U->set_prev = U->page;
+    set_rows();
+    U->page = SETPG;
+    U->open = true;
+    U->sel = 0;
     U->top = 0;
-    U->sel = -1;
-    U->scroll_at = esp_timer_get_time();
     U->confirm_row = -1;
+}
+static bool s_leave;   // 「離開冒險」：這一輪按鍵處理完就關掉
+static void set_act(char c)
+{
+    switch (c) {
+    case 't': settings_next(SET_ADV_TICK); if (s_cmd) s_cmd(3); break;
+    case 'n': settings_next(SET_ADV_NUM); adv_render_set_nums(settings_get(SET_ADV_NUM) == 0); if (s_cmd) s_cmd(3); break;
+    case 'b': settings_next(SET_BRIGHT); if (s_cmd) s_cmd(2); break;
+    case 'o': close_list(); if (s_cmd) s_cmd(1); return;
+    case 'x': s_leave = true; return;
+    default: return;
+    }
+    set_rows();
 }
 static void close_locked(void);
 
@@ -743,22 +844,24 @@ static void keys_tick(int64_t now)
             U->key_at = now;
             if (U->cur.s) { toast_done(); U->ate[b] = true; continue; }   // 任何鍵先關掉提示
             if (b == 0) move_sel(-1);
-            else if (b == 2) {}   // v35：下鍵放開才移動（按住是換頁，不能先跳走）
-            else if (now >= U->calm_until && U->sel >= 0 && U->sel < U->nrow[U->page]) do_act(U->row[U->page][U->sel].act, U->sel);
+            else if (b == 2) {}   // v36：下鍵放開時才動（按住 2 秒是冒險設定）
+            else if (now < U->calm_until) {}
+            else if (!U->open && page_direct(U->page)) do_act(U->row[U->page][0].act, 0);   // 一列能按的頁：直接按
+            else if (!U->open) open_list();
+            else if (U->sel >= nrow_of(U->page)) close_list();   // 「返回」
+            else if (U->sel >= 0) do_act(row_of(U->page, U->sel)->act, U->sel);
         } else {
             if (b == 2 && U->down[2] && !U->held_fired[2] && !U->ate[2]) move_sel(1);
             U->down[b] = false;
         }
+        if (s_leave) break;
     }
-    if (U->down[2] && !U->held_fired[2] && now - U->down_at[2] >= 700000) {   // 按住下鍵：下一頁
+    if (s_leave) { s_leave = false; close_locked(); return; }   // 「離開冒險」：U 沒了，呼叫端要檢查
+    if (U->open && now - U->key_at > HIDE_US && !(U->confirm_row >= 0 && now < U->confirm_until)) close_list();   // 沒按鍵 5 秒：收起選項
+    if (U->down[2] && !U->held_fired[2] && !U->ate[2] && now - U->down_at[2] >= HOLD_DN_US) {   // 按住下鍵 2 秒：冒險設定
         U->held_fired[2] = true;
-        if (U->cur.s) toast_done();
-        else if (!U->ate[2]) set_page((U->page + 1) % PAGES);
-    }
-    if (U->sel >= 0 && now - U->key_at > HIDE_US && !(U->confirm_row >= 0 && now < U->confirm_until)) {   // v35：沒按鍵 5 秒：收起游標
-        U->sel = -1;
-        U->confirm_row = -1;
-        U->scroll_at = now;
+        U->key_at = now;
+        open_settings();
     }
     if (U->down[0] && !U->held_fired[0] && now - U->down_at[0] >= 2000000) {   // 按住上鍵 2 秒：回對話
         U->held_fired[0] = true;
@@ -775,14 +878,22 @@ static void build_hud(int64_t now)
     // 敵人名牌
     rect(6, 30, 146, 26, C_CARD, 27);
     frame(6, 30, 146, 26, boss ? C_REC : C_ACC);
+    // v36：名牌左邊的敵人小圖示（敵人換了才重做）
+    uint32_t sig = adv_render_enemy_sig();
+    if (sig != U->eic_sig) { U->eic_sig = sig; U->eic_has = adv_render_enemy_icon(U->eic, U->eia, FACE_S); }
+    if (U->eic_has) pic(U->eic, U->eia, 8, 32);
     float f = in->enemy_hp < 0 ? 0 : in->enemy_hp > 1 ? 1 : in->enemy_hp;
-    rect(10, 49, 136, 3, C_BAR, 32);
-    rect(10, 49, (int)(136 * f + 0.5f), 3, f < 0.25f ? C_REC : f < 0.5f ? C_ORANGE : C_ACC, 32);
-    // v35：跑馬燈（最近三則重點通知），跟敵人名牌同一款框，放在名牌下面
-    if (U->have && U->ntk) {
+    rect(34, 49, 112, 3, C_BAR, 32);
+    rect(34, 49, (int)(112 * f + 0.5f), 3, f < 0.25f ? C_REC : f < 0.5f ? C_ORANGE : C_ACC, 32);
+    // v35：跑馬燈（最近三則重點通知），跟敵人名牌同一款框，放在名牌下面（v36：冒險設定可以關掉）
+    if (U->have && U->ntk && settings_get(SET_ADV_TICK) == 0) {
         rect(6, TK_Y, 228, U->lh + 4, C_CARD, 27);
         frame(6, TK_Y, 228, U->lh + 4, C_ACC);
     }
+    // v36：血條左邊的晞亞小頭像
+    rect(106, 213, 24, 24, C_CARD, 27);
+    pic(adv_face_px, NULL, 107, 214);
+    frame(106, 213, 24, 24, C_ACC);
     // 自己的血條
     rect(132, 228, 102, 9, C_CARD, 27);
     frame(132, 228, 102, 9, C_ACC);
@@ -825,14 +936,14 @@ static void build_hud(int64_t now)
 static void build_box(int64_t now, float t)
 {
     rect(BOX_X, BOX_Y, BOX_W, BOX_H, C_CARD, 27);
-    int pg = U->page;
+    int pg = disp_page();   // v36：選項關著時，下面框顯示戰況（或沒有選項的那頁本身）
     if (U->cur.s) {
         float k = 1.0f - (float)((int64_t)U->cur.ms * 1000 - (now - U->cur_start)) / ((float)U->cur.ms * 1000);
         if (k < 0) k = 0;
         if (k > 1) k = 1;
         rect(BOX_X + 2, BOX_Y + BOX_H - 3, (int)((BOX_W - 4) * k + 0.5f), 1, U->cur.col, 19);
-    } else if (U->nrow[pg]) {
-        int n = U->nrow[pg];
+    } else if (nrow_of(pg)) {
+        int n = nrow_of(pg) + (U->open ? 1 : 0);
         if (U->sel < 0 && n > ROWS && now - U->scroll_at >= SCROLL_US) {   // v35：沒有游標、超過三行：自己慢慢往下捲，到底再回頂
             U->scroll_at = now;
             U->top = U->top >= n - ROWS ? 0 : U->top + 1;
@@ -845,10 +956,11 @@ static void build_box(int64_t now, float t)
         if (U->top < 0) U->top = 0;
         for (int i = 0; i < ROWS; i++) {
             int ri = U->top + i;
-            if (ri >= n || ri != U->sel) continue;
-            const row_t *r = &U->row[pg][ri];
+            if (ri >= n || (ri != U->sel && !(U->confirm_row == ri && now < U->confirm_until))) continue;   // 直接按的頁沒有游標：要按兩次的列也亮
+            bool back = ri >= nrow_of(pg);
+            const row_t *r = row_of(pg, back ? 0 : ri);
             bool conf = U->confirm_row == ri && now < U->confirm_until;
-            bool hot = conf || ((r->col == C_REC || r->col == C_HOT) && strcmp(r->act, "-"));
+            bool hot = !back && (conf || ((r->col == C_REC || r->col == C_HOT) && strcmp(r->act, "-")));
             bool pulse = hot && ((int)(t * 2) & 1);
             rect(BOX_X + 4, BOX_Y + BOX_PAD + i * LINE_PX - 1, BOX_W - 8, LINE_PX, pulse ? C_REC : C_ACC, 32);
         }
@@ -877,8 +989,11 @@ static void build_box(int64_t now, float t)
     lv_obj_set_pos(U->ptag, qx + 6, BOX_Y - 8);
     int px0 = qx + U->ptag_w + 12 + 4;
     for (int p = 0; p < PAGES; p++) {
-        if (p == pg) rect(px0 + p * 6, BOX_Y - 5, 4, 4, C_ACC, 32);
-        else frame(px0 + p * 6, BOX_Y - 5, 4, 4, C_DIM);
+        bool hotp = false;   // v36：這頁有閃的列（例如黑市新開一級）：小格跟著閃
+        for (int i = 0; i < U->nrow[p] && !hotp; i++) hotp = U->row[p][i].col == C_HOT;
+        uint32_t pc = hotp && ((now / 400000) & 1) ? C_REC : C_ACC;
+        if (p == U->page) rect(px0 + p * 6, BOX_Y - 5, 4, 4, pc, 32);
+        else frame(px0 + p * 6, BOX_Y - 5, 4, 4, hotp ? pc : U->nrow[p] ? C_DIM : C_BAR);
     }
     // 右邊：等級、經驗條
     if (U->have) {
@@ -920,7 +1035,7 @@ static void build_labels(int64_t now)
 {
     // v35：頁名、跑馬燈（每段 3 秒，往上滑進來）
     set_text(U->ptag, PNAME[U->page]);
-    bool tk_on = U->have && U->ntk;
+    bool tk_on = U->have && U->ntk && settings_get(SET_ADV_TICK) == 0;
     show(U->tkbox, tk_on);
     if (tk_on) {
         if (U->tk_i >= U->ntk) U->tk_i = 0;
@@ -932,8 +1047,8 @@ static void build_labels(int64_t now)
         int off = el >= 250000 ? 0 : (int)(U->lh * (250000 - el) / 250000);
         lv_obj_set_pos(U->tkl, 4, off);
     }
-    // 下面框的三行
-    int pg = U->page;
+    // 下面框的三行（v36：選項打開時是那一頁＋「返回」，關著時是挑戰頁的戰況）
+    int pg = disp_page(), nn = nrow_of(pg) + (U->open ? 1 : 0);
     for (int i = 0; i < ROWS; i++) {
         lv_obj_t *l = U->lb[i];
         if (U->cur.s) {
@@ -951,12 +1066,18 @@ static void build_labels(int64_t now)
             continue;
         }
         int ri = U->top + i;
-        if (!U->have || ri >= U->nrow[pg]) {
+        if (U->have && U->open && ri == nrow_of(pg)) {
+            set_text(l, "返回");
+            text_color(l, ri == U->sel ? C_BG : C_ACC);
+            show(l, true);
+            continue;
+        }
+        if (!U->have || ri >= nn) {
             if (!U->have && i == 0) { set_text(l, "讀取冒險進度…"); text_color(l, C_DIM); show(l, true); }
             else show(l, false);
             continue;
         }
-        const row_t *r = &U->row[pg][ri];
+        const row_t *r = row_of(pg, ri);
         bool cur = ri == U->sel;
         if (cur && U->confirm_row == ri && now < U->confirm_until) {
             char b[200];
@@ -977,18 +1098,6 @@ static void build_labels(int64_t now)
         snprintf(nm, sizeof nm, "%s%s", in->prefix == 1 ? "感染的" : in->prefix == 2 ? "精英" : "", U->w.mob[in->mob].n);
     set_text(U->name, nm);
     text_color(U->name, in->boss ? C_REC : C_INK);
-    // 爆擊字
-    adv_num_t nu[NUMS];
-    int n = adv_render_nums(nu, NUMS);
-    for (int i = 0; i < NUMS; i++) {
-        bool on = i < n;
-        show(U->num[i][0], on);
-        show(U->num[i][1], on);
-        if (!on) continue;
-        int y = BT + nu[i].y * 2 - (int)(nu[i].t * 30 + 0.5f), x = nu[i].x * 2 - 14 + U->shake;
-        lv_obj_set_pos(U->num[i][0], x + 1, y + 1);
-        lv_obj_set_pos(U->num[i][1], x, y);
-    }
 }
 
 static void tick(lv_timer_t *tm)
@@ -1098,6 +1207,8 @@ static void close_locked(void)
     ESP_LOGI(TAG, "closed, free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
 }
 
+void adv_ui_set_cmd(void (*cmd)(int)) { s_cmd = cmd; }
+
 void adv_ui_init(void (*wake)(void))
 {
     s_wake = wake;
@@ -1136,6 +1247,8 @@ bool adv_ui_open(void)
     U->confirm_row = -1;
     U->sel = -1;
     U->screen_on = true;
+    U->eic_sig = 0xFFFFFFFFu;
+    adv_render_set_nums(settings_get(SET_ADV_NUM) == 0);
     U->last_us = esp_timer_get_time();
     xQueueReset(s_keys);
 
@@ -1159,17 +1272,9 @@ bool adv_ui_open(void)
     lv_obj_set_pos(U->img, 0, IMG_Y);
 
     U->name = mk_label(cont, C_INK);
-    lv_obj_set_pos(U->name, 10, 32);
-    lv_obj_set_size(U->name, 138, U->lh);
+    lv_obj_set_pos(U->name, 34, 32);   // v36：左邊讓給敵人小圖示
+    lv_obj_set_size(U->name, 114, U->lh);
     lv_label_set_long_mode(U->name, LV_LABEL_LONG_MODE_DOTS);
-    for (int i = 0; i < NUMS; i++) {
-        U->num[i][0] = mk_label(cont, C_BG);
-        U->num[i][1] = mk_label(cont, C_ACC);
-        lv_label_set_text(U->num[i][0], "爆擊！");
-        lv_label_set_text(U->num[i][1], "爆擊！");
-        show(U->num[i][0], false);
-        show(U->num[i][1], false);
-    }
     for (int i = 0; i < ROWS; i++) {
         U->lb[i] = mk_label(cont, C_INK);
         lv_obj_set_pos(U->lb[i], BOX_X + BOX_PAD, BOX_Y + BOX_PAD + i * LINE_PX);

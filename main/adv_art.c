@@ -192,5 +192,5 @@ int adv_meta(const adv_img_t *im, int i, int d)
 {
     if (!im || i < 0 || i >= im->nmeta) return d;
     int v = im->meta[i];
-    return v == ADV_NONE ? d : v;
+    return v == ADV_NONE || v == ADV_NONE + 1 ? d : v;   // v36：舊的美術包把「沒設定」存成 -32767（打包工具多夾了一次），一樣當沒設定
 }

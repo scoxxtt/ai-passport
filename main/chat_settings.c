@@ -24,6 +24,8 @@ static const setting_def_t DEFS[SET_COUNT] = {
     [SET_PITCH]  = { "音調", "pitch", 2, 4, { "原聲", "稍高", "高", "更高" } },
     [SET_SPEED]  = { "語速", "speed", 2, 3, { "慢", "正常", "快" } },
     [SET_DEV]    = { "開發者模式", "dev", 0, 3, { "關閉", "開啟", "開+Edge" } },
+    [SET_ADV_TICK] = { "跑馬燈", "atick", 0, 2, { "開啟", "關閉" } },
+    [SET_ADV_NUM]  = { "傷害數字", "anum", 0, 2, { "開啟", "關閉" } },
 };
 
 static const int BRIGHT_PCT[] = { 5, 20, 40, 60, 80, 100 };

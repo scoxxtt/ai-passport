@@ -31,15 +31,15 @@ const ST = { IDLE: 0, REC: 1, THINK: 2, SPEAK: 3, ERROR: 4, OFFLINE: 5 };
 let state = ST.IDLE, statusText = "";
 
 // ---- 設定（存在這個瀏覽器）----
-const DEFS = [
-  { k: "bri", name: "亮度", def: 3, labels: ["40%", "60%", "80%", "100%"] },
-  { k: "scr", name: "螢幕關閉", def: 2, labels: ["1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不"] },
-  { k: "mode", name: "對話模式", def: 0, labels: ["按住說話", "按一下開始"] },
+const DEFS = [   // v36：順序照工牌的設定選單（劇情模式、語音、亮度、螢幕關閉、語速），工牌沒有的三項放在後面
   { k: "story", name: "劇情模式", def: 0, labels: ["關閉", "開啟"] },
   { k: "speak", name: "語音", def: 0, labels: ["開啟", "關閉"] },
+  { k: "bri", name: "亮度", def: 3, labels: ["40%", "60%", "80%", "100%"] },
+  { k: "scr", name: "螢幕關閉", def: 2, labels: ["1 分鐘", "3 分鐘", "5 分鐘", "10 分鐘", "30 分鐘", "1 小時", "2 小時", "永不"] },
+  { k: "speed", name: "語速", def: 1, labels: ["慢", "正常", "快"] },
+  { k: "mode", name: "對話模式", def: 0, labels: ["按住說話", "按一下開始"] },
   { k: "voice", name: "聲音", def: 0, labels: ["曉臻", "曉雨"] },
   { k: "pitch", name: "音調", def: 2, labels: ["原聲", "稍高", "高", "更高"] },
-  { k: "speed", name: "語速", def: 1, labels: ["慢", "正常", "快"] },
 ];
 const BRIGHT = [40, 60, 80, 100];   // 網頁版最暗 40%，免得暗到看不見
 const SCREEN_S = [60, 180, 300, 600, 1800, 3600, 7200, 0];

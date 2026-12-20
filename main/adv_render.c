@@ -18,7 +18,7 @@
 #define HERO_X 2
 #define HERO_Y 46
 #define NFX 28
-#define NNUM 4
+#define NNUM 8
 
 #define HX(c) ((uint16_t)((((c) >> 8) & 0xF800) | (((c) >> 5) & 0x07E0) | (((c) & 0xFF) >> 3)))
 
@@ -101,12 +101,15 @@ typedef struct {
     int offx, offy, hx, hy, cx, cy, fx, fy, ax, ay;
 } pose_t;
 
+// v36 飄字：k = 0 白（傷害）、1 紅（爆擊）、2 黃（駭客技能）、3 綠（閃避 MISS）、4 藍（格擋）
+typedef struct { int16_t x, y; float t; int32_t v; uint8_t k; } num_t;
+
 typedef struct {
     uint16_t px[ADV_SW * ADV_SH];
     uint16_t hue_pal[256];
     uint16_t tmp_pal[256];
     fx_t fx[NFX];
-    adv_num_t num[NNUM];
+    num_t num[NNUM];
     adv_world_t w;
     uint32_t rng;
     // 圖（從快閃找好的）
@@ -590,15 +593,37 @@ static void en_pt(int *x, int *y, int *cx, int *cy)
     else { *x = 76; *y = 36; *cx = 92; *cy = 52; }
     if (C->bgp.has) { *y += BG_FLOOR; *cy += BG_FLOOR; }   // 有背景圖：敵人站低一點（背景的地板比較低，跟網頁一樣）
 }
-static void hit_enemy(float frac, bool crit)
+// ---- v36 飄字傷害數字（網頁版 addNum）----
+static bool s_nums_on = true;
+void adv_render_set_nums(bool on) { s_nums_on = on; }
+static void add_num(int x, int y, int32_t v, int k)
+{
+    if (!s_nums_on) return;
+    int j = 0;
+    for (int i = 0; i < NNUM; i++) {   // 空的格子；都滿了就蓋掉最舊的
+        if (C->num[i].t <= 0) { j = i; break; }
+        if (C->num[i].t > C->num[j].t) j = i;
+    }
+    num_t *n = &C->num[j];
+    n->x = (int16_t)(x + (int)(rnd32() % 9) - 4); n->y = (int16_t)y; n->t = 0.001f; n->v = v; n->k = (uint8_t)k;
+}
+static float per_hit(void) { return 1 / fmaxf(0.3f, (C->w.tk100 / 100.0f) * (C->w.aps100 / 100.0f)); }
+// 打到敵人：nk = 0 普攻（爆擊自動變紅）、2 駭客技能
+static void hit_enemy_n(float frac, bool crit, int nk)
 {
     int ex, ey, cx, cy; en_pt(&ex, &ey, &cx, &cy);
     C->enemy_hurt = 0.2f;
-    if (crit) for (int i = 0; i < NNUM; i++) if (C->num[i].t <= 0) { C->num[i].x = cx; C->num[i].y = ey; C->num[i].t = 0.001f; break; }
+    {
+        float base = C->w.hitdmg > 0 ? (float)C->w.hitdmg : 10;
+        float v = base * frac / per_hit();
+        if (crit) v *= (C->w.cdmg > 0 ? C->w.cdmg : 150) / 100.0f;
+        add_num(cx, is_big() ? cy : cy - 6, (int32_t)fmaxf(1, v + 0.5f), crit ? 1 : nk);
+    }
     if (C->boss) return;
     C->hp = fmaxf(0, C->hp - frac * (crit ? 1.6f : 1) / (C->inf ? 2 : C->elite ? 3 : 1));
     if (C->hp <= 0 && C->dead <= 0) C->dead = 0.8f;
 }
+static void hit_enemy(float frac, bool crit) { hit_enemy_n(frac, crit, 0); }
 static void hero_attack(void)
 {
     bool hg = C->w.wl[0][0], hb = C->w.wl[1][0];
@@ -636,7 +661,7 @@ static void cast_skill(int id)
     fx_add(F_SK_OVL + id);
     if (id == 3) return;                    // fw 防火牆
     if (id == 1) { C->next_enemy += 2; return; }   // frz
-    hit_enemy(id == 5 ? 0.5f : id == 4 && C->hp < 0.25f ? 1 : 0.18f / fmaxf(0.3f, C->w.tk100 / 400.0f), false);
+    hit_enemy_n(id == 5 ? 0.5f : id == 4 && C->hp < 0.25f ? 1 : 0.18f / fmaxf(0.3f, C->w.tk100 / 400.0f), false, 2);
 }
 static int sk_index(const char *id)
 {
@@ -648,7 +673,7 @@ void adv_render_step(float dt)
     if (!C) return;
     if (dt > 0.2f) dt = 0.2f;
     C->t += dt;
-    for (int i = 0; i < NNUM; i++) if (C->num[i].t > 0) { C->num[i].t += dt; if (C->num[i].t > 0.7f) C->num[i].t = 0; }
+    for (int i = 0; i < NNUM; i++) if (C->num[i].t > 0) { C->num[i].t += dt; if (C->num[i].t > 0.8f) C->num[i].t = 0; }
     for (int i = 0; i < NFX; i++) if (C->fx[i].k) C->fx[i].t += dt;
     if (C->boss) {
         if (C->boss_done) {
@@ -687,8 +712,13 @@ void adv_render_step(float dt)
     if (C->next_enemy <= 0) {
         C->next_enemy = C->boss && C->boss_rage ? 0.9f + rndf() * 0.5f : 1.6f + rndf();
         C->hurt = 0.25f; C->hits++;
-        float loss = fminf(0.5f, (C->w.taken_pm / 1000.0f) / fmaxf(1, C->w.tk100 / 160.0f));
-        C->hero_hp = fmaxf(0.08f, C->hero_hp - fmaxf(0.03f, loss));
+        float loss = fmaxf(0.03f, fminf(0.5f, (C->w.taken_pm / 1000.0f) / fmaxf(1, C->w.tk100 / 160.0f)));
+        // v36 飄字：閃避（綠 MISS，不扣血）、格擋（藍，扣一半）、其他白字。只是演出，不影響數值
+        float r = rndf(), hp = C->w.hpmax > 0 ? (float)C->w.hpmax : 100;
+        int nk = r < 0.15f ? 3 : r < 0.35f ? 4 : 0;
+        if (nk == 4) loss *= 0.5f;
+        if (nk != 3) C->hero_hp = fmaxf(0.08f, C->hero_hp - loss);
+        add_num(HERO_X + 30, HERO_Y + 8, nk == 3 ? 0 : (int32_t)fmaxf(1, loss * hp + 0.5f), nk);
         fx_add(F_HITME);
     }
     C->hero_hp = fminf(1, C->hero_hp + dt * 0.03f);
@@ -1366,6 +1396,63 @@ bool adv_render_boss_finished(void)
     new_mob(0.8f);
     return true;
 }
+// 3×5 的小數字（M、K 寬一點），畫在小畫布上，放大兩倍就是 6×10 點
+static const char *const GLY[] = {
+    "###", "#.#", "#.#", "#.#", "###",   "##.", ".#.", ".#.", ".#.", "###",   "###", "..#", "###", "#..", "###",
+    "###", "..#", "###", "..#", "###",   "#.#", "#.#", "###", "..#", "..#",   "###", "#..", "###", "..#", "###",
+    "###", "#..", "###", "#.#", "###",   "###", "..#", "..#", ".#.", ".#.",   "###", "#.#", "###", "#.#", "###",
+    "###", "#.#", "###", "..#", "###",
+    "#.#", "#.#", "##.", "#.#", "#.#",   ".##", "#..", ".#.", "..#", "##.",   "###", ".#.", ".#.", ".#.", "###",
+};
+static const char *const GLY_M[5] = { "#...#", "##.##", "#.#.#", "#...#", "#...#" };   // M（MISS、百萬）
+static const char *gly(char c, int r)   // 一列；不認得的字 → NULL
+{
+    if (c >= '0' && c <= '9') return GLY[(c - '0') * 5 + r];
+    if (c == 'K') return GLY[50 + r];
+    if (c == 'S') return GLY[55 + r];
+    if (c == 'I') return GLY[60 + r];
+    if (c == 'M') return GLY_M[r];
+    return NULL;
+}
+static int str_w(const char *s) { int w = 0; for (; *s; s++) { const char *g = gly(*s, 0); if (g) w += (int)strlen(g) + 1; } return w > 0 ? w - 1 : 0; }
+static void num_text(char *b, size_t n, const num_t *e)
+{
+    if (e->k == 3) { snprintf(b, n, "MISS"); return; }
+    long v = e->v;
+    if (v >= 10000000) snprintf(b, n, "%ldM", v / 1000000);
+    else if (v >= 10000) snprintf(b, n, "%ldK", v / 1000);
+    else snprintf(b, n, "%ld", v);
+}
+static void draw_nums(void)
+{
+    static const uint32_t NC[5] = { 0xFFFFFF, 0xFF2A6D, 0xFCEE0A, 0x00FF9C, 0x3D8BFF };
+    for (int i = 0; i < NNUM; i++) {
+        const num_t *e = &C->num[i];
+        if (e->t <= 0) continue;
+        char b[12];
+        num_text(b, sizeof b, e);
+        int w = str_w(b), x0 = e->x - w / 2, y0 = e->y - 5 - iround(e->t * 12);   // 0.8 秒往上飄 10 格
+        int a = e->t > 0.6f ? A32((0.8f - e->t) / 0.2f) : 32;
+        uint32_t cc = NC[e->k < 5 ? e->k : 0];
+        uint16_t col = HX(cc), sh = HX(0x05060A);
+        for (int pass = 0; pass < 2; pass++) {   // 先畫一圈暗邊，再畫字（小字在亮背景上也看得清楚）
+            int x = x0;
+            for (const char *p = b; *p; p++) {
+                if (!gly(*p, 0)) continue;
+                int gw = (int)strlen(gly(*p, 0));
+                for (int r = 0; r < 5; r++) {
+                    const char *g = gly(*p, r);
+                    for (int k = 0; k < gw; k++) {
+                        if (g[k] != '#') continue;
+                        if (pass) pset(x + k, y0 + r, col, a);
+                        else { pset(x + k - 1, y0 + r, sh, a); pset(x + k + 1, y0 + r, sh, a); pset(x + k, y0 + r - 1, sh, a); pset(x + k, y0 + r + 1, sh, a); }
+                    }
+                }
+                x += gw + 1;
+            }
+        }
+    }
+}
 void adv_render_draw(void)
 {
     if (!C) return;
@@ -1376,6 +1463,7 @@ void adv_render_draw(void)
     enemy();
     hero(dt);
     draw_fx();
+    draw_nums();
     C->shake_px = C->shake > 0 ? ((int)(rnd32() % 3) - 1) * 2 : 0;
 }
 const uint16_t *adv_render_px(void) { return C ? C->px : NULL; }
@@ -1387,10 +1475,42 @@ void adv_render_info(adv_info_t *o)
     o->enemy_hp = C->hp; o->hero_hp = C->hero_hp; o->boss = C->boss; o->rage = C->boss_rage;
     o->dead = C->dead > 0; o->mob = C->boss ? -1 : C->kind_i; o->prefix = C->inf ? 1 : C->elite ? 2 : 0;
 }
-int adv_render_nums(adv_num_t *out, int max)
+// v36：HP 條旁的小圖示＝現在這隻敵人的圖，等比縮進 s×s（照敵人圖的調色盤和換色）
+bool adv_render_enemy_icon(uint16_t *px, uint8_t *a, int s)
 {
-    int n = 0;
+    memset(a, 0, (size_t)s * s);
+    if (!C || !C->e_img.has || !C->e_img.im.pix || C->e_img.im.w <= 0) return false;
+    const adv_img_t *im = &C->e_img.im;
+    const uint16_t *pal = C->hue_deg ? C->hue_pal : im->pal;
+    // 只看有東西的範圍（圖四周的透明邊不算）
+    int x0 = im->w, y0 = im->h, x1 = -1, y1 = -1;
+    for (int y = 0; y < im->h; y++) for (int x = 0; x < im->w; x++) {
+        uint8_t ix = im->pix[y * im->w + x];
+        if (!ix || ix >= im->npal) continue;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    if (x1 < 0) return false;
+    int bw = x1 - x0 + 1, bh = y1 - y0 + 1, m = bw > bh ? bw : bh;
+    int ox = (m - bw) / 2, oy = m - bh;   // 置中、貼底
+    for (int y = 0; y < s; y++) for (int x = 0; x < s; x++) {
+        int sx = x * m / s - ox, sy = y * m / s - oy;
+        if (sx < 0 || sy < 0 || sx >= bw || sy >= bh) continue;
+        uint8_t ix = im->pix[(y0 + sy) * im->w + x0 + sx];
+        if (!ix || ix >= im->npal) continue;
+        px[y * s + x] = pal[ix];
+        a[y * s + x] = 1;
+    }
+    return true;
+}
+uint32_t adv_render_enemy_sig(void)
+{
     if (!C) return 0;
-    for (int i = 0; i < NNUM && n < max; i++) if (C->num[i].t > 0) out[n++] = C->num[i];
-    return n;
+    uint32_t h = 2166136261u;
+    const char *k = C->e_key;
+    for (; *k; k++) h = (h ^ (uint8_t)*k) * 16777619u;
+    h = (h ^ (uint32_t)C->hue_deg) * 16777619u;
+    return (h ^ (C->e_img.has ? 1u : 0u) ^ (C->boss ? 2u : 0u)) * 16777619u;
 }

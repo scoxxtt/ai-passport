@@ -8,6 +8,9 @@
 
 // 開機呼叫一次。wake = 冒險畫面有動作要送時叫醒 app task（讓 adv_ui_service 馬上跑）
 void adv_ui_init(void (*wake)(void));
+// v36：冒險設定（長按下鍵）要對話那邊做的事：1 = 關螢幕、2 = 亮度換了（套用並存檔）、3 = 設定換了（存檔）。
+// 在 LVGL 的計時器裡呼叫，cmd 只能丟事件給 app task，不能卡住
+void adv_ui_set_cmd(void (*cmd)(int));
 // 打開／關掉冒險畫面（會拿 LVGL 鎖；只能在對話主畫面打開）
 bool adv_ui_open(void);
 void adv_ui_close(void);

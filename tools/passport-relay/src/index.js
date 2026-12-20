@@ -69,7 +69,7 @@ import GAME_HTML from "../web/game.html";
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v33";
+const VERSION = "v36";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -618,11 +618,16 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       const started = { v: false };
       let shown = "";
       // 回來的文字：第一行「問：…」是聽到的話（先顯示），後面「答：…」邊收邊念
+      // v36：Gemini 有時把心情標籤放在整段最前面（「[平常]問：…」）、把問和答寫在同一行、或乾脆不寫「問：」。
+      //       先拿掉開頭的標籤；同一行有「答：」就從那裡切開；沒有「問：」就整行當回答（聽到的話不知道，這輪不存紀錄）
+      let heardBad = false;
       const makeSink = () => {
         let head = "", pre = "", mode = 0;   // 0 還在收第一行、1 剛進回答、2 回答中
+        heardBad = false;
         const feed = sentenceFeeder((x) => { answer += x; return say(x); }, started);
         const showHeard = async (line) => {
           heard = line.replace(/^\s*問[:：]\s*/, "").trim();
+          if (!heard && line.trim()) heard = "…";
           trace.stt = `gemini(listen+answer) ${Date.now() - t1}ms`;
           trace.chat = "gemini(same call)";
           console.log("gemini heard", Date.now() - t1, "ms:", heard.slice(0, 60));
@@ -632,10 +637,22 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
           async push(t) {
             if (mode === 0) {
               head += t;
+              head = head.replace(/^\s*\[[^\]\n]{1,12}\]\s*/, "");   // 開頭的心情標籤不算聽到的話
               const nl = head.indexOf("\n");
-              if (nl < 0) return;
-              await showHeard(head.slice(0, nl));
-              t = head.slice(nl + 1);
+              if (nl < 0 && !/答[:：]/.test(head)) {
+                if (head.length >= 4 && !/^\s*問[:：]?/.test(head) && !/^\s*\[/.test(head)) {   // 沒寫「問：」：整段當回答
+                  heardBad = true;
+                  await showHeard("問：…");
+                  t = head; mode = 2; head = "";
+                  if (t) await feed.push(t);
+                }
+                return;
+              }
+              const a = head.search(/答[:：]/), cut = nl < 0 || (a >= 0 && a < nl) ? a : nl;
+              const line = head.slice(0, cut);
+              if (/[\[\]]/.test(line) || /答[:：]/.test(line)) heardBad = true;
+              await showHeard(line);
+              t = head.slice(cut + (cut === nl ? 1 : 0));
               mode = 1;
             }
             if (!heard) return;
@@ -643,14 +660,14 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
               pre += t;
               const p = pre.replace(/^\s+/, "");
               if (p.length < 2) return;
-              t = p.replace(/^答[:：]\s*/, "");
+              t = p.replace(/^(\[[^\]\n]{1,12}\])?\s*答[:：]\s*/, "$1");   // 「答：」前面放了標籤也照樣拿掉「答：」
               mode = 2;
             }
             if (t) await feed.push(t);
           },
           async end() {
-            if (mode === 0) await showHeard(head);
-            if (mode === 1 && heard) { const t = pre.trim().replace(/^答[:：]\s*/, ""); if (t) await feed.push(t); }
+            if (mode === 0) { if (/^\s*問[:：]/.test(head) || !head.trim()) await showHeard(head); else { heardBad = true; await showHeard("問：…"); await feed.push(head); } }
+            if (mode === 1 && heard) { const t = pre.trim().replace(/^(\[[^\]\n]{1,12}\])?\s*答[:：]\s*/, "$1"); if (t) await feed.push(t); }
             if (heard) await feed.end();
           },
         };
@@ -674,7 +691,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         await say("沒聽清楚，可以再說一次嗎？", false);
       } else {
         if (!answer.trim()) await say("嗯，我想不到要說什麼。", false);
-        if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
+        if (answer && !cancelled() && !heardBad && heard !== "…") await saveHistory(env, hid, hist, heard, answer);   // v36：切壞的不存，免得把下一題帶歪
       }
     } else {
     [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, hid), affReady()]);
@@ -1138,7 +1155,11 @@ async function handleWeb(request, env, url) {
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
   if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
-  if (url.pathname === "/web/game/state" && request.method === "GET") return gameCall(env, id, "/game/state");
+  if (url.pathname === "/web/game/state" && request.method === "GET") {   // v36：附上版本，開著的舊網頁看到就自己重新載入
+    const r = await gameCall(env, id, "/game/state");
+    const h = new Headers(r.headers); h.set("x-ver", VERSION); h.set("cache-control", "no-store");
+    return new Response(r.body, { status: r.status, headers: h });
+  }
   if (url.pathname === "/web/game/save" && request.method === "GET") return gameCall(env, id, "/game/save");
   if (url.pathname === "/web/game/act" && request.method === "POST") {
     let a = {};
@@ -1906,7 +1927,7 @@ const listenAnswerBody = (wavBytes, hist, env) => ({
       role: "user",
       parts: [
         { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
-        { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文）。第二行開始寫「答：」加上你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
+        { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文），這一行不要加心情標籤。第二行開始寫「答：」，心情標籤放在「答：」後面，再接你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
       ],
     },
   ],
@@ -1924,7 +1945,7 @@ async function geminiListenAnswer(env, wavBytes, hist = [], trace) {
         role: "user",
         parts: [
           { inlineData: { mimeType: "audio/wav", data: b64(wavBytes) } },
-          { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文）。第二行開始寫「答：」加上你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
+          { text: "第一行寫「問：」加上錄音裡的人說的話（逐字、繁體中文），這一行不要加心情標籤。第二行開始寫「答：」，心情標籤放在「答：」後面，再接你對這句話的回答。完全聽不到人說話就只寫「問：」。" },
         ],
       },
     ],

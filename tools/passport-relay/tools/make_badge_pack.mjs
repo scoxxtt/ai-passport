@@ -18,7 +18,8 @@ const FX_THEMES = ["virus", "bio", "rogue", "void", "volt"];
 const crcT = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
 export const crc32 = (buf) => { let c = -1; for (const v of buf) c = crcT[(c ^ v) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
 const rgb565 = (r, g, b) => ((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3);
-const num = (v, d = NONE) => (v == null || v === "" || isNaN(+v) ? d : Math.max(-32767, Math.min(32767, Math.round(+v))));
+// v36：NONE 本身要原樣留著（以前被夾成 -32767，工牌認不出「沒設定」，武器偏到畫面外、攻擊那列畫不出來）
+const num = (v, d = NONE) => (v == null || v === "" || isNaN(+v) ? d : +v === NONE ? NONE : Math.max(-32767, Math.min(32767, Math.round(+v))));
 const pt = (p) => (Array.isArray(p) ? [num(p[0], 0), num(p[1], 0)] : [NONE, NONE]);
 
 // 圖 → { w, h, pal:[565…], pix:Uint8Array }（透明度 < 128 = 透明；超過 255 色才減色）

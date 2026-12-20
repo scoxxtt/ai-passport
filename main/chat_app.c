@@ -47,7 +47,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.55"
+#define FW_VERSION        "0.0.56"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -68,6 +68,8 @@ typedef enum {
     EV_TEST,          // USB 下指令：自動測試（用預錄的問題連問幾輪）
     EV_ADV,           // 按住上鍵 2 秒：進冒險畫面
     EV_ADV_NET,       // 冒險畫面有動作要送：叫醒 app task
+    EV_ADV_BRIGHT,    // v36 冒險設定換了亮度：套用並存檔
+    EV_ADV_SAVE,      // v36 冒險設定換了：存檔
 } app_event_t;
 
 typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
@@ -185,6 +187,11 @@ static void send_ev(app_event_t e)
 static void adv_wake(void)
 {
     send_ev(EV_ADV_NET);
+}
+// v36：冒險設定（長按下鍵）要這邊做的事。在 LVGL 計時器裡被叫，只丟事件
+static void adv_cmd(int c)
+{
+    send_ev(c == 1 ? EV_SCREEN_OFF : c == 2 ? EV_ADV_BRIGHT : EV_ADV_SAVE);
 }
 
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
@@ -1261,6 +1268,13 @@ static void app_task(void *arg)
                 break;
             case EV_ADV_NET:
                 break;   // 下面的 adv_ui_service 會處理
+            case EV_ADV_BRIGHT:
+                screen_set(SCR_ON);   // 照新的亮度重新點亮
+                settings_save();
+                break;
+            case EV_ADV_SAVE:
+                settings_save();
+                break;
             case EV_TEST:
                 if (adv_ui_active()) adv_ui_close();   // 自動測試要用對話畫面
                 if (!s_menu_open && !s_busy && s_test_rounds > 0) do_test(s_test_rounds);
@@ -1370,6 +1384,7 @@ void app_main(void)
     chat_ui_init(s_id);
     adv_art_init();                                    // 冒險美術包（快閃 game 分割區）
     adv_ui_init(adv_wake);
+    adv_ui_set_cmd(adv_cmd);
     chat_ui_set_affection(s_aff_score, s_aff_floor);   // 先記好，主畫面一建立就畫出愛心
     chat_ui_set_story(settings_story());               // 劇情模式：粉紅線
     chat_relay_set_aff_cb(cb_aff_sync);                // 連上伺服器時拿最新的分數

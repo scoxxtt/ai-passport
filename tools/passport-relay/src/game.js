@@ -962,7 +962,7 @@ function keyAll(s) {
     const q = GATES[g];
     if (g > MAX_STAGE || seen.has(q) || !K[q]) continue;
     seen.add(q);
-    K[q].forEach((w, i) => out.push({ id: q + ":" + i, q, w: s.keys[q + ":" + i] ? w : null }));
+    K[q].forEach((w, i) => out.push({ id: q + ":" + i, q, g, qn: g <= s.g ? QUEST_NAME[q] : null, w: s.keys[q + ":" + i] ? w : null }));   // v36：g、qn 給網頁的「全部 KEY」（還沒到的關不給題名）
   }
   return out;
 }
@@ -1178,7 +1178,9 @@ export function gameBadge(v, r, since, art) {
   L.push(["b", st.scene.bg, st.scene.city, st.k, bt(st.n), bt(st.scene.name)].join("\t"));
   const hpRatio = v.fight.taken / Math.max(1, v.stats.hp);
   L.push(["x", Math.round((v.eliteMob ?? 0.03) * 1000), Math.round((v.infect ?? 0.04) * 1000), Math.round((v.rageAt ?? 0.3) * 1000),
-    Math.round(v.stats.aps * 100), v.stats.crit | 0, Math.round(v.fight.tk * 100), Math.round(hpRatio * 1000), v.veh.list[v.veh.i] ? v.veh.list[v.veh.i].pct | 0 : 0].join("\t"));
+    Math.round(v.stats.aps * 100), v.stats.crit | 0, Math.round(v.fight.tk * 100), Math.round(hpRatio * 1000), v.veh.list[v.veh.i] ? v.veh.list[v.veh.i].pct | 0 : 0,
+    // v36 飄字傷害：一下普攻打多少、爆擊倍率%、晞亞血量上限（舊韌體只讀前 9 個，多的不影響）
+    Math.max(1, Math.round((v.stats.hit || v.stats.dps || 1) / Math.max(0.4, v.stats.aps || 1))), v.stats.cdmg | 0 || 150, Math.max(1, v.stats.hp | 0)].join("\t"));
   for (const m of st.scene.mobs) L.push(["m", m[0], bt(m[1]), m[2] ? 1 : 0].join("\t"));
   // 駭客技能（工牌戰鬥畫面輪流放）：y、技能加速%、每個「代號,冷卻秒」
   L.push(["y", Math.round(v.stats.util || 100), ...(v.skills || []).filter((k) => k.on && k.learned).map((k) => k.id + "," + Math.round(k.cd))].join("\t"));
@@ -1214,43 +1216,42 @@ export function gameBadge(v, r, since, art) {
     toast("i", `離開 ${bago(p.ms)} 的期間：${bits.join("、")}`);
   }
   if (!v.region.seen) toast("c", `【${v.region.name}】${v.region.intro}`, JSON.stringify({ a: "seen", r: v.region.id }));
-  // v35：下面框只放選單。▲／▼ 只在「能按的列」之間跑（跨頁），沒按鍵 5 秒游標自己收起來；沒有「離開」列了。
-  //       重要通知改成戰鬥畫面上方的跑馬燈（"n" 行），不再佔下面框。
-  // 第 0 頁 冒險：第幾關・區名、BOSS（打到才能按；沒解鎖顯示原因）、黑市（最新一級）
-  row(0, "a", "-", v.cleared ? "已通關" : `第 ${v.g} 關・${st.scene.name}`);
-  if (!v.cleared && v.ready) {   // 釘一列，跟著狀態變：好感度不夠 → 去劇情解謎 → 可以挑戰
-    if (st.open) row(0, "r", JSON.stringify({ a: "boss" }), `挑戰 BOSS「${st.n}」`);
-    else if (st.needAff > st.aff) row(0, "d", "-", `好感度不足 ${st.aff}/${st.needAff}`);
-    else row(0, "r", "-", "BOSS未解鎖：去劇情解謎");
-  }
+  // v36：頁序 0 挑戰、1 黑市、2 裝備、3 載具、4 線索（工牌名牌旁的頁名照這個順序）。
+  //       有選項的頁（能按的列，或動作 "." 只給上下看的清單）：確定鍵打開；沒有的頁（例如載具）選到就直接顯示。重要通知在戰鬥畫面上方的跑馬燈（"n" 行）。
+  // 第 0 頁 挑戰：只有一列 BOSS 狀態，跟著進度變：好感度不足 → 未找到BOSS藏身處 → 挑戰 BOSS「名字」。
+  //       不能打的狀態只給看（選到這頁就顯示）；能打時這頁只剩一列能按的，工牌按確定直接開打（不開清單、沒有返回）
+  if (v.cleared) row(0, "a", "-", "已通關");
+  else if (st.open) row(0, v.ready ? "r" : "a", v.ready ? JSON.stringify({ a: "boss" }) : "-", v.ready ? `挑戰 BOSS「${st.n}」` : `BOSS「${st.n}」・推進中`);
+  else if (st.needAff > st.aff) row(0, "d", "-", `好感度不足 ${st.aff}/${st.needAff}`);
+  else row(0, "r", "-", "未找到BOSS藏身處");
   const G = v.gacha;
   const TO = (G.tiers || []).filter((x) => x.open).reverse();   // 最高級在前
-  const gRow = (pg, x) => row(pg, x.n > 0 ? (G.fresh && x === TO[0] ? "h" : "i") : "d", x.n > 0 ? "!" + JSON.stringify({ a: "gacha", t: x.i }) : "-", x.n > 0 ? `黑市 抽 ${tierName(x.c)}₳（${x.n} 次）` : `黑市 ${tierName(x.c)}₳ 不夠`);
-  if (TO[0]) gRow(0, TO[0]);
-  // 第 1 頁 戰力：只給看（數值在網頁九宮格）
-  row(1, "a", "-", `戰力 ${bfmt(v.stats.cp)}　Lv.${v.lv}　DPS ${bfmt(v.stats.dps)}`);
-  row(1, "i", "-", `持有 ${bfmt(v.cr)}₳`);
-  row(1, "d", "-", "自動賣裝 SR 以下");
+  // 第 1 頁 黑市：最新一級（新開時閃，抽一次就停）、持有、保底、各級可抽次數
+  if (TO[0]) {
+    const x = TO[0];
+    row(1, x.n > 0 ? (G.fresh ? "h" : "i") : "d", x.n > 0 ? "!" + JSON.stringify({ a: "gacha", t: x.i }) : "-", x.n > 0 ? `黑市 抽 ${tierName(x.c)}₳（${x.n} 次）` : `黑市 ${tierName(x.c)}₳ 不夠`);
+  }
+  row(1, "a", "-", `持有 ${bfmt(v.cr)}₳　保底 ${G.pity}/${G.pityMax}`);
+  for (const x of TO.slice(0, G.show || 3)) row(1, "d", "-", `${tierName(x.c)}₳ 可抽 ${x.n} 次`);
+  // 第 2 頁 裝備：確定鍵打開後上下看身上的裝備（稀有度上色；動作 "." 只給看，數值在網頁九宮格）
+  row(2, "a", ".", `戰力 ${bfmt(v.stats.cp)}　Lv.${v.lv}　DPS ${bfmt(v.stats.dps)}`);
   for (const sl of Object.keys(BSLOT)) {
     const it = v.eq[sl];
-    row(1, it ? String(it.r) : "d", "-", it ? `${BSLOT[sl]}｜${bnm(it.r, it.n)}` : `${BSLOT[sl]}｜無`);
+    row(2, it ? String(it.r) : "d", ".", it ? `${BSLOT[sl]}｜${bnm(it.r, it.n)}` : `${BSLOT[sl]}｜無`);
   }
-  // 第 2 頁 載具（打怪掉落）
+  row(2, "d", ".", "自動賣裝 SR 以下");
+  // 第 3 頁 載具（打怪掉落）
   const VL = v.veh.list, vc = VL[v.veh.i], vn = VL[v.veh.i + 1];
-  row(2, "a", "-", `目前載具：${vc.m}${vc.pct ? `　+${vc.pct}%` : ""}`);
-  if (vn) row(2, v.veh.can ? "i" : "d", "-", v.veh.can ? `下一台：${vn.m}` : `下一台：第 ${vn.at} 關後`);
-  // 第 3 頁 黑市：持有、保底；最新一級在冒險頁按，這裡列較便宜的幾級（BAL.gBadgeTiers − 1 級可以按，其餘只給看）
-  row(3, "a", "-", `持有 ${bfmt(v.cr)}₳　保底 ${G.pity}/${G.pityMax}`);
-  TO.slice(1, Math.max(1, BAL.gBadgeTiers || 1)).forEach((x) => gRow(3, x));
-  for (const x of TO.slice(0, G.show || 3)) row(3, "d", "-", `${tierName(x.c)}₳ 可抽 ${x.n} 次`);
-  // 第 4 頁 線索：這關的鑰匙、碎片、全部關鍵字（拿到的顯示字，沒拿到的只有編號，玩家知道總共幾個）
-  if (st.gate) row(4, st.open ? "a" : "r", "-", `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`);
-  for (const f of v.frags) row(4, "i", "-", `碎片〈${f.qn}〉${f.n}/${f.need}`);
-  // 工牌每頁最多 48 行：超過的話只列前面的，最後一行說還有幾個
-  const KA = v.keyAll || [], room = 48 - (st.gate ? 1 : 0) - v.frags.length;
-  const kshow = KA.length > room ? Math.max(0, room - 1) : KA.length;
-  KA.slice(0, kshow).forEach((k, i) => row(4, k.w ? "g" : "d", "-", k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`));
-  if (kshow < KA.length) row(4, "d", "-", `還有 ${KA.length - kshow} 個 KEY`);
+  row(3, "a", "-", `目前載具：${vc.m}${vc.pct ? `　+${vc.pct}%` : ""}`);
+  if (vn) row(3, v.veh.can ? "i" : "d", "-", v.veh.can ? `下一台：${vn.m}` : `下一台：第 ${vn.at} 關後`);
+  // 第 4 頁 線索（v36）：工牌只列這關的鑰匙、碎片、KEY（拿到的顯示字，沒拿到的只有編號，玩家知道這關總共幾個）；
+  //       過關的 KEY 不列，回顧到網頁版看。確定鍵打開後上下看，動作 "."
+  if (st.gate) {
+    row(4, st.open ? "a" : "r", ".", `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`);
+    for (const f of v.frags) if (f.q === st.gate) row(4, "i", ".", `碎片〈${f.qn}〉${f.n}/${f.need}`);
+    (v.keyAll || []).filter((k) => k.q === st.gate).slice(0, 40)
+      .forEach((k, i) => row(4, k.w ? "g" : "d", ".", k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`));
+  }
   // 跑馬燈：最近三則重點通知（新的在前），太長的切段；工牌一段一段往上換
   const TK = [];
   for (const n of v.news) if (BTOAST[n.k] && !TK.some((x) => x.m === n.m || (n.k === "lv" && x.k === "lv")) && TK.length < 3) TK.push(n);   // 一樣的消息只留一則；升級只留最新一則

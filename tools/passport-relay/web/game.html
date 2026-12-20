@@ -17,6 +17,11 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
 .bar{display:flex;gap:8px;width:100%;height:44px;flex:none}
 .bar a{flex:1;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--c);border:1px solid var(--c);font-size:15px;text-decoration:none}
 .hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.5}
+.keylog{width:100%;max-width:340px;color:var(--dim);font-size:13px}
+.keylog summary{cursor:pointer;color:var(--c);text-align:center}
+.keylog .q{color:var(--c);margin-top:6px}
+.keylog .k{padding-left:12px}
+.keylog .got{color:#00FF9C}
 .dev{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;color:#FF7AB6;font-size:13px}
 .dev[hidden]{display:none}
 .dev.edit{flex-direction:column;gap:6px;width:100%;max-width:340px}
@@ -32,10 +37,11 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
     <div class="key" id="kUp">▲</div>
     <div class="key ok" id="kOk">確認</div>
     <div class="key" id="kDn">▼</div>
-    <div class="key hold" id="kHd">換頁</div>
+    <div class="key hold" id="kHd">設定</div>
   </div>
   <div class="bar" id="bar"><a href="/web">← 回到晞亞</a><a href="/web/game/save">備份存檔</a></div>
-  <div class="hint">▲▼ 選擇、確認執行，按住 ▼ 換頁（也可以點名字標籤）<br>按住 ▲ 2 秒回到晞亞（點畫面上的選項也可以）</div>
+  <div class="hint">▲▼ 選頁、確認打開選項（也可以點畫面）<br>按住 ▲ 2 秒回到晞亞，按住 ▼ 2 秒打開設定</div>
+  <details class="keylog" id="keyLog"><summary>全部 KEY</summary><div id="keyList"></div></details>
   <div class="dev" id="dev" hidden><span id="devTag"></span><button type="button" id="devSpeed"></button><button type="button" id="devSkip"></button><button type="button" id="devLook"></button><button type="button" id="devRare"></button><button type="button" id="devEdit"></button></div>
   <div class="dev edit" id="edit" hidden>
     <div id="edInfo"></div>
@@ -80,6 +86,7 @@ async function loadAssets() {
 
 // ---- 畫圖 ----
 const cv = $("scr");
+setTimeout(() => applyBri(), 0);   // v36：亮度跟對話頁同一個設定
 const ctx = cv.getContext("2d");
 let S = 2;
 function fit() {
@@ -246,6 +253,7 @@ const PALS = [   // 每座城的怪物顏色（同一張圖換色）
 ];
 function say(t, c) { log.push({ t, c: c || th.ink }); if (log.length > 6) log.shift(); }
 const HERO_X = 2, HERO_Y = 46;                 // 小畫布座標（腳底在第 108 列）
+const ADV_FACE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAIAAABL1vtsAAAFD0lEQVR42gXByW9cdwEA4N/29vHMm8XjGXvGpOPEtpykpk0aiAmoIkVA1Fx6qBS2Q1sJib+AXkHiz+BIe0RcALWqnCaGNjRpyOLWeMnEnvHsnnn7e7+V74PAcDCEIg3fv/PbX2/eYiGHULaH7bE3ruZrBoaGpu8OXxSd4qXli0JKyakO1G7W//DPf/RmPtRNjDRTpuFv7rz3wZW3k1HICRKCG1hfqbfcQiXnFDXdLuWKU38yjaalfEUKFnP2Hb1w+XvXth/fZ5RixenNt279/pe/m36962HBCbKRZRqml4ZRGhhYBwhZmtmsLkMlAEQ6xCGfepRvvnKxvNbYvvsJdovlP334B8t0Qj+OgJyDthed5ezCMDybIxrBGkBYKckEt3QLcCoQMlk2ziuqgavXrra7J/hXd967cPEqpf6Yxou1pc7xy1phUTA28yclzRCCEsMRnEueAi4UFNMstGv10lr9dHyaaVrrwjq6sHX77kB8PfAt1+rzidnMlTfr+357RD3VLBO3yARNMR3LGFVs51KDNJ190M10kpja3fbkfjckfYZjxmSKiWmPBu3G8jmpon/1nqy2Vs5cfu58vX3SThidBCmrCgPzqet+ezA66UuqNWfh/uE3jwgVQMcEA95J0CjFXFYePnq6YTrH0va6wYnWTIXZ6Y+T0EfZXHlpQWH9DPSp5+fcCgfIMmxk2QWeBMiwQn9Gk+mk9+K8d7D1o0ueFx9PowHTBsr1hhPNqcnuYZxGSFK3Uk/DM6iAYEx38oQzGk46c0utxO9Eabx88vQHbyx6gpkykommWIp0veFoI3+c9A9Os9jQzcJCM4vD8uJ5mgZZGpA0CRiNISajcc8YvFhaW7h3eCioiv2Jk8b+pKvnKhRlLh3qrcZ6pna8cS4rM8CzJMiiwM4VSBYHLAlSJurZ2Tu3LttmAfnCMfQy6nSisPd0275y2/OSn9Ty/+0mG7hg6Np+e583GkLRLEtUOCNROM4inzG+1Wq+klVnewFjPAJZ+Ywnedms2/u725VcvvvsaD6QO/J4juh8cNp/9KDz2tH4aLd/tEvioMfTLInOHnz+sKPIkTeMFYtoQhBav7j+zs9+vBnHCoAnTvrXz3amgacgatTqrddXnm3fIxqsuTVCg0DHSiWzfzy711w9f/XGNdQfFEx7vlTZuNQCkkHbhEq+dm1jcfP7k/4YAlColl7u7VcS9rdnDxdSnQiuXINUVprX175byhdubP1QMJYlmU7QhbpOE08JCSCALCnKbCa8ydAffbNX0NPFG9f1sW+TiGCEBtNZjfYI0RYda3h3R0hECmZjbT4LNYA1TJCUSkqpiWRFGPXAcAyLX1n++Khv5Ytw6yYxDJzpczkSnnt1iU7S1xur8clUAw4BhoISQTDo+sVqXkNKQaw4yIrFSdGiDB3vPg1G3XK2jiyNMcoBAuyI9p4MDv1TZ73C61BZAgCoFChVLIKlAkghqC/JcM1Rlxd2u+2v7n9GRz1wtI/cksMyCiAyhXEurP3nwfN0IS2u5hRBAGEFAOUiyziAUCGkdLKRZ8bB3v/+8vegf0ycOVks4Xd/cbv9clxbLE17p8nQn8+KXz5+nqvPVeslBKCUkjKBECYEGppGEfj3zt7BR99WVV7/6ZtvvX1d73Xxuz9/U2qIxtQS6qtHj+cr7nxaeP7lwcGo61bzjmXpGsEIQoAO2qeffvzF9P6YSJUU8erN1ZZrPP/nF/8H7tTwSLmS9SsAAAAASUVORK5CYII=";   // 晞亞小頭像：tools/avatar/make_adv_face.py 產生
 const EN = { x: 76, y: 36, cx: 92, cy: 52 }, EB = { x: 58, y: 6, cx: 88, cy: 40 };
 // v34：有場景背景圖時，敵人往下站一點（背景的地板比程式畫的低）；art.json 的 "bgFloor" 可改格數
 const bgPic = () => { const B = ART.bg, i = SV && SV.stage && SV.stage.scene ? SV.stage.scene.bg : -1; return B && B[i] && B[i].src ? aimg(B[i].src) : null; };
@@ -495,6 +503,7 @@ fetch("/web/game/art.json").then((r) => (r.ok ? r.json() : {})).then((j) => { AR
 const TW_KEY = "gn_artTweak", MOB_K = ["punk", "dog", "drone", "bot", "skater", "vendor", "psycho", "agent", "rat", "eel", "diver", "mutant", "crow", "ninja", "spark", "sentry", "crawler", "jelly", "spore", "hound", "crystal", "halo", "cube", "monolith"], BOSS_K = ["cleaner", "brute", "surgeon", "crab", "volt", "guard", "captain", "mirror", "mech"];
 let LAST_ER = null, EYEPICK = false;
 let LAST_E = null; // 剛畫的敵人（精英是 <代號>_big），給拖移調整用
+let LAST_EIM = null; // v36：剛畫的敵人圖（名牌左邊小圖示）
 let EDIT = false, EDT = "weapon", DRAG = null;
 function getTweak() { try { return JSON.parse(localStorage.getItem(TW_KEY)) || {}; } catch (e) { return {}; } }
 function setTweak(t) { try { localStorage.setItem(TW_KEY, JSON.stringify(t)); } catch (e) {} }
@@ -597,10 +606,21 @@ function fire(p) {
   b.hitAt = { t: delay, frac: per * (0.85 + Math.random() * 0.3), crit: p.crit };
   if (b.hitN % 6 === 1) say(`晞亞用${L ? L.n : "拳頭"}攻擊！`);
 }
-function hitEnemy(frac, crit) {
+// ---- v36 飄字傷害數字（跟工牌 adv_render.c 一樣：畫在戰鬥小畫布上，3×5 的小數字）----
+// k：0 白（傷害）、1 紅（爆擊）、2 黃（駭客技能）、3 綠（閃避 MISS）、4 藍（格擋）。只是演出，不影響數值
+const nums = [], NUM_MAX = 8, NUM_C = ["#FFFFFF", "#FF2A6D", "#FCEE0A", "#00FF9C", "#3D8BFF"];
+const numsOn = () => lsGet("adv_num", 1) !== 0;
+function addNum(x, y, v, k) {
+  if (!numsOn()) return;
+  if (nums.length >= NUM_MAX) { let j = 0; nums.forEach((n, i) => { if (n.t > nums[j].t) j = i; }); nums.splice(j, 1); }
+  nums.push({ x: x + Math.floor(Math.random() * 9) - 4, y, v, k, t: 0.001 });
+}
+const perHit = () => 1 / Math.max(0.3, SV.fight.tk * SV.stats.aps);
+const hitDmg = () => Math.max(1, Math.round((SV.stats.hit || SV.stats.dps || 1) / Math.max(0.4, SV.stats.aps || 1)));
+function hitEnemy(frac, crit, nk = 0) {
   const b = battle, E = en();
   b.enemyHurt = 0.2;
-  if (crit) fx.push({ k: "num", t: 0, v: "爆擊！", x: E.cx, y: E.y });
+  { let v = hitDmg() * frac / perHit(); if (crit) v *= (SV.stats.cdmg || 150) / 100; addNum(E.cx, b.boss || b.elite ? E.cy : E.cy - 6, Math.max(1, Math.round(v)), crit ? 1 : nk); }
   if (b.boss) return;   // BOSS 戰的血量照伺服器算好的結果跑
   b.hp = Math.max(0, b.hp - frac * (crit ? 1.6 : 1) / (b.inf ? SV.infHp || 2 : b.elite ? SV.eliteMobHp || 3 : 1));
   if (b.hp <= 0 && !b.dead) { b.dead = 0.8; if (Math.random() < 0.5) say(`${b.name}倒下了！`); }
@@ -612,12 +632,13 @@ function castSkill(id) {
   say(`晞亞使用了 ${SKFX[id]}！`, "#9FE8FF");
   if (id === "fw") return;
   if (id === "frz") { battle.nextEnemy += 2; return; }
-  hitEnemy(id === "ice" ? 0.5 : id === "chn" && battle.hp < 0.25 ? 1 : 0.18 / Math.max(0.3, SV.fight.tk / 4), false);
+  hitEnemy(id === "ice" ? 0.5 : id === "chn" && battle.hp < 0.25 ? 1 : 0.18 / Math.max(0.3, SV.fight.tk / 4), false, 2);
 }
 function step(dt) {
   if (!SV) return;
   const s = SV, b = battle;
   b.t += dt;
+  for (let i = nums.length - 1; i >= 0; i--) { nums[i].t += dt; if (nums[i].t > 0.8) nums.splice(i, 1); }
   if (b.boss) {   // BOSS 戰：照伺服器的結果演出
     const B = b.boss;
     if (B.done) { if (b.dead > 0) b.dead -= dt; return; }
@@ -646,8 +667,11 @@ function step(dt) {
   if (b.nextEnemy <= 0) {
     b.nextEnemy = b.boss && b.boss.rage ? 0.9 + Math.random() * 0.5 : 1.6 + Math.random();
     b.hurt = 0.25; b.hits = (b.hits || 0) + 1;
-    const loss = Math.min(0.5, (s.fight.taken / Math.max(1, s.stats.hp)) / Math.max(1, s.fight.tk / 1.6));
-    b.heroHp = Math.max(0.08, b.heroHp - Math.max(0.03, loss));
+    let loss = Math.max(0.03, Math.min(0.5, (s.fight.taken / Math.max(1, s.stats.hp)) / Math.max(1, s.fight.tk / 1.6)));
+    const r = Math.random(), nk = r < 0.15 ? 3 : r < 0.35 ? 4 : 0;   // v36 飄字：閃避（不扣血）、格擋（扣一半）、其他白字
+    if (nk === 4) loss *= 0.5;
+    if (nk !== 3) b.heroHp = Math.max(0.08, b.heroHp - loss);
+    addNum(HERO_X + 30, HERO_Y + 8, nk === 3 ? 0 : Math.max(1, Math.round(loss * Math.max(1, s.stats.hp))), nk);
     fx.push({ k: "hitme", t: 0 });
   }
   b.heroHp = Math.min(1, b.heroHp + dt * 0.03);
@@ -969,7 +993,7 @@ function enemy(kind, pal, x, y, t, big) {
   const bgi = SV && SV.stage && SV.stage.scene ? SV.stage.scene.bg : -1;
   const E = ART.enemy || {}, bigE = big && (E[kind + "_big_" + bgi] || (!E[kind + "_" + bgi] && E[kind + "_big"])), ep = bigE || E[kind + "_" + bgi] || E[kind], eim = ep && aimg(ep.src);
   const fk = big && MOB_K.includes(kind) ? kind + "_big" : kind, fit = (ART.enemyFit && ART.enemyFit[fk]) || {}, fo = xy(fit.offset);
-  LAST_E = fk;
+  LAST_E = fk; LAST_EIM = null;
   // BOSS 有圖的話站前面一點（往下 20 格），可以畫得比較大又不碰到上面的名條
   const drop = eim && BOSS_K.includes(kind) ? 20 : 0;
   R(x + 4 * sc, y + drop + (30 + bob) * sc, 24 * sc, 2 * sc, "#00000088");
@@ -988,6 +1012,7 @@ function enemy(kind, pal, x, y, t, big) {
     const mob = MOB_K.includes(kind);
     const deg = mob ? (big ? (bigE ? 0 : +RC.elite || 0) + (n2 ? +RC.loop2 || 0 : 0) : (b.rc ? +RC.loop2 || 0 : 0) + (b.inf ? +RC.infect || 0 : 0)) : 0;
     const dim = (deg % 360 && hued(ep.src, deg % 360)) || eim;
+    LAST_EIM = dim;   // v36：名牌左邊的小圖示用同一張（含換色）
     enemyFx(ep.src, dim, dx, dy, ew, eh, tier, t, fit, thm);
     g.globalAlpha = ga;
     g.restore(); return;
@@ -1076,7 +1101,6 @@ function drawFx(t) {
       for (let k = 1; k <= 8; k++) { const [x, y] = lerp(k / 8); g.lineTo(x, y + (k < 8 ? (Math.random() - 0.5) * 7 : 0)); }
       g.stroke();
     }
-    else if (e.k === "num") { if (p > 0.7) fx.splice(i, 1); }   // 字畫在大畫面上（drawNums）
     else if (e.k === "hitme") { if (p > 0.2) { fx.splice(i, 1); continue; } R(HERO_X + 16 + Math.random() * 30, HERO_Y + 14 + Math.random() * 24, 2, 2, "#FF2A6D"); }
     else if (e.k === "sk_ovl") { if (p > 0.5) { fx.splice(i, 1); continue; } let [x, y] = castPt(); const sx = (E.cx - x) / 8, sy = (E.cy - y) / 8; g.strokeStyle = "#00F0FF"; g.lineWidth = 1; g.beginPath(); g.moveTo(x, y); for (let k = 0; k < 8; k++) { x += sx; y += sy + (Math.random() - 0.5) * 8; g.lineTo(x, y); } g.stroke(); }
     else if (e.k === "sk_frz") { if (p > 0.9) { fx.splice(i, 1); continue; } for (let k = 0; k < 10; k++) R(E.cx - 18 + ((k * 13) % 36), E.cy - 20 + ((k * 7 + Math.floor(p * 30)) % 40), 3, 2, k % 2 ? "#00F0FFaa" : "#E6F9FFaa"); }
@@ -1149,13 +1173,20 @@ function bg(scene, t) {
 
 // ============ 介面：跟對話頁同一個框（上面狀態列、中間戰鬥畫面、下面對話框＋進度格）============
 let SV = null, TEST = null;
-const PAGES = ["冒險", "戰力", "載具", "黑市", "線索"];
+const PAGES = ["挑戰", "黑市", "裝備", "載具", "線索"];   // v36：跟工牌同一個順序
+const SETPG = 5;   // v36：按住 ▼ 2 秒的「設定」頁（不算在五頁裡）
+// 亮度跟對話頁同一個設定（set_bri：40 / 60 / 80 / 100%），網頁用濾鏡調暗；關螢幕＝整個畫面黑掉，按任意鍵叫醒
+const BRI = [40, 60, 80, 100];
+const briIdx = () => { const v = parseInt(localStorage.getItem("set_bri"), 10); return v >= 0 && v < BRI.length ? v : 3; };
+function applyBri() { const c = document.getElementById("scr"); if (c) c.style.filter = BRI[briIdx()] < 100 ? `brightness(${BRI[briIdx()] / 100})` : ""; }
+let scrOff = false, setPrev = 0;
+function openSettings() { if (pg !== SETPG) setPrev = pg; pg = SETPG; open = true; sel = 0; top0 = 0; gconf = null; insp = null; keyAt = performance.now(); }
 const TAG = "晞亞811";   // 名牌跟對話頁一樣
-const KIND_PAGE = { veh: 2, boost: 2, loot: 1, equip: 1, key: 4, frag: 4, tut: 4 };
+const KIND_PAGE = { veh: 3, boost: 3, loot: 2, equip: 2, key: 4, frag: 4, tut: 4 };
 const TOASTK = { veh: 1, loot: 1, boss: 1, key: 1, tut: 1, region: 1, skill: 1, lose: 1, ready: 1, gear: 1, lv: 1, shop: 1 };   // v35：這些進跑馬燈
 const KCOL = { veh: "#FCEE0A", loot: "#FF7AB6", boss: "#00F0FF", key: "#00FF9C", tut: "#00FF9C", region: "#9FE8FF", skill: "#9FE8FF", lose: "#FF2A6D", ready: "#FCEE0A", gear: "#FF7AB6", lv: "#FCEE0A", shop: "#FCEE0A" };
 const STL = { atk: "攻擊", hp: "生命", def: "防禦", ddps: "無人機", aps: "攻速", crit: "爆擊", cdmg: "爆傷", ram: "RAM", regen: "回復", drop: "掉寶", cr: "₳加成", xp: "經驗", shield: "護盾", aoe: "範圍", brk: "破甲", hack: "駭客", stun: "暈眩" };
-let pg = 0, sel = -1, top0 = 0, busy = false;
+let pg = 0, sel = -1, top0 = 0, busy = false, open = false;   // v36：open＝確定鍵打開了這一頁的選項
 let keyAt = 0, scrollAt = 0;   // v35：沒按鍵 5 秒游標收起；超過三列的頁自己捲
 const HIDE_MS = 5000, SCROLL_MS = 2500, TICK_MS = 3000, TK_Y = 59;
 let tick = { L: [], i: 0, at: 0, first: "" };   // 跑馬燈：最近三則重點通知（切成一段一段）
@@ -1211,6 +1242,9 @@ async function api(path, body) {
   try {
     const r = await fetch("/web/game/" + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
     if (r.status === 401) { location.href = "/web"; return null; }
+    // v36：伺服器換新版了（這頁是之前開著沒重新整理的舊版）：自己重新載入，畫面才會跟工牌一樣
+    const sv = r.headers.get("x-ver");
+    if (sv && sv !== "__VER__" && !battle.boss && !sessionStorage.getItem("reload_" + sv)) { sessionStorage.setItem("reload_" + sv, "1"); location.reload(); return null; }
     const j = await r.json();
     online = true;
     if (j.error) { pushToast(j.error, th.rec); return null; }
@@ -1235,9 +1269,28 @@ async function act(a, quiet) {
 }
 const eqSig = (s) => SLOTS.map((k) => (s.eq[k] ? s.eq[k].id : "")).join(",");
 function newestT(s) { return s.news.length ? s.news[0].t : s.now; }
+// 畫面下面「全部 KEY」：照關卡列出拿過的關鍵字（工牌只列這關的）；還沒到的關只給數量
+let keyLogSig = "";
+function keyLog(s) {
+  const A = s.keyAll || [], sig = A.map((k) => k.id + (k.w ? 1 : 0) + (k.qn ? 1 : 0)).join(",");
+  if (sig === keyLogSig) return;
+  keyLogSig = sig;
+  const box = $("keyList"), esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+  const G = new Map();
+  for (const k of A) { if (!G.has(k.q)) G.set(k.q, []); G.get(k.q).push(k); }
+  let h = "", later = 0;
+  for (const L of G.values()) {
+    if (!L[0].qn) { later += L.length; continue; }
+    h += `<div class="q">第 ${L[0].g} 關〈${esc(L[0].qn)}〉</div>`;
+    L.forEach((k, i) => { h += `<div class="k${k.w ? " got" : ""}">${k.w ? "KEY:" + esc(k.w) : "未知KEY:" + String(i + 1).padStart(2, "0")}</div>`; });
+  }
+  if (later) h += `<div class="q">之後的關卡：還有 ${later} 個 KEY</div>`;
+  box.innerHTML = h || "<div>還沒有 KEY</div>";
+}
 function apply(s) {
   const old = SV, oldTest = TEST && TEST.on;
   SV = s; TEST = s.test || TEST || { m: 1, on: false, dev: false, speeds: [1] };
+  keyLog(s);
   devUI();
   lastNow = s.now;
   if (!old || oldTest !== TEST.on) {
@@ -1274,54 +1327,69 @@ function apply(s) {
 
 // ---- 每一頁的內容（三行一屏，可以捲）----
 function curSkill() { const L = SV.skills.filter((k) => k.on && k.learned); return L.length ? L.sort((a, b) => b.lv - a.lv)[0] : null; }
-function rows() {
-  // v35：跟工牌同一套。下面框只放選單，能按的只有「挑戰 BOSS」「黑市」（網頁多一個「裝備」開九宮格）；沒有「離開」列。
-  //       ▲／▼ 只在能按的列之間跑（跨頁）；通知改到戰鬥畫面上面的跑馬燈。
+function rows(p = pg) {
+  // v36：跟工牌同一套。▲／▼ 先選頁名（挑戰、黑市、裝備、載具、線索）；有選項的頁（能按的列 a，或只給上下看的清單 v）
+  //       按確認打開，最後一列是「返回」，5 秒沒按鍵自己收起；沒有選項的頁（載具）選到就直接顯示。
   const s = SV, R = [];
   if (!s) return [{ t: "連線中…", c: th.dim }];
   const G = s.gacha, TO = (G.tiers || []).filter((x) => x.open).reverse();   // 最高級在前
-  const gRow = (x) => {
-    const nm = `抽 ${tierName(x.c)}₳`, armed = gconf && gconf.n === x.i && gconf.until > performance.now();
-    if (x.n < 1) return { t: `黑市 ${tierName(x.c)}₳ 不夠`, c: th.dim };
-    const fl = G.fresh && x === TO[0];   // 開了新一級還沒抽過：閃
-    return { t: armed ? `再按一次：${nm}（${x.n} 次）` : `黑市 ${nm}（${x.n} 次）`, c: armed ? th.rec : th.ink, a: () => gachaGo(x.i), hot: fl ? 1 : 0, fl };
-  };
-  if (pg === 0) {
+  if (p === 0) {
     const st = s.stage;
-    R.push({ t: s.cleared ? "已通關" : `第 ${s.g} 關・${st.scene.name}`, c: th.accent });
-    if (!s.cleared && s.ready) {
-      if (st.open) R.push({ t: `挑戰 BOSS「${st.n}」`, c: th.rec, a: bossGo, hot: 1 });   // 釘一列，跟著狀態變
-      else if (st.needAff > st.aff) R.push({ t: `好感度不足 ${st.aff}/${st.needAff}`, c: th.dim });
-      else R.push({ t: "BOSS未解鎖：去劇情解謎", c: th.rec });
+    // 只有一列 BOSS 狀態：好感度不足 → 未找到BOSS藏身處 → 挑戰 BOSS「名字」；能打時按確認直接開打（不開清單）
+    if (s.cleared) R.push({ t: "已通關", c: th.accent });
+    else if (st.open) R.push(s.ready ? { t: `挑戰 BOSS「${st.n}」`, c: th.rec, a: bossGo, hot: 1 } : { t: `BOSS「${st.n}」・推進中`, c: th.accent });
+    else if (st.needAff > st.aff) R.push({ t: `好感度不足 ${st.aff}/${st.needAff}`, c: th.dim });
+    else R.push({ t: "未找到BOSS藏身處", c: th.rec });
+    return R;
+  }
+  if (p === 1) {
+    const x = TO[0];
+    if (x) {
+      const nm = `抽 ${tierName(x.c)}₳`, armed = gconf && gconf.n === x.i && gconf.until > performance.now();
+      if (x.n < 1) R.push({ t: `黑市 ${tierName(x.c)}₳ 不夠`, c: th.dim });
+      else R.push({ t: armed ? `再按一次：${nm}（${x.n} 次）` : `黑市 ${nm}（${x.n} 次）`, c: armed ? th.rec : th.ink, a: () => gachaGo(x.i), hot: G.fresh ? 1 : 0, fl: !!G.fresh });
     }
-    if (TO[0]) R.push(gRow(TO[0]));
+    R.push({ t: `持有 ${fmt(s.cr)}₳　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
+    for (const x of TO.slice(0, G.show || 3)) R.push({ t: `${tierName(x.c)}₳ 可抽 ${x.n} 次`, c: th.dim });
     return R;
   }
-  if (pg === 1) {
-    R.push({ t: `戰力 ${fmt(s.stats.cp)}　Lv.${s.lv}　DPS ${fmt(s.stats.dps)}`, c: th.accent });
-    R.push({ t: `持有 ${fmt(s.cr)}₳`, c: th.ink });
-    R.push({ t: "裝備", a: () => { insp = { i: 0, last: performance.now() }; } });   // 網頁才有：九宮格
-    R.push({ t: "自動賣裝 SR 以下", c: th.dim });
+  if (p === 2) {
+    R.push({ t: `戰力 ${fmt(s.stats.cp)}　Lv.${s.lv}　DPS ${fmt(s.stats.dps)}`, c: th.accent, v: 1 });
+    for (const sl of SLOTS) {
+      const it = s.eq[sl];
+      R.push(it ? { t: `${SLOT[sl]}｜${RAR[it.r]}${String(it.n).includes("「") ? " " + it.n : "「" + it.n + "」"}`, c: RCOL[it.r], v: 1 } : { t: `${SLOT[sl]}｜無`, c: th.dim, v: 1 });
+    }
+    R.push({ t: "九宮格", w: 1, a: () => { insp = { i: 0, last: performance.now() }; } });   // 網頁才有：九宮格看數值
+    R.push({ t: "自動賣裝 SR 以下", c: th.dim, v: 1 });
     return R;
   }
-  if (pg === 2) {
+  if (p === 3) {
     const V = s.veh, L = V.list, vc = L[V.i], vn = L[V.i + 1];
     R.push({ t: `目前載具：${vc.m}${vc.pct ? `　+${vc.pct}%` : ""}`, c: th.accent });
     if (vn) R.push({ t: V.can ? `下一台：${vn.m}` : `下一台：第 ${vn.at} 關後`, c: V.can ? th.ink : th.dim });
     return R;
   }
-  if (pg === 3) {
-    R.push({ t: `持有 ${fmt(s.cr)}₳　保底 ${G.pity}/${G.pityMax}`, c: th.accent });
-    TO.slice(1, Math.max(1, G.badgeTiers || 1)).forEach((x) => R.push(gRow(x)));
-    for (const x of TO.slice(0, G.show || 3)) R.push({ t: `${tierName(x.c)}₳ 可抽 ${x.n} 次`, c: th.dim });
+  if (p === SETPG) {   // v36：冒險設定（按住 ▼ 2 秒），跟工牌一樣
+    const bri = briIdx(), on = (v) => (v ? "開啟" : "關閉");
+    R.push({ t: `跑馬燈：${on(tickOn())}`, c: th.ink, a: () => lsSet("adv_tick", tickOn() ? 0 : 1) });
+    R.push({ t: `傷害數字：${on(numsOn())}`, c: th.ink, a: () => { lsSet("adv_num", numsOn() ? 0 : 1); if (!numsOn()) nums.length = 0; } });
+    R.push({ t: `亮度：${BRI[bri]}%`, c: th.ink, a: () => { try { localStorage.setItem("set_bri", String((bri + 1) % BRI.length)); } catch (e) {} applyBri(); } });
+    R.push({ t: "關螢幕", c: th.ink, a: () => { closeList(); scrOff = true; } });
+    R.push({ t: "離開冒險", c: th.ink, a: () => { location.href = "/web"; } });
     return R;
   }
+  // 線索：跟工牌一樣只列這關的鑰匙、碎片、KEY；過關的 KEY 在畫面下面的「全部 KEY」查
   const st = s.stage;
-  if (st.gate) R.push({ t: `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`, c: st.open ? th.accent : th.rec });
-  for (const f of s.frags) R.push({ t: `碎片〈${f.qn}〉${f.n}/${f.need}`, c: th.ink });
-  (s.keyAll || []).forEach((k, i) => R.push({ t: k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`, c: k.w ? "#00FF9C" : th.dim }));
+  if (st.gate) {
+    R.push({ t: `鑰匙〈${st.gateName}〉${st.open ? "已解開" : "未解開"}`, c: st.open ? th.accent : th.rec, v: 1 });
+    for (const f of s.frags) if (f.q === st.gate) R.push({ t: `碎片〈${f.qn}〉${f.n}/${f.need}`, c: th.ink, v: 1 });
+    (s.keyAll || []).filter((k) => k.q === st.gate).forEach((k, i) => R.push({ t: k.w ? `KEY:${k.w}` : `未知KEY:${String(i + 1).padStart(2, "0")}`, c: k.w ? "#00FF9C" : th.dim, v: 1 }));
+  }
   return R;
 }
+const direct = (p) => { const R = rows(p).filter((r) => !r.w); return R.length === 1 && !!R[0].a; };   // 只有一列能按（挑戰 BOSS）：確認直接按
+const hasList = (p) => !direct(p) && rows(p).some((r) => r.a || r.v);   // 這頁要不要按確認打開
+const dispPage = () => (open || !hasList(pg) ? pg : 0);     // 下面框現在顯示哪一頁（選項關著時顯示戰況）
 // 跑馬燈切段：照寬度切，盡量切在標點後面，收尾標點可以超出一點（跟工牌一樣最多三段）
 function tsplit(m, w) {
   const out = [], BRK = "，、。：！ 」", CLOSE = "，、。：！」）";
@@ -1394,44 +1462,46 @@ function bossEnd() {
   pushToast(B.r.msg, B.win ? th.accent : th.rec, 4000);
   setTimeout(() => { battle.boss = null; apply(B.next); newMob(0.8); }, 1300);
 }
+function closeList() { if (pg === SETPG) pg = setPrev; open = false; sel = -1; top0 = 0; gconf = null; scrollAt = performance.now(); }
 function okPress() {
-  if (sel < 0) return;
+  if (!open) {
+    if (direct(pg)) { const r = rows().find((x) => x.a && !x.w); if (r) r.a(); return; }
+    if (!hasList(pg)) return;
+    const R = rows();
+    open = true; top0 = 0; sel = Math.max(0, R.findIndex((r) => r.a && !r.w));   // 先停在能按的那列（網頁才有的九宮格不算）
+    return;
+  }
   const R = rows(), r = R[sel];
+  if (sel >= R.length) { closeList(); return; }   // 「返回」
   if (r && r.a) r.a();
 }
-// v35：▲／▼ 只在「能按的列」之間跑，跨頁的話畫面自己跳過去（從頭到尾繞一圈）
-function pressList() {
-  const out = [], p0 = pg;
-  for (let p = 0; p < PAGES.length; p++) { pg = p; rows().forEach((r, i) => { if (r.a) out.push([p, i]); }); }
-  pg = p0;
-  return out;
-}
 function move(d) {
-  const L = pressList();
-  if (!L.length) return;
-  let k = L.findIndex(([p, i]) => p === pg && i === sel);
-  if (k >= 0) k = (k + d + L.length) % L.length;
-  else if (d > 0) { k = L.findIndex(([p]) => p >= pg); if (k < 0) k = 0; }
-  else { k = L.map(([p]) => p <= pg).lastIndexOf(true); if (k < 0) k = L.length - 1; }
-  const [p, i] = L[k];
-  if (p !== pg) { pg = p; top0 = 0; insp = null; gconf = null; markSeen(); }
-  sel = i;
+  if (open) {
+    const n = rows().length + 1;   // 加上「返回」
+    sel = ((sel < 0 ? 0 : sel) + d + n) % n;
+    gconf = null;
+    return;
+  }
+  for (let k = 1; k <= PAGES.length; k++) {   // 選頁：跳過沒有內容的頁
+    const p = (((pg + d * k) % PAGES.length) + PAGES.length) % PAGES.length;
+    if (rows(p).length) { pg = p; top0 = 0; insp = null; scrollAt = performance.now(); markSeen(); return; }
+  }
 }
 function setPage(p) {
-  pg = (p + PAGES.length) % PAGES.length; sel = -1; top0 = 0; insp = null; gconf = null; scrollAt = performance.now();
+  pg = (p + PAGES.length) % PAGES.length; insp = null; closeList();
   markSeen();
 }
 function markSeen() {
   if (!SV) return;
   const seen = lsGet("seen", {});
   seen[pg] = Math.max(seen[pg] || 0, newestT(SV));
-  if (pg === 1) seen.eq = eqSig(SV);
+  if (pg === 2) seen.eq = eqSig(SV);
   lsSet("seen", seen);
 }
 function hasNew(p) {
   if (!SV || p === pg) return false;
   const seen = lsGet("seen", {});
-  if (p === 1 && seen.eq != null && seen.eq !== eqSig(SV)) return true;
+  if (p === 2 && seen.eq != null && seen.eq !== eqSig(SV)) return true;
   return SV.news.some((n) => KIND_PAGE[n.k] === p && n.t > (seen[p] || 0));
 }
 
@@ -1494,20 +1564,43 @@ function gridHit(x, y) {
 }
 
 // ---- 畫面 ----
+// v36：名牌左邊 22×22 的敵人小圖示（跟工牌一樣：等比縮進去、置中貼底，只看圖上有東西的範圍）
+const ICB = new WeakMap();
+function iconBox(im) {
+  let b = ICB.get(im);
+  if (!b) {
+    const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+    const x = c.getContext("2d"); x.drawImage(im, 0, 0);
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+    for (let y = 0; y < c.height; y++) for (let k = 0; k < c.width; k++) if (d[(y * c.width + k) * 4 + 3] >= 128) { x0 = Math.min(x0, k); x1 = Math.max(x1, k); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    b = x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+    ICB.set(im, b);
+  }
+  return b;
+}
+function enemyIcon(x, y) {
+  const im = LAST_EIM, bb = im && iconBox(im);
+  if (!bb) return;
+  const m = Math.max(bb.w, bb.h), S = 22, k = S / m, dw = Math.max(1, Math.round(bb.w * k)), dh = Math.max(1, Math.round(bb.h * k));
+  ctx.drawImage(im, bb.x, bb.y, bb.w, bb.h, x + Math.floor((S - dw) / 2), y + S - dh, dw, dh);
+}
 function nameBox() {
   const b = battle, boss = b.boss;
   rect(6, 30, 146, 26, th.card, 0.85);
   const fc = boss ? th.rec : th.frame;
   rect(6, 30, 146, 1, fc); rect(6, 55, 146, 1, fc); rect(6, 30, 1, 26, fc); rect(151, 30, 1, 26, fc);
-  text(FONT.cubic, clip(`${boss ? "BOSS " : ""}${b.name}`, 138), 10, 32, boss ? th.rec : th.ink);
-  const hw = 136, f = Math.max(0, Math.min(1, b.hp));
-  rect(10, 49, hw, 3, "#1A2230");
-  rect(10, 49, Math.round(hw * f), 3, f < 0.25 ? th.rec : f < 0.5 ? "#FF8A3D" : th.accent);
+  enemyIcon(8, 32);
+  text(FONT.cubic, clip(`${boss ? "BOSS " : ""}${b.name}`, 114), 34, 32, boss ? th.rec : th.ink);
+  const hw = 112, f = Math.max(0, Math.min(1, b.hp));
+  rect(34, 49, hw, 3, "#1A2230");
+  rect(34, 49, Math.round(hw * f), 3, f < 0.25 ? th.rec : f < 0.5 ? "#FF8A3D" : th.accent);
 }
 // v35：跑馬燈（最近三則重點通知），跟敵人名牌同一款框，在名牌下面；每 3 秒往上滑一段
+const tickOn = () => lsGet("adv_tick", 1) !== 0;   // v36：冒險設定可以關掉跑馬燈
 function tickBox() {
   const L = tick.L;
-  if (!L.length) return;
+  if (!L.length || !tickOn()) return;
   const now = performance.now(), lh = FONT.cubic.lh, h = lh + 4;
   if (L.length > 1 && now - tick.at > TICK_MS) { tick.i = (tick.i + 1) % L.length; tick.at = now; }
   rect(6, TK_Y, 228, h, th.card, 0.85);
@@ -1519,7 +1612,12 @@ function tickBox() {
   text(FONT.cubic, cur.t, 10, TK_Y + 2 + dy, cur.c);
   ctx.restore();
 }
+const FACE_IM = new Image(); FACE_IM.src = ADV_FACE;
 function heroBox() {
+  // v36：血條左邊的晞亞小頭像（對話頁的人物圖裁頭縮小）
+  rect(106, 213, 24, 24, th.card, 0.85);
+  if (FACE_IM.complete && FACE_IM.naturalWidth) ctx.drawImage(FACE_IM, 107, 214, 22, 22);
+  rect(106, 213, 24, 1, th.frame); rect(106, 236, 24, 1, th.frame); rect(106, 213, 1, 24, th.frame); rect(129, 213, 1, 24, th.frame);
   // 等級移到下面的框，這裡只剩血條
   rect(132, 228, 102, 9, th.card, 0.85);
   rect(132, 228, 102, 1, th.frame); rect(132, 236, 102, 1, th.frame); rect(132, 228, 1, 9, th.frame); rect(233, 228, 1, 9, th.frame);
@@ -1583,11 +1681,28 @@ function devUI() {
   be.onclick = () => { EDIT = !EDIT; devUI(); };
   editUI();
 }
-function drawNums() {
-  for (const e of fx) if (e.k === "num") {
-    const y = BT + e.y * 2 - Math.round(e.t * 30);
-    text(FONT.cubic, e.v, e.x * 2 - 14 + 1, y + 1, th.bg);
-    text(FONT.cubic, e.v, e.x * 2 - 14, y, "#FCEE0A");
+const GLY = { 0: ["###", "#.#", "#.#", "#.#", "###"], 1: ["##.", ".#.", ".#.", ".#.", "###"], 2: ["###", "..#", "###", "#..", "###"], 3: ["###", "..#", "###", "..#", "###"],
+  4: ["#.#", "#.#", "###", "..#", "..#"], 5: ["###", "#..", "###", "..#", "###"], 6: ["###", "#..", "###", "#.#", "###"], 7: ["###", "..#", "..#", ".#.", ".#."],
+  8: ["###", "#.#", "###", "#.#", "###"], 9: ["###", "#.#", "###", "..#", "###"], K: ["#.#", "#.#", "##.", "#.#", "#.#"], S: [".##", "#..", ".#.", "..#", "##."],
+  I: ["###", ".#.", ".#.", ".#.", "###"], M: ["#...#", "##.##", "#.#.#", "#...#", "#...#"] };
+function numText(e) { if (e.k === 3) return "MISS"; const v = e.v; return v >= 1e7 ? Math.floor(v / 1e6) + "M" : v >= 1e4 ? Math.floor(v / 1e3) + "K" : String(v); }
+function drawNums() {   // 畫在戰鬥小畫布 g 上（跟工牌一樣，放大兩倍、加掃描線）
+  for (const e of nums) {
+    const s = numText(e), w = [...s].reduce((a, ch) => a + (GLY[ch] ? GLY[ch][0].length + 1 : 0), 0) - 1;
+    const x0 = e.x - Math.floor(w / 2), y0 = e.y - 5 - Math.round(e.t * 12), a = e.t > 0.6 ? (0.8 - e.t) / 0.2 : 1;
+    for (let pass = 0; pass < 2; pass++) {
+      let x = x0;
+      for (const ch of s) {
+        const G = GLY[ch]; if (!G) continue;
+        for (let r = 0; r < 5; r++) for (let k = 0; k < G[r].length; k++) {
+          if (G[r][k] !== "#") continue;
+          if (pass) { g.globalAlpha = a; R(x + k, y0 + r, 1, 1, NUM_C[e.k] || "#FFFFFF"); }
+          else { g.globalAlpha = a; R(x + k - 1, y0 + r, 1, 1, "#05060A"); R(x + k + 1, y0 + r, 1, 1, "#05060A"); R(x + k, y0 + r - 1, 1, 1, "#05060A"); R(x + k, y0 + r + 1, 1, 1, "#05060A"); }
+        }
+        x += G[0].length + 1;
+      }
+    }
+    g.globalAlpha = 1;
   }
 }
 function drawBox(t) {
@@ -1606,8 +1721,9 @@ function drawBox(t) {
       text(FONT.cubic, "離開", lx, y, th.sel_ink);
     } else cellLines(insp.i).forEach((s, i) => text(FONT.cubic, clip(s, LABEL_W), lx, BOX_Y + BOX_PAD + i * LINE_PX, i ? th.ink : th.accent));
   } else {
-    const R = rows();
-    if (sel >= R.length) sel = -1;
+    const R = rows(dispPage());
+    if (open) R.push({ t: "返回", c: th.accent });   // v36：最後一列「返回」
+    if (sel >= R.length) sel = R.length - 1;
     if (sel >= 0) { if (sel < top0) top0 = sel; if (sel >= top0 + ROWS) top0 = sel - ROWS + 1; }
     else if (R.length > ROWS && now - scrollAt > SCROLL_MS) { scrollAt = now; top0 = top0 + 1 > R.length - ROWS ? 0 : top0 + 1; }   // 沒選東西：超過三列的頁自己慢慢捲
     top0 = Math.max(0, Math.min(top0, R.length - ROWS));
@@ -1635,7 +1751,7 @@ function drawBox(t) {
   const nm = TAG, nw = textW(FONT.cubic, nm), lh = FONT.cubic.lh + 2;
   rect(BOX_X + 8, BOX_Y - 9, nw + 12, lh, th.accent);
   text(FONT.cubic, nm, BOX_X + 14, BOX_Y - 8, th.sel_ink);
-  const qx = BOX_X + 8 + nw + 12 + 4, pn = PAGES[pg], qw = textW(FONT.cubic, pn) + 12;
+  const qx = BOX_X + 8 + nw + 12 + 4, pn = pg === SETPG ? "設定" : PAGES[pg], qw = textW(FONT.cubic, pn) + 12;
   rect(qx, BOX_Y - 9, qw, lh, th.card);
   rect(qx, BOX_Y - 9, qw, 1, th.accent); rect(qx, BOX_Y - 10 + lh, qw, 1, th.accent); rect(qx, BOX_Y - 9, 1, lh, th.accent); rect(qx + qw - 1, BOX_Y - 9, 1, lh, th.accent);
   text(FONT.cubic, pn, qx + 6, BOX_Y - 8, th.accent);
@@ -1692,6 +1808,7 @@ function render(t) {
   ctx.setTransform(S, 0, 0, S, 0, 0);
   ctx.imageSmoothingEnabled = false;
   rect(0, 0, W, H, th.bg);
+  if (scrOff) { rect(0, 0, W, H, "#000000"); return; }   // v36：冒險設定的「關螢幕」
   if (SV) {
     bg(SV.stage.scene, t);
     g.clearRect(0, 0, 120, 112);
@@ -1699,14 +1816,14 @@ function render(t) {
     enemy(battle.boss ? battle.boss.k : battle.kind, battle.pal, E.x, E.y, t, !!(battle.boss || battle.elite));
     hero(t);
     drawFx(t);
+    drawNums();
     const sh = battle.shake > 0 ? Math.round(Math.random() * 2 - 1) * 2 : 0;
     ctx.save(); ctx.beginPath(); ctx.rect(1, BT, W - 2, BH); ctx.clip();
     ctx.drawImage(sp, 0, 0, 120, 112, sh, BT, 240, 224);
     scanlines();
-    drawNums();
     ctx.restore();
     nameBox(); tickBox(); heroBox(); iconStrip(t);
-    if (pg === 1) grid(t);
+    if (pg === 2) grid(t);
   }
   drawTopbar();
   screenFrame(TOP_H + 1, th.speak);
@@ -1715,9 +1832,9 @@ function render(t) {
 }
 
 // ---- 按鍵：▲▼ 選擇、確認執行；按住 ▼ 換頁；按住 ▲ 2 秒回到晞亞 ----
-const HOLD_DN = 700, HOLD_UP = 2000;
+const HOLD_DN = 2000, HOLD_UP = 2000;   // v36：按住 ▼ 2 秒＝冒險設定（跟工牌一樣）
 const held = {};
-function anyKeyEatsToast() { if (toast) { toastNext(performance.now()); return true; } return false; }
+function anyKeyEatsToast() { if (scrOff) { scrOff = false; return true; } if (toast) { toastNext(performance.now()); return true; } return false; }
 function press(k) {
   const now = performance.now();
   if (anyKeyEatsToast()) return;
@@ -1737,7 +1854,7 @@ function keyDown(k) {
   keyAt = performance.now();
   const h = held[k] = { t: performance.now(), fired: false };
   $(k === "up" ? "kUp" : k === "dn" ? "kDn" : "kOk").classList.add("down");
-  if (k === "dn") h.timer = setTimeout(() => { h.fired = true; if (!anyKeyEatsToast()) setPage(pg + 1); }, HOLD_DN);
+  if (k === "dn") h.timer = setTimeout(() => { h.fired = true; if (!anyKeyEatsToast()) openSettings(); }, HOLD_DN);
   if (k === "up") h.timer = setTimeout(() => { h.fired = true; if (insp) { insp = null; return; } location.href = "/web"; }, HOLD_UP);
 }
 function keyUp(k) {
@@ -1758,7 +1875,7 @@ function holdKey(id, fn) {
   el.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 holdKey("kHu", () => { if (anyKeyEatsToast()) return; if (insp) { insp = null; return; } location.href = "/web"; });
-holdKey("kHd", () => { if (!anyKeyEatsToast()) setPage(pg + 1); });
+holdKey("kHd", () => { if (!anyKeyEatsToast()) openSettings(); });
 setInterval(() => { const t = insp ? "返回" : "對話"; if ($("kHu").textContent !== t) $("kHu").textContent = t; }, 200);   // 九宮格開著時左鍵＝返回
 for (const [id, k] of [["kUp", "up"], ["kOk", "ok"], ["kDn", "dn"]]) {
   const el = $(id);
@@ -1814,18 +1931,16 @@ cv.addEventListener("pointerdown", (e) => {
     if (x >= BOX_X + 4 && x < px0) { setPage(pg + 1); return; }
     if (x >= px0 && x < px0 + PAGES.length * 7 + 2) { setPage(Math.floor((x - px0) / 7)); return; }
   }
-  if (pg === 1 && y >= BT && y < BT + BH) {
+  if (pg === 2 && y >= BT && y < BT + BH) {
     const i = gridHit(x, y);
     if (i >= 0) { insp = { i, last: performance.now() }; return; }
     if (insp) { insp = null; return; }
   }
   if (y >= BOX_Y + 4 && y < BOX_Y + BOX_H && !insp) {
-    const i = top0 + Math.floor((y - BOX_Y - BOX_PAD + 1) / LINE_PX), R = rows();
-    if (i >= 0 && i < R.length && i < top0 + ROWS) {
-      if (pg === 0 && !R[i].a) return;
-      sel = i;
-      if (R[i].a) R[i].a();
-    }
+    keyAt = performance.now();
+    if (!open) { okPress(); return; }   // v36：點下面框＝按確認（打開選項）
+    const i = top0 + Math.floor((y - BOX_Y - BOX_PAD + 1) / LINE_PX), n = rows().length;
+    if (i >= 0 && i <= n && i < top0 + ROWS) { sel = i; okPress(); }
   }
 });
 
@@ -1842,8 +1957,8 @@ function frame(ts) {
   }
   toastTick(ts);
   step(dt);
-  if (sel >= 0) { const r = rows()[sel]; if (!r || !r.a) sel = -1; }   // 那一列不能按了（打完 BOSS 之類）就收起游標
-  if (sel >= 0 && !insp && !(gconf && gconf.until > ts) && ts - keyAt > HIDE_MS) { sel = -1; scrollAt = ts; }   // 5 秒沒按鍵：游標收起
+  if (open && !rows().length) closeList();
+  if (open && !insp && !(gconf && gconf.until > ts) && ts - keyAt > HIDE_MS) closeList();   // v36：5 秒沒按鍵：選項收起
   render(t);
   requestAnimationFrame(frame);
 }

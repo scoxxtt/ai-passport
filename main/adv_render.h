@@ -28,6 +28,7 @@ typedef struct {
     char boss_k[16];
     int elite_pm, inf_pm, rage_pm;   // 千分比
     int aps100, crit, tk100, taken_pm, vehpct;
+    int hitdmg, cdmg, hpmax;          // v36 飄字傷害：一下普攻打多少、爆擊倍率%、晞亞血量上限（舊伺服器沒送 = 0）
     int nmob;
     adv_mob_t mob[8];
     int util, nsk;
@@ -43,10 +44,6 @@ typedef struct {
     int prefix;       // 0 一般、1 感染的、2 精英
 } adv_info_t;
 
-typedef struct {
-    int x, y;         // 小畫布座標
-    float t;
-} adv_num_t;
 
 bool adv_render_open(void);     // 配置畫布（約 29 KB）；失敗 → false
 void adv_render_close(void);
@@ -64,6 +61,11 @@ void adv_render_draw(void);
 const uint16_t *adv_render_px(void);
 int adv_render_shake(void);     // 顯示時整張往左右偏幾格（大畫面像素）
 void adv_render_info(adv_info_t *out);
-int adv_render_nums(adv_num_t *out, int max);
+// v36：飄字傷害數字（畫在戰鬥小畫布上，跟網頁一樣）開／關
+void adv_render_set_nums(bool on);
+// v36：現在這隻敵人的小圖示（等比縮進 s×s，透明的地方 a = 0）；沒有敵人圖 → false
+bool adv_render_enemy_icon(uint16_t *px, uint8_t *a, int s);
+// 敵人換了沒（換了數字就會變；小圖示要重做）
+uint32_t adv_render_enemy_sig(void);
 // 美術包換了（下載完）：重新找圖
 void adv_render_art_changed(void);
