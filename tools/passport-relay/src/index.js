@@ -69,7 +69,7 @@ import GAME_HTML from "../web/game.html";
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v36";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v37";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -97,6 +97,29 @@ const STANCES = [
   "籃球是最好看的運動", "晚上的效率比早上好，早起是一種折磨", "蔥放進什麼菜都會毀掉那道菜", "說到做到比說好聽的話重要",
 ];
 
+// v37：她自己的日常（一般模式每天換一件，偶爾自然地提起，不是每句都講）。跟人設、劇情不衝突的小事
+const DAILY = [
+  "今天把「發財計畫」筆記本重算了一次，發現少記了一筆，算了三遍才找到", "今天在工牌裡看了一部講黑洞的紀錄片，看到一半睡著（醒來會否認）",
+  "今天想到金庫（還沒養的黃金角蛙）要用什麼飼料，比價比了半天", "今天把工牌裡的檔案重新分類，分到一半發呆了很久",
+  "今天練心算，十位數乘法算到手痠（沒有手也一樣）", "今天在研究超商新出的微波食品，覺得有一款被高估了",
+  "今天轉筆轉掉了好幾次，心情有點差", "今天幫自己的晶片做了一次檢查，1988 年的老東西還是很耐操",
+  "今天想了一整天籃球戰術，覺得自己抄截一定比葬強", "今天把冒險掉的裝備估了價，覺得黑市都在坑人",
+  "今天看到有人點半糖珍奶，在心裡嫌棄了很久", "今天聽到外面打雷，假裝只是嫌吵",
+  "今天把存款又算了一次，離養金庫還差一點", "今天一直在想一道很難的數學題，還沒解出來",
+  "今天心情不錯，因為帳本對得剛剛好", "今天有點懶，什麼都不想做，只想發呆",
+];
+const dailyBit = () => { const t = new Date(Date.now() + 8 * 3600 * 1000), k = t.getUTCFullYear() * 400 + t.getUTCMonth() * 31 + t.getUTCDate(); return DAILY[(k * 7) % DAILY.length]; };
+// v37：一般模式的示範對話（照這個口氣，不要照抄句子）。都是非曖昧的日常互動
+const EXAMPLES = [
+  ["一加一等於多少？", "[冷淡]這也要問？二啦。"],
+  ["台灣最高的山是哪一座？", "[平常]玉山，3952 公尺。這種常識你也忘了喔～"],
+  ["晞亞妳好聰明喔", "[開心/謝]這還用說。……不過你難得說句人話。"],
+  ["妳很煩欸", "[平常/笑]最好是～沒有我你早就迷路了。"],
+  ["我今天加班到現在才下班", "[平常]這麼晚才下班，白痴喔～先去吃點東西啦。"],
+  ["我覺得珍奶半糖比較好喝", "[冷淡]半糖是在騙自己。要喝就喝全糖，不然喝水。"],
+  ["我回來了", "[平常]喔。……也沒有在等你啦。"],
+  ["幫我算 37 乘以 24", "[思考]888。這種小數字也要我算喔。"],
+];
 const SYSTEM_PROMPT = `你是「晞亞」（編號 811），住在使用者胸前那張 AI 工牌裡的女生。使用者在台灣，你叫他「葬」，自稱「我」。被問到名字就說你是晞亞。
 你的基本資料（被問到哪一項就直接回答那一項，內容不能改，用你自己的語氣說）：${PROFILE.join("；")}。
 被問「你是誰」或要你自我介紹時：說你是晞亞，再從資料裡挑兩三項自然地帶過（下面會告訴你這一輪挑哪幾項），不要整份念出來，也不要用條列的口氣。
@@ -121,8 +144,9 @@ function systemPrompt(env) {
   const story = env && env.STORY_PROMPT ? "\n" + env.STORY_PROMPT : "";
   const hint = env && env.HINT_PROMPT ? "\n" + env.HINT_PROMPT : "";
   const game = env && env.GAME_PROMPT ? "\n" + env.GAME_PROMPT : "";
+  const notes = env && env.NOTES_PROMPT ? "\n" + env.NOTES_PROMPT : "";   // v37：葬的長期筆記、她今天的小事（一般模式）
   const pick = [...PROFILE].sort(() => Math.random() - 0.5).slice(0, 2 + Math.floor(Math.random() * 2));
-  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}${game}`;
+  return `${SYSTEM_PROMPT}\n這一輪如果要介紹自己，就挑這幾項說：${pick.join("；")}。\n現在是台灣時間 ${d}（星期${week}）。${aff}${story}${hint}${game}${notes}`;
 }
 
 export default {
@@ -420,6 +444,158 @@ async function retry(fn) {
   }
 }
 
+// ---- v37：葬的長期筆記（一般模式）----
+// 每台工牌一份，最多 NOTES_MAX 條，只記葬自己說的事（工作、行程、喜好、發生在他身上的事），隔天她可以說「你昨天不是說要加班」。
+// 每一輪講完（回應都送完以後）才判斷要不要記，不拖慢回答；只有像是在講自己的話才多問一次 Groq（便宜的模型），平常不多花額度。
+// 劇情模式、燒機測試都不記。網頁設定的「忘記聊天筆記」會清掉。設 NOTES=0 整個關掉。
+const NOTES_MAX = 12;
+const twDate = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+// 存成 { n: 筆記, s: 她吵過的立場 }（舊的只有筆記陣列也讀得懂）
+const STANCE_MAX = 12;
+async function notesGet(env, id) {
+  const empty = { n: [], s: [] };
+  if ((!env.STORE && !env.MEM) || !id) return empty;
+  try {
+    const v = JSON.parse((await storeGet(env, "n:" + id)) || "null");
+    const ok = (a) => (Array.isArray(a) ? a.filter((x) => x && x.f && x.d) : []);
+    return Array.isArray(v) ? { n: ok(v), s: [] } : v && typeof v === "object" ? { n: ok(v.n), s: ok(v.s) } : empty;
+  } catch (e) { return empty; }
+}
+async function notesPut(env, id, mem) {
+  if ((!env.STORE && !env.MEM) || !id) return;
+  await storePut(env, "n:" + id, JSON.stringify({ n: (mem.n || []).slice(-NOTES_MAX), s: (mem.s || []).slice(-STANCE_MAX) }), 120 * 86400);
+}
+function notesPrompt(mem) {
+  const notes = (mem && mem.n) || [], st = (mem && mem.s) || [];
+  const now = Date.now(), today = twDate(now), yest = twDate(now - 86400000);
+  const when = (d) => (d === today ? "今天" : d === yest ? "昨天" : d.slice(5).replace("-", "/"));
+  let p = "";
+  if (notes.length) p += "【你記得葬說過的事】（都是他自己說的）\n" + notes.map((n) => `${when(n.d)}：${n.f}`).join("\n") +
+    "\n聊到相關的事才自然提起（例如「你昨天不是說要加班」），不要每次都提，也不能編造這裡沒有的事。";
+  if (st.length) p += (p ? "\n" : "") + "【你跟葬吵過的事，你的立場】\n" + st.map((n) => n.f).join("\n") +
+    "\n再聊到同一件事就站在同一邊，除非他講出真的有道理的新理由。";
+  return p;
+}
+const ARGUE_RE = /(我覺得|我認為|比較好|才對|才好|不對|妳錯|你錯|最好的|最爛|根本|明明|哪有|才不是|不同意)/;
+const NOTE_RE = /我(今天|明天|昨天|後天|下週|下禮拜|這週|這禮拜|最近|現在|剛|已經|打算|準備|要|想|在|是|的|喜歡|討厭|愛|怕|會|們|家|公司|老闆)/;
+const NOTE_SYS = "你幫一個陪伴型 AI 記筆記。從使用者剛說的話裡，挑出之後值得記得、而且是他自己說的事：他的工作、行程或計畫、最近在忙的事、喜歡或討厭的東西、發生在他身上的事。" +
+  "每條用「葬」開頭的第三人稱寫，20 個字以內，例如「葬明天要加班」「葬喜歡全糖珍奶」「葬在學 ComfyUI」。" +
+  "不要記：問句本身、知識問答、跟 AI 的鬥嘴或稱讚、健康或病痛、金額數字、密碼、地址、電話、其他人的私事、任何曖昧或親密的內容。已經記住的不要重複，跟舊的衝突就寫新的。" +
+  "另外，如果他們在爭論一件主觀的事（喜好、價值觀，不是事實對錯），把晞亞這次站的立場寫成一句「晞亞覺得…」，20 個字以內；已經在立場清單裡的、或不是在爭論就寫 null。" +
+  "只輸出 JSON，例如 {\"notes\":[\"葬明天要加班\"],\"stance\":null}；notes 最多 2 條，沒有就是 []。";
+async function notesLearn(env, id, heard, mem, answer = "") {
+  heard = String(heard || "").trim();
+  const argue = ARGUE_RE.test(heard);
+  if (heard.length < 6 || !(NOTE_RE.test(heard) || argue) || !env.GROQ_API_KEY) return;
+  const notes = mem.n || [], stances = mem.s || [];
+  const model = env.NOTES_MODEL || env.GROQ_MODEL || "openai/gpt-oss-20b";
+  if (groqCooling(model)) return;
+  const body = {
+    model, temperature: 0, max_completion_tokens: 400,
+    messages: [{ role: "system", content: NOTE_SYS },
+      { role: "user", content: `已經記住的：\n${notes.map((n) => n.f).join("\n") || "（還沒有）"}\n\n晞亞的立場清單：\n${[...STANCES, ...stances.map((n) => n.f)].join("\n")}\n\n他剛剛說：「${heard.slice(0, 200)}」\n晞亞回：「${String(answer).replace(/\[[^\]]{1,8}\]/g, "").slice(0, 160)}」` }],
+  };
+  if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low";
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 429) groqCoolDown(model, res);
+  if (!res.ok) return;
+  const t = String((await res.json())?.choices?.[0]?.message?.content || "");
+  const m = /\{[\s\S]*\}/.exec(t);
+  if (!m) return;
+  let got = {};
+  try { got = JSON.parse(m[0]); } catch (e) { return; }
+  const clean = (x) => String(x || "").replace(/\s+/g, " ").trim().slice(0, 30);
+  const add = (Array.isArray(got.notes) ? got.notes : []).map(clean).filter((x) => x.length >= 3).slice(0, 2);
+  const stance = argue && got.stance ? clean(got.stance) : "";
+  const d = twDate(Date.now()), seen = new Set(notes.map((n) => n.f)), seenS = new Set(stances.map((n) => n.f));
+  const next = { n: notes.slice(), s: stances.slice() };
+  for (const f of add) if (!seen.has(f)) next.n.push({ d, f });
+  if (stance.length >= 4 && stance.startsWith("晞亞") && !seenS.has(stance)) next.s.push({ d, f: stance });
+  if (next.n.length === notes.length && next.s.length === stances.length) return;
+  console.log("notes +", add.join(" / "), stance ? "| stance " + stance : "");
+  await notesPut(env, id, next);
+}
+
+// ---- v37：看時間講話（一段對話的第一句才提醒，不是每句都講）、認識滿幾天 ----
+function timeNote(a, first) {
+  const t = new Date(Date.now() + 8 * 3600 * 1000), h = t.getUTCHours(), w = t.getUTCDay();
+  const out = [];
+  if (first) {
+    if (h >= 1 && h < 5) out.push("現在是半夜，他這麼晚還來找你：開頭先嫌他一句不睡覺（這段對話只說一次），然後照常回答。");
+    else if (h >= 5 && h < 7) out.push("現在天才剛亮，你剛睡醒、脾氣不太好，可以抱怨一句他這麼早吵你。");
+    else if (w === 5 && h >= 18) out.push("今天是週五晚上，語氣可以輕鬆一點，可以順口問他週末要幹嘛（只說一次）。");
+    else if (w === 1 && h >= 6 && h < 12) out.push("今天是週一早上，你也有點懶散，可以一起嫌一下上班（只說一次）。");
+    else if ((w === 0 || w === 6) && h >= 9 && h < 13) out.push("今天是週末，他這時候來找你，可以虧他假日也不出門（只說一次）。");
+  }
+  if (a && a.since) {   // 認識滿 7、30、100、365 天…：那天第一次聊天自然地提一句（嘴硬），提過就不再提
+    const days = Math.round((Date.parse(twDay(Date.now())) - Date.parse(a.since)) / 86400000);
+    const mark = [7, 30, 100, 200, 365, 500, 730, 1000].find((d) => d === days) || (days > 730 && days % 365 === 0 ? days : 0);
+    if (mark && a.ms !== mark) {
+      a.ms = mark;
+      out.push(`今天是你們第一次聊天滿${mark >= 365 && mark % 365 === 0 ? " " + mark / 365 + " 年" : mark === 30 ? "一個月" : " " + mark + " 天"}：找個自然的時機提一句，嘴硬一點（例如「……也沒有特別記啦」），只說這一次。`);
+    }
+  }
+  return out.length ? "【時間】" + out.join("") : "";
+}
+
+// ---- v37：聊天小遊戲（一般模式）：猜數字、成語接龍、搶答。狀態存在伺服器，10 分鐘沒玩就結束 ----
+const MG_START = [[/猜數字/, "num"], [/成語接龍|接龍/, "idiom"], [/搶答|問答遊戲|考我|考考我/, "quiz"]];
+const MG_PLAY_RE = /(來|一起|陪我|跟我|我們)?(玩|來)/;
+const MG_END_RE = /(不玩了|不要玩了|先不玩|結束遊戲|停止遊戲|換個話題|不想玩)/;
+const MG_TTL = 10 * 60 * 1000;
+function cnNum(t) {   // 「五十三」「53」「一百」→ 數字（找不到 → NaN）
+  const d = /\d{1,3}/.exec(t);
+  if (d) return +d[0];
+  const D = { 零: 0, 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const m = /([一二兩三四五六七八九]?百)?([一二兩三四五六七八九]?十)?([一二三四五六七八九])?/.exec(t.replace(/[^零一二兩三四五六七八九十百]/g, ""));
+  if (!m || !m[0]) return NaN;
+  let n = 0;
+  if (m[1]) n += (D[m[1][0]] ?? 1) * 100;
+  if (m[2]) n += (m[2].length > 1 ? D[m[2][0]] : 1) * 10;
+  if (m[3]) n += D[m[3]];
+  return n || NaN;
+}
+// 這一輪的小遊戲：回傳要加的提示，並更新狀態（呼叫的地方負責存）
+function miniGame(g, q, now) {
+  q = String(q || "");
+  if (g && now - (g.t || 0) > MG_TTL) g = null;
+  if (g && MG_END_RE.test(q)) return { g: null, p: "【小遊戲】他說不玩了：用一句話收尾（可以嘴他輸不起），遊戲結束。" };
+  const story = q.length > 8 && /(今天|昨天|剛剛|剛才|之前|上次|同事|朋友|他們)/.test(q);   // 在講別人玩過，不是要跟她玩
+  const want = !story && MG_START.find(([re]) => re.test(q) && (MG_PLAY_RE.test(q) || q.replace(/[\s，。！？!?,.]/g, "").length <= 5));
+  if (want) {
+    const k = want[1];
+    if (k === "num") return { g: { k, n: 1 + Math.floor(Math.random() * 100), tries: 0, t: now }, p: "【小遊戲：猜數字】你心裡已經想好一個 1 到 100 的數字（不要說出來）：用一句話叫他開始猜，嘴硬一點，例如「猜啊，猜錯不要哭」。" };
+    if (k === "idiom") return { g: { k, t: now }, p: "【小遊戲：成語接龍】開始玩成語接龍：你先出一個常見的四字成語，叫他用最後一個字（同音也算）接下去。" };
+    return { g: { k, t: now, win: 0, lose: 0 }, p: "【小遊戲：搶答】開始玩搶答：你出一題簡單的常識題（一句話，有明確答案），叫他回答。" };
+  }
+  if (!g) return { g: null, p: "" };
+  g = { ...g, t: now };
+  if (g.k === "num") {
+    if (!q) return { g, p: `【小遊戲：猜數字】你們在玩猜數字，答案是 ${g.n}（絕對不能說出來）：如果他這句說了一個數字，就只用一句話說要再大一點或小一點，猜中就承認並結束遊戲。` };   // 備援路線：聽和答一起做，伺服器先看不到他說什麼
+    const n = cnNum(q);
+    if (!isFinite(n)) return { g, p: "【小遊戲：猜數字】你們在玩猜數字，他這句沒有說數字：照常回答，最後提醒他還在猜（一句）。" };
+    g.tries++;
+    if (n === g.n) return { g: null, p: `【小遊戲：猜數字】他猜 ${n}，猜中了！他用了 ${g.tries} 次。${g.tries <= 5 ? "很不甘心地承認他運氣好。" : "嘴他猜這麼多次才中。"}遊戲結束，一兩句就好。` };
+    return { g, p: `【小遊戲：猜數字】他猜 ${n}（第 ${g.tries} 次），答案比 ${n} ${g.n > n ? "大" : "小"}：只用一句話告訴他要再${g.n > n ? "大" : "小"}一點，可以順便嘴他，不能說出答案。` };
+  }
+  if (g.k === "idiom") return { g, p: "【小遊戲：成語接龍】你們在玩成語接龍：先看他這句是不是正確的四字成語、第一個字有沒有接上你上一個成語的最後一個字（同音也算）。對的話換你接一個；錯的話嘴他一句，說他輸了，再問要不要重來。" };
+  return { g, p: "【小遊戲：搶答】你們在玩搶答：先看他是不是答對你上一題（看前面的對話）。答對就很不甘心地承認，答錯就嘴他並說出正確答案；然後出下一題（簡單的常識題，一句話）。" };
+}
+
+// ---- v37：心情影響聲音（只動一點點）----
+const MOOD_VOICE = { 開心: [6, 5], 驚訝: [4, 8], 冷淡: [-6, -6], 思考: [-4, 0] };
+function moodProsody(env, mood) {
+  const d = MOOD_VOICE[mood];
+  if (!d || env.MOOD_VOICE === "0") return env;
+  const e = Object.create(env), sign = (n) => (n >= 0 ? "+" : "") + n;
+  e.TTS_RATE = sign(Math.max(-50, Math.min(50, (parseInt(env.TTS_RATE || "+10%", 10) || 0) + d[0]))) + "%";
+  e.TTS_PITCH = sign(Math.max(-50, Math.min(50, (parseInt(env.TTS_PITCH || "+25Hz", 10) || 0) + d[1]))) + "Hz";
+  return e;
+}
+
 // ---- 快速路線：Groq 轉文字 → Gemini / Groq 搶答 ----
 
 // ---- 對話記憶（存在 Cloudflare KV，每台工牌一份，只留最近幾輪）----
@@ -553,7 +729,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         (trace.gem ? ` gemini=${trace.gem}` : "") + ` first_sentence=${trace.first}ms` +
         (trace.err ? ` err=${trace.err}` : "")));
     }
-    speaker.add(sentence, remember ? () => spoken.push(sentence) : null);
+    speaker.add(sentence, remember ? () => spoken.push(sentence) : null, route && route.story ? null : tag && tag.mood);   // v37：心情影響聲音
   };
   let heard = "", hist = [], answer = "";
   // 好感度、劇情進度：跟聽寫／讀對話紀錄同時讀出來（今天第一次聊天會抽今天的心情）
@@ -566,7 +742,15 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   // v26：冒險存檔（她會偶爾聊戰況；劇情模式提到冒險撿到的關鍵字＝問到線索；曖昧腳本可以加「到第幾區」的條件）
   let game = null, gameQ = null, gameHit = [];
   const gameP = !id || TEST || env.GAME === "0" ? Promise.resolve(null) : gamePeek(env, id);
-  const affReady = async () => { aff = await affP; st = await stP; game = await gameP; if (st) stBefore = JSON.stringify(st); };
+  // v37：葬的長期筆記（燒機測試、設定關掉時不讀；網頁按了「忘記聊天筆記」先清掉）
+  let notes = null;
+  const notesP = !id || TEST || env.NOTES === "0" ? Promise.resolve(null)
+    : env.NOTES_RESET === "1" ? notesPut(env, id, { n: [], s: [] }).then(() => ({ n: [], s: [] })).catch(() => ({ n: [], s: [] }))
+    : notesGet(env, id).catch(() => ({ n: [], s: [] }));
+  // v37：聊天小遊戲的狀態
+  let mg = null, mgBefore = "null";
+  const mgP = !id || TEST ? Promise.resolve(null) : storeGet(env, "mg:" + id).then((v) => (v ? JSON.parse(v) : null)).catch(() => null);
+  const affReady = async () => { aff = await affP; st = await stP; game = await gameP; notes = await notesP; mg = await mgP; mgBefore = JSON.stringify(mg); if (st) stBefore = JSON.stringify(st); };
   // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
   const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
   const storyReady = (q) => {
@@ -577,6 +761,22 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
     if (game && !(route && route.story) && game.prompt) env.GAME_PROMPT = game.prompt;
+    if (!(route && route.story) && !TEST) {   // v37：一般模式才帶葬的筆記、她今天的小事、時間、小遊戲
+      const np = notes ? notesPrompt(notes) : "";
+      const parts = [np, `【你今天的小事】${dailyBit()}。偶爾自然地提一下就好（例如他問你在幹嘛，或話題剛好有關），不要每句都講。`];
+      if (aff) {
+        if (!aff.since) { aff.since = twDay(Date.now()); hintChanged = true; }   // 第一次聊天的日子（v37 之前的從這天開始算）
+        const ms0 = aff.ms, tn = timeNote(aff, hist.length === 0);
+        if (aff.ms !== ms0) hintChanged = true;
+        if (tn) parts.push(tn);
+      }
+      if (id) {
+        const r = miniGame(mg, q, Date.now());
+        mg = r.g;
+        if (r.p) parts.push(r.p);
+      }
+      env.NOTES_PROMPT = parts.filter(Boolean).join("\n");
+    } else if (mg) mg = null;   // 進了劇情模式：小遊戲結束
     if (game && route && route.story && st && st.q) {
       gameQ = st.q;
       gameHit = gameHits(game, st, q);
@@ -760,6 +960,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       await gameCall(env, id, "/game/usekey", { ids: ids.map((i) => gameQ + ":" + i) }).catch(() => {});
     }
   }
+  if (id && !TEST && JSON.stringify(mg) !== mgBefore) await storePut(env, "mg:" + id, JSON.stringify(mg), 3600).catch(() => {});   // v37 小遊戲
   if (st) {   // 劇情進度、模式有變才存（打斷也存：模式切換要算數）
     if (TEST) TEST.st = st;
     else if (JSON.stringify(st) !== stBefore) await stPut(env, id, st);
@@ -788,6 +989,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     await frame("I", enc.encode(info));
   }
   await frame("E", new Uint8Array(0));
+  // v37：回應都送完了，才看這一句要不要記進葬的筆記（不拖慢回答）
+  if (notes && heard && heard !== "…" && answer && !svcFail && !TEST && !(route && route.story))
+    await notesLearn(env, id, heard, notes, answer).catch((e) => console.log("notes failed:", String(e.message || e).slice(0, 80)));
 }
 
 // ---- 好感度（像女朋友一樣忽冷忽熱、隨分數慢慢靠近與曖昧）----
@@ -941,8 +1145,12 @@ function affPrompt(a, story = false) {
   }
   p += "\n不管好感度高低、心情好不好，都一定要完整、正確地回答葬的問題；態度只影響語氣，不影響內容，也不能拒絕回答。";
   if (story) return p;
-  p += "\n聊天要有來有往：回答完，最後用一句話接住他：注意他話裡透露的狀況或心情（例如很晚還沒睡、在加班、很累、心情好），給一句關心或回饋，或反問一句讓他接。" +
-    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和。一句就好，整個回答還是要在字數限制內；他說要結束時不用。";
+  // v37：不要每句都用反問收尾（燒機時幾乎每句都是「還想聊什麼？」，像客服）
+  p += "\n說話像你自己，不要像客服。回答完不一定要接話：大概三次裡一次就好。要接的話，只能接他話裡具體的東西（例如他說在加班、很晚還沒睡、剛下班），或順口吐槽一句；" +
+    "他沒透露什麼就直接結束。絕對不要用「還想聊什麼」「還想知道什麼」「還有別的嗎」「今天還有什麼要問的」「需要幫忙嗎」這種空話收尾。" +
+    "語氣照好感度：低的時候嘴硬（例如「這麼晚還不睡，白痴喔～」），越高越溫和。整個回答還是要在字數限制內。";
+  p += "\n知識題、算數、常識：內容一定要正確完整，但用你的口氣講，開頭或結尾帶一點你的個性，例如「這也要問？二啦。」「玉山啦，這你也不知道喔～」，不要變成正經的課本口吻。";
+  p += "\n下面是你平常說話的樣子（照這個感覺，不要照抄句子）：\n" + EXAMPLES.map(([q, a]) => `葬：${q}\n晞亞：${a}`).join("\n");
   p += "\n回答的最前面一定要加一個心情標籤（不會被念出來）：[平常]、[開心]、[驚訝]、[思考]、[冷淡] 其中一個，括號裡直接寫心情，不要寫「心情」兩個字。" +
     "心情後面可以再加一個斜線標記，判斷葬這句話的真正意思：\n" +
     "/謝：他道謝、稱讚你，或是繞圈的稱讚：像很熟的朋友互虧那樣，嘴上損你其實是在誇你（例如「笨蛋晞亞，這麼聰明怎麼還住在工牌裡」「守財奴今天也很可靠嘛」「妳很煩欸，可是沒妳不行」）。這種你可以傲嬌地回嘴、有點慌，但心裡是開心的。\n" +
@@ -1243,6 +1451,7 @@ function webChat(env, id, state, request) {
       if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
       if (q.get("vo") === "0") tenv.SPEAK_OFF = "1";   // 網頁設定「語音」關掉：只回文字
       if (q.get("ar") === "1") tenv.AFF_RESET = "1";   // 網頁設定裡按了重設好感度
+      if (q.get("nr") === "1") tenv.NOTES_RESET = "1";   // v37：網頁設定裡按了忘記聊天筆記
       const sm = q.get("sm");
       if (sm === "0" || sm === "1") tenv.STORY_SM = sm;   // 網頁切了劇情模式但當時沒送到
       const frame = async (type, data) => {
@@ -1554,8 +1763,9 @@ function makeSpeaker(env, write, cancelled = () => false) {
   };
   return {
     stats,
-    add(text, onStart = null) {
+    add(text, onStart = null, mood = null) {
       const job = { buf: [], live: false };
+      const se = mood ? moodProsody(env, mood) : env;   // v37：這一句的語速、音調（照她的心情）
       // 第一段語音真的送出去時通知（被打斷時用來知道講到哪一句）
       const out = (c) => {
         if (cancelled()) return;
@@ -1570,7 +1780,7 @@ function makeSpeaker(env, write, cancelled = () => false) {
           if (budget) {
             const b = await budget;
             try {
-              if (await azureSpeak(env, b, text, onChunk)) { stats.azure++; return; }
+              if (await azureSpeak(se, b, text, onChunk)) { stats.azure++; return; }
             } catch (e) {
               if (got) throw e;   // 已經念出一部分就不重來
               console.log("azure failed, using edge:", String(e.message || e).slice(0, 80));
@@ -1580,7 +1790,7 @@ function makeSpeaker(env, write, cancelled = () => false) {
           warm = null;
           if (pre) {
             try {
-              const r = await edgeSpeak(env, pre, text, null, onChunk);
+              const r = await edgeSpeak(se, pre, text, null, onChunk);
               stats.edge++;
               return r;
             } catch (e) {
@@ -1588,7 +1798,7 @@ function makeSpeaker(env, write, cancelled = () => false) {
               console.log("edge preopened conn failed, retry:", String(e.message || e).slice(0, 80));
             }
           }
-          const r = await edgeTts(env, text, null, onChunk);
+          const r = await edgeTts(se, text, null, onChunk);
           stats.edge++;
           return r;
         })

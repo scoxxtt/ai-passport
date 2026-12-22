@@ -54,6 +54,7 @@ for (const d of DEFS) {
 const setSave = (k) => localStorage.setItem("set_" + k, String(set[k]));
 let volume = Math.min(100, Math.max(10, parseInt(localStorage.getItem("vol") || "70", 10) || 70));
 let affRst = localStorage.getItem("aff_rst") === "1";   // 設定裡按了重設，下一句話告訴伺服器
+let notesRst = localStorage.getItem("notes_rst") === "1";   // v37：設定裡按了忘記聊天筆記，下一句話告訴伺服器
 let smPending = localStorage.getItem("sm_p") === "1";
 
 // ---- 素材 ----
@@ -527,6 +528,7 @@ let menu = null;   // { sel, confirm: 0/1/2, page: "menu"|"msg"|"prog", msg, msg
 function menuRows() {
   const rows = DEFS.map((d) => ({ name: d.name, value: d.labels[set[d.k]], k: d.k }));
   rows.push({ name: "重設好感度", value: "", act: "aff" });
+  rows.push({ name: "忘記聊天筆記", value: "", act: "notes" });   // v37：晞亞記得的葬的事（工牌也是同一份）
   rows.push({ name: "劇情進度", value: "", act: "prog" });
   rows.push({ name: "電量", value: battery && battery.soc >= 0 ? battery.soc + "%" : "--", act: "info" });
   rows.push({ name: "離開", value: "", act: "exit" });
@@ -705,6 +707,7 @@ function opts() {
   q.set("vo", set.speak === 0 ? "1" : "0");
   q.set("v", VOICES[set.voice]); q.set("p", PITCHES[set.pitch]); q.set("r", RATES[set.speed]);
   if (affRst) q.set("ar", "1");
+  if (notesRst) q.set("nr", "1");
   if (smPending) q.set("sm", String(set.story));
   return q.toString();
 }
@@ -746,6 +749,7 @@ async function ask(body, typed) {
     if (!r.ok) throw new Error("伺服器回應 " + r.status);
     online = true;
     if (affRst) { affRst = false; localStorage.removeItem("aff_rst"); }
+    if (notesRst) { notesRst = false; localStorage.removeItem("notes_rst"); }
     if (smPending) { smPending = false; localStorage.removeItem("sm_p"); }
     if (!typed) setState(ST.THINK, "思考中…");
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -1009,6 +1013,12 @@ function menuMsg(msg, ms, then) {
 function menuKey(k) {
   if (menu.page === "prog") { menu.page = "menu"; return; }
   if (menu.page === "msg") {
+    if (menu.confirm === 3 && k === "ok") {   // v37：忘記聊天筆記（確認一次）
+      menu.confirm = 0;
+      notesRst = true; localStorage.setItem("notes_rst", "1");
+      menuMsg("下一句話送出時\n晞亞會忘掉記下的事", 1800);
+      return;
+    }
     if (menu.confirm === 1 && k === "ok") { menu.confirm = 2; menuMsg("真的要重設嗎？\n會回到陌生 20 分，無法復原\n\n再按確認鍵重設\n按其他鍵取消"); return; }
     if (menu.confirm === 2 && k === "ok") {
       menu.confirm = 0;
@@ -1039,6 +1049,7 @@ function menuActivate(row) {
     }
     return;
   }
+  if (row.act === "notes") { menu.confirm = 3; menuMsg("要讓晞亞忘掉\n她記下的你的事嗎？\n\n按確認鍵忘掉\n按其他鍵取消"); return; }
   if (row.act === "aff") { menu.confirm = 1; menuMsg("確定要重設好感度嗎？\n\n按確認鍵繼續\n按其他鍵取消"); return; }
   if (row.act === "prog") { menu.page = "prog"; loadState(); return; }
   if (row.act === "exit") closeMenu();

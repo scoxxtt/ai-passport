@@ -1031,7 +1031,18 @@ export function gamePrompt(s, ctx, now) {
   const recent = s.news.filter((x) => x.t > now - 12 * HOUR && ["boss", "loot", "key", "veh", "skill"].includes(x.k)).slice(-3).map((x) => x.m);
   if (recent.length) p += "最近：" + recent.join("；") + "。";
   p += "霓港的錢叫 Acronym幣（符號 ₳），講錢的時候用這個名字。";
-  p += "大約每五次回答才提一次冒險，用一句話吐槽或嘴硬地關心戰況，不要每次都講，也不要打斷他正在問的事。";
+  // v37：最近的大事件 → 給她一個反應方向（只挑最新的一件，6 小時內）
+  const REACT = {
+    boss: "剛打贏 BOSS：可以順口邀功，像「我打的喔，你只是在旁邊按按鈕」",
+    loot: "剛掉了高稀有度裝備：可以嫌他運氣好、說是你打得好才掉",
+    veh: "剛換了新載具：可以炫耀一下新車，或嫌他現在才換",
+    lose: "剛挑戰 BOSS 輸了：可以嘴硬說只是失手，或怪他裝備太爛",
+  };
+  const big = s.news.filter((x) => x.t > now - 6 * HOUR && REACT[x.k]).slice(-1)[0];
+  if (big) p += "【冒險反應】" + REACT[big.k] + "。";
+  else if ((s.bl | 0) >= 2 || s.blocked === "weak") p += "【冒險反應】你們卡關一陣子了：可以嗆他一句裝備太爛、要他去黑市抽。";
+  else if (s.blocked === "slow") p += "【冒險反應】這關推得很慢：可以抱怨一句好無聊。";
+  p += "大約每四、五次回答才提一次冒險，用一句話邀功、吐槽或嘴硬地關心戰況，接在回答後面，不要每次都講，也不要打斷他正在問的事。";
   return p;
 }
 // 劇情模式：他說的話裡有沒有提到手上的關鍵字（只算這一題的）
