@@ -60,16 +60,18 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { choiceById, choiceMatch, choicePick, CHOICE_TTL, CHOICE_ASK_RE } from "./choices.js";   // v38：選項對話
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
 import { WEB_HTML, WEB_APP } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 import { gameRoom, gameKeys, gameBadge } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
 const GDEV = new Map();   // v28：每台工牌上次看到的開發者模式（記憶體快取，有變才寫進儲存）
 import GAME_HTML from "../web/game.html";
+import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/make_chart_page.mjs 產生）
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v37";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v38";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -519,6 +521,59 @@ async function notesLearn(env, id, heard, mem, answer = "") {
   await notesPut(env, id, next);
 }
 
+// ---- v38：命盤（在網頁 /web/chart 排好存進來，這裡只讀）----
+const CHART_MAX = 120 * 1024;
+const ASTRO_RE = new RegExp("星座|星盤|命盤|紫微|斗數|命宮|身宮|運勢|運氣|流年|流月|流日|大限|四化|化忌|化祿|化權|化科|我的上升|水逆|算命|占星|本命(盤|宮)|" +
+  "(今天|今日|明天|這個月|這禮拜|這週|今年|明年).{0,4}(順不順|衰不衰|會不會順)");
+async function chartGet(env, id) {
+  try {
+    const c = JSON.parse((await storeGet(env, "chart:" + id)) || "null");
+    return c && c.v === 1 && c.days ? c : null;
+  } catch (e) { return null; }
+}
+// 存進來之前檢查格式，回傳錯誤代碼（0 = 可以存）
+function chartBad(text) {
+  if (new TextEncoder().encode(text).length > CHART_MAX) return 413;
+  try {
+    const c = JSON.parse(text), obj = (o) => !!o && typeof o === "object" && !Array.isArray(o);
+    return obj(c) && c.v === 1 && typeof c.natal === "string" && obj(c.birth) && obj(c.days) ? 0 : 400;
+  } catch (e) { return 400; }
+}
+// 這一輪要給她的命盤內容。q 是空的＝備援路線（還不知道他問什麼）；prev＝他上一句（「那明天呢」接得上）；quiet＝這一輪不要主動提
+function chartPrompt(chart, q, aff, prev = "", quiet = false) {
+  q = String(q || "");
+  const today = twDay(Date.now());
+  const ask = ASTRO_RE.test(q) || (/^(那|所以|還有)?(明天|後天|今天|今年|明年|這個月|下個月)(的)?(呢|怎樣|怎麼樣|如何)?[？?。]*$/.test(q) && ASTRO_RE.test(prev));
+  if (!chart) {
+    return ask ? "【命盤】葬還沒給你他的出生資料。如果他是問他自己的星座、命盤或運勢：叫他去網頁的命盤頁（/web/chart）填出生資料，你才看得到；不准自己編他的運勢。問的是別人或一般的星座知識就照常回答。" : "";
+  }
+  const at = (n) => chart.days[twDay(Date.now() + n * 86400000)], d = at(0);
+  const flow = (o, m, y) => [o && y && chart.years && chart.years[o.y], o && m && chart.months && chart.months[o.m]].filter(Boolean).join("\n");
+  if (ask || !q) {
+    const p = [q ? "【葬的命盤】他在問命盤或運勢，照下面的資料回答，不用上網查：" : "【葬的命盤】他這句如果是在問自己的命盤或運勢，才用下面的資料回答；不是就當作沒看到：", chart.natal];
+    if (chart.decadal) p.push(chart.decadal);
+    const f = flow(d, true, true);
+    if (f) p.push("今年和這個月：" + f);
+    p.push(d ? `今天：${d.t}` : "今天的運勢資料沒有了：叫他打開網頁的命盤頁（/web/chart）更新一下，不要自己編今天的運勢。");
+    if (/明天/.test(q) && at(1)) p.push(`明天：${at(1).t}`);
+    if (/後天/.test(q) && at(2)) p.push(`後天：${at(2).t}`);
+    if (d && /(下個月|明年)/.test(q)) {
+      const [Y, M] = today.split("-").map(Number), near = (iso) => chart.days[iso];
+      const nm = /下個月/.test(q) && near(`${M === 12 ? Y + 1 : Y}-${String((M % 12) + 1).padStart(2, "0")}-15`);
+      if (nm) p.push("下個月：" + flow(nm, true, false));
+      if (/明年/.test(q)) { const ys = Object.keys(chart.years || {}), k = ys[ys.indexOf(d.y) + 1]; if (k) p.push("明年：" + chart.years[k]); }
+    }
+    p.push("規則：問星座、上升、命宮這種資料就直接說答案；問運勢就挑一兩個重點，用你的口氣講成白話，不要唸一串術語。盤上沒有的星、宮位不能編。這是好玩的，不要講得像鐵口直斷。不給健康、醫療、投資、賭博的建議。");
+    if (q && aff && d) aff.fz = today;   // 今天已經聊過運勢：不用再主動提
+    return p.join("\n");
+  }
+  if (aff && d && !quiet && aff.fz !== today) {   // 今天第一次聊天：順口一句
+    aff.fz = today;
+    return `【今天順口提一句】葬今天的運勢：${d.t}\n先把他的問題回答完，最後用半句白話順口提一個今天運勢的重點（例如「對了，你今天講話小心一點」），不要唸術語、不要嚇他，也不要給健康、投資、賭博的建議。只說這一次。`;
+  }
+  return "";
+}
+
 // ---- v37：看時間講話（一段對話的第一句才提醒，不是每句都講）、認識滿幾天 ----
 function timeNote(a, first) {
   const t = new Date(Date.now() + 8 * 3600 * 1000), h = t.getUTCHours(), w = t.getUTCDay();
@@ -749,12 +804,51 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     : notesGet(env, id).catch(() => ({ n: [], s: [] }));
   // v37：聊天小遊戲的狀態
   let mg = null, mgBefore = "null";
+  // v38：命盤（燒機測試不讀；環境變數 CHART=0 整個關掉）
+  let chart = null;
+  const chartOn = !!id && !TEST && env.CHART !== "0";
+  const chartP = chartOn ? chartGet(env, id) : Promise.resolve(null);
   const mgP = !id || TEST ? Promise.resolve(null) : storeGet(env, "mg:" + id).then((v) => (v ? JSON.parse(v) : null)).catch(() => null);
-  const affReady = async () => { aff = await affP; st = await stP; game = await gameP; notes = await notesP; mg = await mgP; mgBefore = JSON.stringify(mg); if (st) stBefore = JSON.stringify(st); };
+  const affReady = async () => { aff = await affP; st = await stP; game = await gameP; notes = await notesP; mg = await mgP; chart = await chartP; mgBefore = JSON.stringify(mg); if (st) stBefore = JSON.stringify(st); };
   // 知道問了什麼之後：決定這一輪是一般模式還是劇情模式，把語氣、劇情寫進系統提示
   const sm = env.STORY_SM === "1" ? 1 : env.STORY_SM === "0" ? 0 : undefined;
+  let choice = null;   // v38 選項對話：{ ev, i } 他選了第 i 個；{ ev } 他說要玩，出一題
+  const choiceOn = () => aff && !TEST && env.CHOICE !== "0" && !(st && st.mode) && sm !== 1;
+  const heardNote = () => (choice && choice.i != null ? `（你剛剛問我：${choice.ev.line}）我選：${choice.ev.opts[choice.i].t}` : heard);
+  const choiceTurn = async () => {   // 不用問 AI：直接說寫好的回應，回傳要記進對話的文字
+    if (choice.i == null) return choiceOffer(choice.ev);
+    const o = choice.ev.opts[choice.i];
+    const add = affBonus(aff, o.n);
+    console.log("choice", choice.ev.id, choice.i + 1, "+" + add);
+    for (const x of sentences(o.r)) await say(x);
+    return o.r.replace(/^\[[^\]]*\]/, "");
+  };
+  const choiceOffer = async (ev) => {
+    for (const x of sentences(ev.line)) await say(x);
+    aff.cq = { id: ev.id, t: Date.now() };
+    hintChanged = true;
+    await frame("T", enc.encode("\n" + ev.opts.map((o, i) => `${i + 1} ${o.t}`).join("\n") + (env.WEB_CHAT ? "" : "\n（說第幾個）")));
+    if (env.WEB_CHAT) await frame("C", enc.encode(JSON.stringify(ev.opts.map((o) => o.t))));
+    return ev.line;
+  };
+  const choiceAuto = async () => {   // 一天一次：聊到第三句以後，回答完順便丟一題
+    const today = twDay(Date.now());
+    if (choice || !choiceOn() || mg || svcFail || !answer || cancelled() || (aff.chats | 0) < 3 || aff.cday === today) return;
+    aff.cday = today;
+    hintChanged = true;
+    await frame("T", enc.encode("\n"));
+    await choiceOffer(choicePick(aff.score, aff.cu || (aff.cu = [])));
+  };
+  const choiceFind = (q) => {
+    const cq = aff.cq, ev = cq && Date.now() - cq.t < CHOICE_TTL ? choiceById(cq.id) : null;
+    if (cq && q) { aff.cq = null; hintChanged = true; }   // 沒有選就算了，照常聊天
+    const i = ev ? choiceMatch(ev, q) : -1;
+    if (i >= 0) return { ev, i };
+    return CHOICE_ASK_RE.test(q) && String(q).length <= 14 ? { ev: choicePick(aff.score, aff.cu || (aff.cu = [])) } : null;
+  };
   const storyReady = (q) => {
     env = Object.create(env);
+    if (choiceOn() && (choice = choiceFind(q))) { mg = null; return; }
     if (st) {
       route = storyRoute(st, q, aff ? aff.score : 0, sm, game && game.want);
       env.STORY_PROMPT = route.prompt;
@@ -774,6 +868,11 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         const r = miniGame(mg, q, Date.now());
         mg = r.g;
         if (r.p) parts.push(r.p);
+      }
+      if (chartOn) {
+        const fz0 = aff && aff.fz, prev = hist.length ? String(hist[hist.length - 1].u || "") : "";
+        parts.push(chartPrompt(chart, q, aff, prev, !!mg));
+        if (aff && aff.fz !== fz0) hintChanged = true;
       }
       env.NOTES_PROMPT = parts.filter(Boolean).join("\n");
     } else if (mg) mg = null;   // 進了劇情模式：小遊戲結束
@@ -875,7 +974,8 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       try {
         if (text) {   // 網頁打字：不用聽，直接回答
           heard = text;
-          await geminiRun(env, answerBody(heard, hist, env),
+          if (choice) answer = await choiceTurn();
+          else await geminiRun(env, answerBody(heard, hist, env),
             () => { answer = ""; return sentenceFeeder((x) => { answer += x; return say(x); }, started); }, trace, started);
         } else {
           await geminiRun(env, listenAnswerBody(wavBytes, hist, env), () => { answer = ""; heard = ""; return makeSink(); }, trace, started);
@@ -891,7 +991,8 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         await say("沒聽清楚，可以再說一次嗎？", false);
       } else {
         if (!answer.trim()) await say("嗯，我想不到要說什麼。", false);
-        if (answer && !cancelled() && !heardBad && heard !== "…") await saveHistory(env, hid, hist, heard, answer);   // v36：切壞的不存，免得把下一題帶歪
+        if (answer && !cancelled() && !heardBad && heard !== "…") await saveHistory(env, hid, hist, heardNote(), answer);   // v36：切壞的不存，免得把下一題帶歪
+        if (!heardBad && heard !== "…") await choiceAuto();
       }
     } else {
     [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, hid), affReady()]);
@@ -911,9 +1012,9 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         // 先把聽到的問題顯示在螢幕上（不念出來，免得拖慢），聽錯了一眼就看得出來（網頁打字的就不用）
         if (!text) await frame("T", enc.encode("你問：" + heard.slice(0, 60) + "\n"));
         try {
-          answer = await groqStream(env, heard, hist, say, trace);
+          answer = choice ? await choiceTurn() : await groqStream(env, heard, hist, say, trace);
         } catch (e) {
-          if (cancelled()) throw e;
+          if (cancelled() || choice) throw e;
           console.log("groq stream failed:", String(e.message || e).slice(0, 120));
           if (said === 0) {
             trace.chat = "gemini";
@@ -933,7 +1034,8 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         if (filler) clearTimeout(filler);
       }
       console.log("answer ok", Date.now() - t0, "ms");
-      if (answer && !cancelled()) await saveHistory(env, hid, hist, heard, answer);
+      if (answer && !cancelled()) await saveHistory(env, hid, hist, heardNote(), answer);
+      await choiceAuto();
     }
     }
   } catch (e) {
@@ -956,7 +1058,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       const have = new Set(st.clues[gameQ] || []);
       for (const i of ids) have.add(i);
       st.clues[gameQ] = [...have].sort((a, b) => a - b);
-      st.miss = 0;
+      st.miss = 0; st.hl = 0;
       await gameCall(env, id, "/game/usekey", { ids: ids.map((i) => gameQ + ":" + i) }).catch(() => {});
     }
   }
@@ -1115,7 +1217,7 @@ async function affLoad(env, id) {
     a.cold = (roll === "floor" || roll === "bigdrop") && afterIdle > a.floor;
     a.idle = d - 1;
     a.sulked = false;
-    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0; a.hgain = 0;
+    a.gain = 0; a.chats = 0; a.thanks = 0; a.fun = 0; a.agree = 0; a.hgain = 0; a.chp = 0;
     a.score += 3; a.gain = 3;   // 今天第一次來聊天
     affFix(a);
     a.day = today;
@@ -1243,6 +1345,21 @@ function affApply(a, att) {
   return a.score - before;
 }
 
+// v38：選項對話加的分數。一天最多 6 分，也算在一天的總上限裡；80 分以上一樣減半
+const AFF_CHOICE = 6;
+function affBonus(a, n) {
+  const high = a.score >= 80;
+  let add = Math.min(n, AFF_CHOICE - (a.chp | 0));
+  if (high) add = Math.min(Math.floor(add / 2), 6 - (a.hgain | 0));
+  add = Math.max(0, Math.min(add, AFF_DAY - (a.gain | 0)));
+  a.chp = (a.chp | 0) + add;
+  if (high) a.hgain = (a.hgain | 0) + add;
+  a.gain = (a.gain | 0) + add;
+  a.score += add;
+  affFix(a);
+  return add;
+}
+
 function moodCode(tag, a) {
   const m = tag ? tag.mood : "";
   if (m === "開心") return a.score >= 75 ? "wink" : "happy";
@@ -1353,6 +1470,9 @@ async function handleWeb(request, env, url) {
   if (request.method === "GET" && url.pathname === "/web/game/art.json") {
     return new Response(JSON.stringify(GAME_ART || {}), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-cache" } });
   }
+  if (request.method === "GET" && (url.pathname === "/web/chart" || url.pathname === "/web/chart/")) {   // v38 命盤頁：頁面本身沒有資料，資料要登入
+    return new Response(CHART_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
+  }
   if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
   if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);
   if (request.method === "POST" && url.pathname === "/web/login") {
@@ -1362,6 +1482,17 @@ async function handleWeb(request, env, url) {
     return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
+  if (url.pathname === "/web/chart/data") {   // v38 命盤：跟聊天同一個房間，她聊天時直接讀得到
+    if (!["GET", "PUT", "DELETE"].includes(request.method)) return json({ error: "method" }, 405);
+    let body;
+    if (request.method === "PUT") {
+      if (+(request.headers.get("content-length") || 0) > CHART_MAX) return json({ error: "too big" }, 413);
+      body = await request.text();
+      const bad = chartBad(body);
+      if (bad) return json({ error: bad === 413 ? "too big" : "bad chart" }, bad);
+    }
+    return talkRoom(env, id).fetch(new Request(`https://room/chart?id=${encodeURIComponent(id)}`, { method: request.method, body }));
+  }
   if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
   if (url.pathname === "/web/game/state" && request.method === "GET") {   // v36：附上版本，開著的舊網頁看到就自己重新載入
     const r = await gameCall(env, id, "/game/state");
@@ -1448,6 +1579,7 @@ function webChat(env, id, state, request) {
       }
       const tenv = voiceFrom(env, { v: q.get("v"), p: q.get("p"), r: q.get("r") });
       tenv.STORE = state.storage;
+      tenv.WEB_CHAT = "1";   // v38：網頁可以顯示選項按鈕
       if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
       if (q.get("vo") === "0") tenv.SPEAK_OFF = "1";   // 網頁設定「語音」關掉：只回文字
       if (q.get("ar") === "1") tenv.AFF_RESET = "1";   // 網頁設定裡按了重設好感度
@@ -1458,6 +1590,7 @@ function webChat(env, id, state, request) {
         if (type === "T") return line({ t: "T", s: dec.decode(data) });
         if (type === "A") return line({ t: "A", b: Buffer.from(data).toString("base64") });
         if (type === "E") return line({ t: "E" });
+        if (type === "C") return line({ t: "C", o: JSON.parse(dec.decode(data)) });   // v38 選項按鈕
         const m = dec.decode(data);
         if (m.startsWith("M:")) return line({ t: "M", m: m.slice(2) });
       };
@@ -1539,6 +1672,12 @@ export class TalkRoom {
       const k = url.pathname.slice(1);
       if (request.method === "PUT") { await this.state.storage.put(k, await request.json()); return new Response("ok\n"); }
       return new Response(JSON.stringify((await this.state.storage.get(k)) || null), { headers: { "content-type": "application/json" } });
+    }
+    if (url.pathname === "/chart") {   // v38 命盤
+      const k = "chart:" + (url.searchParams.get("id") || "").toLowerCase();
+      if (request.method === "PUT") { await this.state.storage.put(k, await request.text()); return json({ ok: true }); }
+      if (request.method === "DELETE") { await this.state.storage.delete(k); return json({ ok: true }); }
+      return new Response((await this.state.storage.get(k)) || "null", { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
     }
     if (url.pathname.startsWith("/game/")) return gameRoom(this.state.storage, url.pathname, request);   // v26 冒險存檔
     if (url.pathname === "/stest") return storyTestSet(this.state, (url.searchParams.get("id") || "").toLowerCase(), url.searchParams.get("on") === "1");

@@ -41,6 +41,7 @@ export function stFix(s) {
     clues: s.clues && typeof s.clues === "object" ? s.clues : {},
     ask: typeof s.ask === "string" ? s.ask.slice(0, 120) : null,
     miss: Math.max(0, Math.min(99, s.miss | 0)),
+    hl: Math.max(0, Math.min(3, s.hl | 0)),   // v38：這一個線索已經給到第幾級提示
   };
 }
 
@@ -148,7 +149,7 @@ export function storyRoute(s, heard, score, sm, want = null) {
     s.ask = null;
   }
   if (s.mode === 1 && !s.q) { s.q = pickQuest(s, score); s.fresh = !!s.q; }   // 上一題剛解開：換下一題
-  if (s.fresh) s.miss = 0;   // 新的一題：重新算沒問到線索的次數
+  if (s.fresh) { s.miss = 0; s.hl = 0; }   // 新的一題：重新算沒問到線索的次數
   if (s.mode !== 1) return { story: false, prompt: normalPrompt() + (note ? "\n" + note : ""), search: true };
   if (!s.q) {
     s.mode = 0;
@@ -164,6 +165,18 @@ function normalPrompt() {
     "絕對不要主動講你的身世或過去發生的事；被追問就嘴硬帶過。";
 }
 
+// v38 卡關提示：連續 5 題沒有新線索就給一次，一次比一次明白（方向 → 關鍵字 → 接近答案），都對準同一個還沒找到的線索
+const HINT_EVERY = 5;
+const HINT_LV = ["",
+  "第一級「方向」：只說可以往哪一類的事去問（人物、時間、地點、原因…），不要說出線索裡的字",
+  "第二級「關鍵字」：給他一個跟這個線索有關的關鍵字，叫他拿去問，不要說這個字代表什麼",
+  "第三級「接近答案」：把這個線索講到只差一步，留最後一點讓他自己問出來"];
+const hintDue = (s, tentative) => !tentative && !s.fresh && (s.miss | 0) >= HINT_EVERY - 1;
+function hintTarget(s, q) {
+  const have = new Set(s.clues[q.id] || []);
+  const i = q.clues.findIndex((_, k) => !have.has(k));
+  return i < 0 ? "湯底最核心的那件事" : `第 ${i + 1} 個線索`;
+}
 function storyPrompt(s, tentative, note) {
   const q = questById(s.q);
   const got = (s.clues[q.id] || []).map((i) => i + 1);
@@ -186,7 +199,8 @@ function storyPrompt(s, tentative, note) {
     "只有葬說「結束」才會結束謎題，你自己不能結束。\n" +
     "注意：問題裡出現天氣、時間、地點、家人等字眼，如果問的是謎題故事裡發生的事（例如「那天」「當時」「停電的時候」「你小時候」「你爸爸／媽媽」），那就是在問謎題，一律照是非題回答；跟湯底沒關係就標 [不重要]，不要標 [離開]。\n";
   if (s.fresh) p += "這是這一題的開頭，葬還沒聽過湯面：標籤用 [提示]，用白話把湯面完整說出來（發生了什麼怪事），最後一句清楚說出要他猜什麼，再提醒他用是非題問你。如果他的話本身就是一個是非題，說完湯面再順便回答。\n";
-  else if ((s.miss | 0) >= 4 && !tentative) p += `葬已經連續 ${s.miss} 次沒問到新的線索：照規則回答完這一問之後，再主動給一個小提示，用一句白話告訴他可以往哪一類的事去問（指向一個他還沒找到的線索），但不能直接說出線索。\n`;
+  else if (hintDue(s, tentative)) p += `葬卡關了，已經連續 ${s.miss} 題沒問到新的線索。先照規則回答這一問，標籤照這一問的答案放；如果這一問還是沒問出新線索，後面再主動給一句提示，對準${hintTarget(s, q)}。${HINT_LV[Math.min(3, (s.hl | 0) + 1)]}。不能說出湯底。\n`;
+  else if (s.hl && !tentative) p += `如果他要提示，就再講一次${hintTarget(s, q)}的提示，${HINT_LV[s.hl]}。不能說出湯底。\n`;
   if (tentative) {
     p += "注意：葬剛剛提到你或你的事，但不一定是想玩謎題。如果他明顯在問一般的事（例如只是叫你的名字再問天氣、時事、要你幫忙），標籤用 [離開] 照常回答；" +
       "如果他問的是你的家人、你的過去，或這一題故事裡的人和事，就不是一般問題，照上面的規則回答；" +
@@ -215,6 +229,7 @@ export function storyApply(s, tag, heard, tentative = false) {
   const q = questById(s.q);
   if (tag.verdict === "離開") { if (tentative) s.mode = 0; return null; }
   if (tag.verdict === "確認") { if (tentative) { s.mode = 0; s.ask = String(heard || "").slice(0, 120); } return "think"; }
+  const due = hintDue(s, tentative);   // 這一輪的提示詞有沒有叫她給提示（要在改 fresh 之前看）
   s.fresh = false;
   let hit = false;
   if (q && tag.clues.length) {
@@ -224,9 +239,13 @@ export function storyApply(s, tag, heard, tentative = false) {
     s.clues[q.id] = [...have].sort((a, b) => a - b);
     hit = have.size > n0;
   }
-  // 連續沒問到新線索的次數：太多次就讓她主動給個方向（說了提示就歸零）
-  if (hit || tag.verdict === "提示" || tag.verdict === "猜中") s.miss = 0;
-  else if (tag.verdict === "是" || tag.verdict === "不是" || tag.verdict === "不重要") s.miss = (s.miss | 0) + 1;
+  // 連續沒問到新線索的次數：滿 5 題給一次提示、重新算，下次提示升一級；找到新線索就從第一級重來。
+  // 重講題目、要提示（[提示]）不算一題，也不歸零
+  if (hit || tag.verdict === "猜中") { s.miss = 0; s.hl = 0; }
+  else if (tag.verdict === "是" || tag.verdict === "不是" || tag.verdict === "不重要") {
+    if (due) { s.miss = 0; s.hl = Math.min(3, (s.hl | 0) + 1); }
+    else s.miss = (s.miss | 0) + 1;
+  }
   if (tag.verdict === "猜中" && q) {
     if (!s.solved.includes(q.id)) s.solved.push(q.id);
     s.clues[q.id] = q.clues.map((_, i) => i);

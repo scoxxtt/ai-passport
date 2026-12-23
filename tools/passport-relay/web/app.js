@@ -718,8 +718,19 @@ function interrupt() {
   if (turn.player) turn.player.stop();
   turn = null;
 }
+// v38：選項對話的按鈕，按下去等於把那句打字送出
+function showOpts(list) {
+  $("opts").replaceChildren(...(list || []).map((s) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = s;
+    b.onclick = () => { b.blur(); ask(null, s); };
+    return b;
+  }));
+}
 async function ask(body, typed) {
   interrupt();
+  showOpts([]);
   audioInit();
   const t = { ctrl: new AbortController(), text: typed ? "你問：" + typed + "\n" : "", ended: false, audioDone: false, dead: false, spoke: false };
   turn = t;
@@ -778,6 +789,8 @@ async function ask(body, typed) {
           if (mi >= 0) mood = mi;
           if (f.length >= 3) { affScore = +f[1]; affFloor = +f[2]; }
           if (f.length >= 4) setStory(f[3] === "1", false);
+        } else if (m.t === "C") {
+          if (Array.isArray(m.o)) showOpts(m.o);
         } else if (m.t === "A") {
           if (t.player) t.player.push(Uint8Array.from(atob(m.b), (c) => c.charCodeAt(0)));
         }

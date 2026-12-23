@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<!-- 由 tools/make_chart_page.mjs 從 chart.src.html 和 chartcalc.js 產生，請勿手改 -->
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05060A">
+<title>晞亞｜命盤</title>
+<style>
+:root{--bg:#05060A;--card:#0E1018;--line:#1f2a38;--ink:#E6F9FF;--dim:#7F98A6;--y:#FCEE0A;--c:#00F0FF;--p:#FF2A6D}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif}
+main{max-width:1040px;margin:0 auto;padding:14px 12px calc(28px + env(safe-area-inset-bottom))}
+header{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+h1{font-size:19px;margin:0;color:var(--bg);background:var(--y);padding:2px 14px;clip-path:polygon(0 0,100% 0,calc(100% - 9px) 100%,0 100%)}
+a{color:var(--c)}header a{margin-left:auto;text-decoration:none;font-size:14px}
+h2{font-size:15px;margin:0 0 8px;color:var(--c)}
+.box{background:var(--card);border:1px solid var(--line);padding:14px;margin-bottom:14px}
+.two{display:grid;gap:14px}.two>.box{margin:0;min-width:0}.two{margin-bottom:14px}
+@media(min-width:860px){.two{grid-template-columns:1fr 1fr}}
+[hidden]{display:none!important}
+form{display:grid;gap:14px;max-width:460px}
+label.f{display:grid;gap:4px}label.k{display:flex;gap:8px;align-items:center}
+.f>span{color:var(--dim);font-size:13px}
+input:not([type=checkbox]),select{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--c);padding:10px;font:16px inherit;font-family:inherit;border-radius:0;color-scheme:dark}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--y)}
+input:disabled{opacity:.4}
+.ll{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+small{color:var(--dim);line-height:1.5}
+button{background:var(--card);color:var(--c);border:1px solid var(--c);padding:9px 16px;font:15px inherit;font-family:inherit;cursor:pointer}
+button.go{background:var(--y);border-color:var(--y);color:var(--bg);font-weight:700}
+button.del{color:var(--p);border-color:var(--p)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--y);outline-offset:2px}
+.acts{display:flex;flex-wrap:wrap;gap:10px}
+#msg{min-height:1.6em;margin-bottom:8px}#msg.err{color:var(--p)}
+#wheel svg{display:block;width:100%;max-width:460px;margin:0 auto}
+#wheel text{font-family:inherit;text-anchor:middle;dominant-baseline:central}
+.zw{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px}
+.pl{border:1px solid var(--line);min-height:104px;padding:4px 5px;display:flex;flex-direction:column;font-size:12px;line-height:1.35;background:var(--bg)}
+.pl.ming{border-color:var(--p);box-shadow:inset 0 0 0 1px var(--p)}
+.pl .maj{color:var(--y);font-size:13px}.pl .min{color:var(--dim)}
+.pl i{font-style:normal;color:var(--p);font-size:11px}
+.pl .ft{margin-top:auto;display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 4px;color:var(--dim);font-size:11px}
+.pl .ft b{color:var(--ink);font-size:12px}
+.tags{display:flex;gap:2px;min-height:15px}.tags u{text-decoration:none;font-size:10px;line-height:15px;padding:0 3px;color:var(--bg)}
+.mid{grid-column:2/4;grid-row:2/4;padding:8px;font-size:13px;line-height:1.6;align-self:center;text-align:center;overflow-wrap:anywhere}
+.mid em{font-style:normal;color:var(--dim);font-size:12px;display:block}
+dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}
+.scroll{overflow-x:auto}
+</style></head><body><main>
+<header><h1>命盤</h1><a href="/web">← 回去找晞亞</a></header>
+<div id="msg" role="status">讀取中…</div>
+<section class="box" id="login" hidden>要先登入才看得到命盤。<a href="/web">先到 /web 登入</a>，登入後再回來這頁。</section>
+
+<section class="box" id="edit" hidden><h2>出生資料</h2><form id="form">
+  <label class="f"><span>出生日期（國曆）</span><input type="date" id="date" min="1900-01-01" max="2100-12-31" required></label>
+  <label class="f"><span>出生時間</span><input type="time" id="time"></label>
+  <label class="k"><input type="checkbox" id="unk">不知道出生時間</label>
+  <small id="unkNote" hidden>不知道時間就沒有上升星座、宮位和紫微斗數，只排行星。</small>
+  <label class="f" id="ddRow"><span>23 點以後出生，日子怎麼算</span><select id="dd"><option value="forward">23 點就換到隔天（預設）</option><option value="current">過了半夜 12 點才換天</option></select></label>
+  <label class="f"><span>性別（紫微排大限要用）</span><select id="gender"><option>男</option><option>女</option></select></label>
+  <label class="f"><span>出生地</span><select id="place"></select></label>
+  <div class="ll" id="ll" hidden><label class="f"><span>緯度（北緯為正）</span><input id="lat" inputmode="decimal" placeholder="25.04"></label><label class="f"><span>經度（東經為正）</span><input id="lon" inputmode="decimal" placeholder="121.56"></label></div>
+  <small id="llNote" hidden>時間一律當成台灣時間（UTC+8）。</small>
+  <label class="k"><input type="checkbox" id="dst">出生時有夏令時間</label>
+  <small>台灣大約在 1945–1961、1974–1975、1979 年的夏天實施過夏令時間，不是這些年就不用勾。</small>
+  <label class="f"><span>紫微的換年方式</span><select id="yd"><option value="normal">農曆正月初一（預設）</option><option value="exact">立春</option></select></label>
+  <small>一、二月出生的人，選不同的換年方式，生肖和整張紫微盤都可能不一樣。</small>
+  <div class="acts"><button class="go" id="calc">排盤</button><button type="button" id="cancel" hidden>取消</button></div>
+</form></section>
+
+<div id="view" hidden>
+  <div class="two"><section class="box"><h2>西洋星盤</h2><div id="wheel"></div></section>
+  <section class="box"><h2>紫微十二宮</h2><div id="zw"></div></section></div>
+  <section class="box"><dl id="txt"></dl><small id="till"></small></section>
+  <div class="acts"><button id="bEdit">修改出生資料</button><button id="bRe">重新排盤</button><button id="bDel" class="del">刪除我的命盤</button></div>
+</div>
+</main>
+<script>
+// chartcalc.js：v38 命盤計算（西洋星盤＋紫微斗數＋往後的運勢）。瀏覽器和 Node 都能跑。
+// 瀏覽器：self.ChartCalc.computeChart(iztro, Astronomy, birth, {today, days})；Node：require 進來測試。
+// birth = { date:"YYYY-MM-DD", time:"HH:MM" 或 ""（不知道）, gender:"男"/"女", place, lat, lon, dst,
+//           yd:"normal"（農曆正月初一換年）/"exact"（立春換年）, dd:"forward"（23 點起算隔天）/"current"（算當天） }
+(function (root, make) {
+  if (typeof module === "object" && module.exports) module.exports = make();
+  else root.ChartCalc = make();
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  const SIGNS = ["牡羊", "金牛", "雙子", "巨蟹", "獅子", "處女", "天秤", "天蠍", "射手", "摩羯", "水瓶", "雙魚"];
+  const BODIES = [["日", "太陽", "Sun"], ["月", "月亮", "Moon"], ["水", "水星", "Mercury"], ["金", "金星", "Venus"], ["火", "火星", "Mars"],
+    ["木", "木星", "Jupiter"], ["土", "土星", "Saturn"], ["天", "天王星", "Uranus"], ["海", "海王星", "Neptune"], ["冥", "冥王星", "Pluto"]];
+  const ASPECTS = [[0, "合"], [60, "六合"], [90, "四分"], [120, "三分"], [180, "對分"]];
+  const MUT = ["祿", "權", "科", "忌"];
+  const D2R = Math.PI / 180, DAY = 86400000;
+  const norm = (x) => ((x % 360) + 360) % 360;
+  const gap = (a, b) => { const d = Math.abs(norm(a - b)); return d > 180 ? 360 - d : d; };
+  const signOf = (lon) => Math.floor(norm(lon) / 30);
+  const r2 = (x) => Math.round(x * 100) / 100;
+  const pos = (lon) => `${SIGNS[signOf(lon)]}${Math.floor(norm(lon) % 30)}°`;
+  const addDays = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * DAY).toISOString().slice(0, 10);
+
+  function lonOf(A, body, t) {   // 地心視黃經（當日真黃道）
+    if (body === "Moon") return norm(A.EclipticGeoMoon(t).lon);
+    if (body === "Sun") return norm(A.SunPosition(t).elon);
+    const v = A.GeoVector(body, t, true);
+    if (!A.Rotation_EQJ_ECT) return norm(A.Ecliptic(v).elon);
+    const e = A.RotateVector(A.Rotation_EQJ_ECT(t), v);
+    return norm(Math.atan2(e.y, e.x) / D2R);
+  }
+  const allLon = (A, t) => BODIES.map((b) => lonOf(A, b[2], t));
+  const isRetro = (now, next) => norm(next - now) > 180;
+
+  function aspectOf(a, b, orb) {
+    const g = gap(a, b);
+    for (const [deg, name] of ASPECTS) if (Math.abs(g - deg) <= orb) return { name, deg, off: Math.abs(g - deg) };
+    return null;
+  }
+
+  function western(A, birth) {
+    const known = !!birth.time;
+    const utc = Date.parse(`${birth.date}T${birth.time || "12:00"}:00Z`) - (birth.dst ? 9 : 8) * 3600000;
+    const t = A.MakeTime(new Date(utc)), t2 = A.MakeTime(new Date(utc + DAY));
+    const L = allLon(A, t), N = allLon(A, t2);
+    let asc = null, mc = null;
+    if (known) {
+      const ramc = norm(A.SiderealTime(t) * 15 + birth.lon) * D2R, eps = A.e_tilt(t).tobl * D2R, phi = birth.lat * D2R;
+      asc = norm(Math.atan2(Math.cos(ramc), -(Math.sin(ramc) * Math.cos(eps) + Math.tan(phi) * Math.sin(eps))) / D2R);
+      mc = norm(Math.atan2(Math.sin(ramc), Math.cos(ramc) * Math.cos(eps)) / D2R);
+    }
+    const s0 = known ? signOf(asc) : -1;
+    const planets = BODIES.map((b, i) => ({ k: b[0], n: b[1], lon: r2(L[i]), retro: i > 1 && isRetro(L[i], N[i]), house: known ? ((signOf(L[i]) - s0 + 12) % 12) + 1 : null }));
+    const aspects = [];
+    for (let i = 0; i < 10; i++) for (let j = i + 1; j < 10; j++) {
+      const a = aspectOf(L[i], L[j], i < 2 ? 8 : 6);
+      if (a) aspects.push({ a: i, b: j, t: a.name, off: r2(a.off) });
+    }
+    // 不知道出生時間：月亮一天走約 13 度，那天如果換過星座就標出來
+    const start = utc - 12 * 3600000;
+    const moonUnsure = !known && signOf(lonOf(A, "Moon", A.MakeTime(new Date(start)))) !== signOf(lonOf(A, "Moon", A.MakeTime(new Date(start + DAY))));
+    return { asc: known ? r2(asc) : null, mc: known ? r2(mc) : null, planets, aspects, moonUnsure };
+  }
+
+  const branchIndex = (h) => (h === 0 ? 0 : h >= 23 ? 12 : Math.floor((h + 1) / 2));
+  function clock(birth) {   // 夏令時間先減一小時，跨日就退一天
+    const [h, m] = birth.time.split(":").map(Number);
+    let mins = h * 60 + m - (birth.dst ? 60 : 0), date = birth.date;
+    if (mins < 0) { mins += 1440; date = addDays(date, -1); }
+    return { date, hour: Math.floor(mins / 60) };
+  }
+
+  const stars = (p) => p.majorStars.map((s) => s.name).join("、");
+  const palaceSay = (n) => (/宮$/.test(n) ? n : n + "宮");
+  function ziwei(iztro, birth) {
+    const c = clock(birth), yd = birth.yd === "exact" ? "exact" : "normal";
+    // 換年方式會改變年干，四化、五行局都跟著變：運勢的流年用同一種分法
+    iztro.astro.config({ yearDivide: yd, horoscopeDivide: yd, dayDivide: birth.dd === "current" ? "current" : "forward" });
+    const a = iztro.astro.bySolar(c.date, branchIndex(c.hour), birth.gender, true, "zh-TW");
+    const star = (s) => [s.name, s.brightness || "", s.mutagen || ""];
+    const zw = {
+      yd, gz: a.chineseDate, lunar: a.lunarDate, zodiac: a.zodiac, ju: a.fiveElementsClass, soul: a.soul, body: a.body, time: a.time,
+      pal: a.palaces.map((p) => ({ n: p.name, hs: p.heavenlyStem, eb: p.earthlyBranch, maj: p.majorStars.map(star), min: p.minorStars.map(star),
+        rng: p.decadal.range, soul: p.name === "命宮", body: !!p.isBodyPalace })),
+    };
+    return { a, zw };
+  }
+
+  // 一段運勢：命宮落在本命哪一宮、四化各在哪一宮
+  function periodText(a, label, x) {
+    const p = a.palaces[x.index];
+    const where = (name) => { const q = a.palaces.find((o) => [...o.majorStars, ...o.minorStars].some((s) => s.name === name)); return q ? palaceSay(q.name) : ""; };
+    const m = x.mutagen.map((s, i) => { const w = where(s); return w ? `${s}化${MUT[i]}在${w}` : ""; }).filter(Boolean);
+    return `${label}${x.heavenlyStem}${x.earthlyBranch}，命宮走到本命${palaceSay(p.name)}（${stars(p) || "沒有主星"}）；${m.join("、")}。`;
+  }
+
+  function natalText(west, zw, a) {
+    const P = west.planets, out = [];
+    out.push("西洋星盤：" + P.map((p, i) => `${p.n}${pos(p.lon)}${p.house ? `第${p.house}宮` : ""}${p.retro ? "逆行" : ""}${i === 1 && west.moonUnsure ? "（那天月亮換過星座，不確定）" : ""}`).join("、") + "。");
+    out.push(west.asc != null ? `上升${pos(west.asc)}、天頂${pos(west.mc)}。` : "不知道出生時間，所以沒有上升星座、宮位，也沒有排紫微。");
+    const asp = west.aspects.filter((x) => x.a < 5).sort((x, y) => x.off - y.off).slice(0, 6);
+    if (asp.length) out.push("主要相位：" + asp.map((x) => `${P[x.a].n}${x.t}${P[x.b].n}`).join("、") + "。");
+    if (zw) {
+      const all = a.palaces, body = all.find((p) => p.isBodyPalace), soul = all.find((p) => p.name === "命宮");
+      const bright = (p) => p.majorStars.map((s) => s.name + (s.mutagen ? "化" + s.mutagen : "")).concat(p.minorStars.filter((s) => s.mutagen).map((s) => s.name + "化" + s.mutagen)).join("、") || "沒有主星";
+      out.push(`紫微斗數（${zw.yd === "exact" ? "立春" : "農曆年"}換年）：${zw.gz.split(" ")[0]}年、屬${zw.zodiac}、${zw.ju}，命宮在${soul.earthlyBranch}、身宮在${palaceSay(body.name)}。`);
+      out.push("十二宮主星：" + all.map((p) => `${palaceSay(p.name)}${bright(p)}`).join("；") + "。");
+    }
+    return out.join("\n");
+  }
+
+  function computeChart(iztro, A, birth, opt) {
+    opt = opt || {};
+    if (!birth || !/^\d{4}-\d{2}-\d{2}$/.test(birth.date || "") || isNaN(Date.parse(birth.date + "T00:00:00Z")) || addDays(birth.date, 0) !== birth.date) throw new Error("出生日期不對");
+    if (birth.time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(birth.time)) throw new Error("出生時間不對");
+    if (!isFinite(birth.lat) || !isFinite(birth.lon) || Math.abs(birth.lat) > 66 || Math.abs(birth.lon) > 180) throw new Error("經緯度不對");
+    const today = opt.today || new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10), days = opt.days || 120;
+    const west = western(A, birth);
+    let a = null, zw = null;
+    if (birth.time) ({ a, zw } = ziwei(iztro, birth));
+    const out = { v: 1, made: today, birth, west, zw, natal: natalText(west, zw, a), decadal: "", days: {}, months: {}, years: {} };
+
+    const fill = (date) => {   // 紫微：流年、流月的文字（同一段只寫一次），回傳這天的資料
+      const h = a.horoscope(date, 6);   // 6 = 午時（台灣中午）
+      const y = h.yearly.heavenlyStem + h.yearly.earthlyBranch, m = y + h.monthly.heavenlyStem + h.monthly.earthlyBranch;
+      if (!out.years[y]) out.years[y] = periodText(a, "流年", h.yearly);
+      if (!out.months[m]) out.months[m] = periodText(a, "流月", h.monthly);
+      return { h, y, m };
+    };
+    const S0 = west.asc != null ? signOf(west.asc) : -1;
+    const targets = [0, 1, 2, 3, 4].map((i) => [BODIES[i][1], west.planets[i].lon]);
+    if (west.asc != null) targets.push(["上升", west.asc]);
+    const ORB = [2, 3, 2, 2, 2, 1.5, 1.5];
+    let L = null;
+    const noon = (date) => A.MakeTime(new Date(Date.parse(date + "T04:00:00Z")));
+    for (let i = 0; i < days; i++) {
+      const date = addDays(today, i);
+      const now = L || allLon(A, noon(date)), next = allLon(A, noon(addDays(date, 1)));
+      L = next;
+      const hit = [];
+      for (let k = 0; k < 7; k++) for (const [n, lon] of targets) {
+        const x = aspectOf(now[k], lon, ORB[k]);
+        if (x) hit.push([x.off / ORB[k], `行運${BODIES[k][1]}${x.name}本命${n}`]);
+      }
+      hit.sort((p, q) => p[0] - q[0]);
+      const retro = BODIES.map((b, k) => (k > 1 && isRetro(now[k], next[k]) ? b[1] : "")).filter(Boolean);
+      const ms = signOf(now[1]);
+      let t = "", rec = { t: "", y: null, m: null, ix: null };
+      if (a) {
+        const f = fill(date), h = f.h;
+        rec = { t: "", y: f.y, m: f.m, ix: [h.decadal.index, h.yearly.index, h.monthly.index, h.daily.index] };
+        t = periodText(a, "流日", h.daily);
+        if (i === 0 && h.decadal.index >= 0) {
+          const r = a.palaces[h.decadal.index].decadal.range;
+          out.decadal = periodText(a, `大限（虛歲${r[0]}～${r[1]}）`, h.decadal);
+        }
+      }
+      t += `月亮在${SIGNS[ms]}${S0 >= 0 ? `（你的第${((ms - S0 + 12) % 12) + 1}宮）` : ""}`;
+      if (hit.length) t += "；" + hit.slice(0, 3).map((x) => x[1]).join("、");
+      if (retro.length) t += "；逆行中：" + retro.join("、");
+      rec.t = t + "。";
+      out.days[date] = rec;
+    }
+    if (a) {   // 補齊後面 12 個月（每月 15 號）、3 年（每年 7/1）
+      const Y = +today.slice(0, 4), M = +today.slice(5, 7);
+      for (let i = 1; i <= 12; i++) { const k = M - 1 + i; fill(`${Y + Math.floor(k / 12)}-${String((k % 12) + 1).padStart(2, "0")}-15`); }
+      for (let i = 1; i <= 3; i++) fill(`${Y + i}-07-01`);
+    }
+    return out;
+  }
+  return { computeChart, SIGNS, BODIES, addDays };
+});
+</script>
+<script>
+(() => {
+"use strict";
+const $ = (id) => document.getElementById(id);
+const LIBS = [["iztro", "https://cdn.jsdelivr.net/npm/iztro@2.7.1/dist/iztro.min.js", "sha256-s2ccad2c06tEZg9FvglsCWCE+WJGOUaOuK1E1hNq0P0="],
+  ["Astronomy", "https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js", "sha256-9BE5qHlB6gF6uQK5VMk4n6J+pyCD1/q0lxdW13adFOY="]];
+const PLACES = [["台北市",25.04,121.56],["新北市",25.01,121.46],["基隆市",25.13,121.74],["桃園市",24.99,121.30],["新竹市",24.80,120.97],["新竹縣",24.84,121.00],["苗栗縣",24.56,120.82],["台中市",24.15,120.67],["彰化縣",24.08,120.54],["南投縣",23.91,120.69],["雲林縣",23.71,120.54],["嘉義市",23.48,120.45],["嘉義縣",23.46,120.29],["台南市",22.99,120.20],["高雄市",22.63,120.30],["屏東縣",22.67,120.49],["宜蘭縣",24.76,121.75],["花蓮縣",23.98,121.60],["台東縣",22.76,121.14],["澎湖縣",23.57,119.58],["金門縣",24.43,118.32],["連江縣",26.16,119.95]];
+const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+let chart = null, busy = false;
+
+$("place").innerHTML = PLACES.map((p) => `<option>${p[0]}</option>`).join("") + "<option>其他</option>";
+const msg = (t, err) => { $("msg").textContent = t || ""; $("msg").className = err ? "err" : ""; };
+const show = (id) => { for (const k of ["login", "edit", "view"]) $(k).hidden = k !== id; };
+function sync() {
+  const unk = $("unk").checked, h = +($("time").value || "12").slice(0, 2);
+  $("time").disabled = unk; $("time").required = !unk; $("unkNote").hidden = !unk;
+  $("ddRow").hidden = unk || !(h === 23 || (h === 0 && $("dst").checked));
+  const other = $("place").value === "其他"; $("ll").hidden = $("llNote").hidden = !other;
+}
+for (const k of ["unk", "time", "dst", "place"]) $(k).addEventListener("input", sync);
+
+async function api(method, body) {
+  const r = await fetch("/web/chart/data", { method, credentials: "same-origin", headers: body ? { "content-type": "application/json" } : {}, body });
+  if (r.status === 401) { msg(""); show("login"); throw Object.assign(new Error("login"), { login: true }); }
+  if (!r.ok) throw new Error(r.status === 413 ? "資料太大，存不進去" : `伺服器回應 ${r.status}`);
+  return r.json();
+}
+const load = ([name, src, integrity]) => window[name] ? Promise.resolve() : new Promise((ok, bad) => {
+  const s = document.createElement("script");
+  Object.assign(s, { src, integrity, crossOrigin: "anonymous" });
+  s.onload = () => (window[name] ? ok() : bad(new Error("排盤工具載入不完整")));
+  s.onerror = () => { s.remove(); bad(new Error("排盤工具下載失敗，檢查網路後再按一次")); };
+  document.head.append(s);
+});
+async function compute(birth, note) {   // 排盤＋存到伺服器
+  if (busy) return false;
+  busy = true; $("calc").disabled = $("bRe").disabled = $("bEdit").disabled = $("bDel").disabled = true; msg(note || "排盤中…");
+  try {
+    await Promise.all(LIBS.map(load));
+    await new Promise((r) => setTimeout(r, 30));   // 先讓「排盤中」畫出來
+    const c = ChartCalc.computeChart(window.iztro, window.Astronomy, birth, { today: today(), days: 120 });
+    await api("PUT", JSON.stringify(c));
+    chart = c; render(); msg("排好了，已經存起來。晞亞現在看得到你的命盤。");
+    return true;
+  } catch (e) { if (!e.login) msg("沒有排成：" + e.message, true); return false; }
+  finally { busy = false; $("calc").disabled = $("bRe").disabled = $("bEdit").disabled = $("bDel").disabled = false; }
+}
+$("form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const pl = PLACES.find((p) => p[0] === $("place").value), num = (id) => ($(id).value.trim() === "" ? NaN : +$(id).value);
+  const lat = pl ? pl[1] : num("lat"), lon = pl ? pl[2] : num("lon");
+  if (!(Math.abs(lat) <= 66) || !(Math.abs(lon) <= 180)) return msg("緯度要在 -66 到 66、經度在 -180 到 180 之間", true);
+  compute({ date: $("date").value, time: $("unk").checked ? "" : $("time").value, gender: $("gender").value, place: $("place").value, lat, lon, dst: $("dst").checked, yd: $("yd").value, dd: $("dd").value });
+});
+function openForm() {
+  const b = chart && chart.birth;
+  if (b) {
+    for (const k of ["date", "time", "gender", "place", "yd", "dd"]) $(k).value = b[k] || (k === "yd" ? "normal" : k === "dd" ? "forward" : "");
+    $("lat").value = b.lat; $("lon").value = b.lon; $("dst").checked = !!b.dst; $("unk").checked = !b.time;
+  }
+  $("cancel").hidden = !chart; sync(); show("edit");
+}
+$("bEdit").onclick = () => { msg(""); openForm(); };
+$("cancel").onclick = () => { msg(""); show("view"); };
+$("bRe").onclick = () => compute(chart.birth);
+$("bDel").onclick = async () => {
+  if (!confirm("確定刪除你的命盤？出生資料和運勢會一起刪掉，不能復原。")) return;
+  try { await api("DELETE"); chart = null; $("form").reset(); openForm(); msg("已經刪除。"); } catch (e) { if (!e.login) msg("沒有刪成：" + e.message, true); }
+};
+
+function wheel(w) {
+  const C = 200, ref = w.asc == null ? 0 : w.asc, S = ChartCalc.SIGNS;
+  const at = (lon, r) => { const a = (180 + lon - ref) * Math.PI / 180; return [(C + r * Math.cos(a)).toFixed(1), (C - r * Math.sin(a)).toFixed(1)]; };
+  const line = (l, a, b, st) => { const p = at(l, a), q = at(l, b); return `<line x1="${p[0]}" y1="${p[1]}" x2="${q[0]}" y2="${q[1]}" ${st}/>`; };
+  const text = (l, r, t, st) => { const p = at(l, r); return `<text x="${p[0]}" y="${p[1]}" ${st}>${esc(t)}</text>`; };
+  let s = `<svg viewBox="0 0 400 400" role="img" aria-label="西洋星盤圓圖">`;
+  for (const r of [192, 164, 146, 84]) s += `<circle cx="200" cy="200" r="${r}" fill="none" stroke="#2b3a4c"/>`;
+  const s0 = w.asc == null ? -1 : Math.floor(w.asc / 30);
+  for (let i = 0; i < 12; i++) {
+    s += line(i * 30, 192, 84, 'stroke="#2b3a4c"') + text(i * 30 + 15, 178, S[i], 'fill="#00F0FF" font-size="13"');
+    if (s0 >= 0) s += text(i * 30 + 15, 155, ((i - s0 + 12) % 12) + 1, 'fill="#7F98A6" font-size="11"');
+  }
+  for (const a of w.aspects) if (a.t !== "合") {
+    const p = at(w.planets[a.a].lon, 84), q = at(w.planets[a.b].lon, 84), soft = a.t === "三分" || a.t === "六合";
+    s += `<line x1="${p[0]}" y1="${p[1]}" x2="${q[0]}" y2="${q[1]}" stroke="${soft ? "#00F0FF" : "#FF2A6D"}" opacity=".6"/>`;
+  }
+  if (w.asc != null) s += line(w.asc, 192, 84, 'stroke="#FCEE0A" stroke-width="2" stroke-dasharray="5 4"') + text(w.asc + (w.asc % 30 < 15 ? -5 : 5), 155, "升", 'fill="#FCEE0A" font-size="12"') +
+    line(w.mc, 192, 84, 'stroke="#00F0FF" stroke-width="2"') + text(w.mc + (w.mc % 30 < 15 ? -5 : 5), 155, "頂", 'fill="#00F0FF" font-size="12"');
+  const put = [];   // 太近的往內錯開
+  for (const p of [...w.planets].sort((a, b) => a.lon - b.lon)) {
+    let k = 0;
+    while (k < 2 && put.some((o) => { const d = Math.abs(o.lon - p.lon); return o.k === k && Math.min(d, 360 - d) < 9 + k * 2; })) k++;
+    put.push({ lon: p.lon, k });
+    s += line(p.lon, 146, 141, 'stroke="#E6F9FF"') + text(p.lon, 133 - k * 18, p.k, `fill="${p.retro ? "#FF2A6D" : "#E6F9FF"}" font-size="15" font-weight="700"`);
+  }
+  return s + `</svg><small>粉紅色的行星是逆行。線：青色是三分、六合，粉紅是四分、對分。${w.asc != null ? "黃色虛線是上升，青色粗線是天頂。" : "不知道出生時間，所以沒有上升和宮位。"}</small>`;
+}
+const CELL = { 巳: [1, 1], 午: [1, 2], 未: [1, 3], 申: [1, 4], 辰: [2, 1], 酉: [2, 4], 卯: [3, 1], 戌: [3, 4], 寅: [4, 1], 丑: [4, 2], 子: [4, 3], 亥: [4, 4] };
+const TAG = [["限", "#7F98A6"], ["年", "#FF2A6D"], ["月", "#00F0FF"], ["日", "#FCEE0A"]];
+function ziwei(z, b, day) {
+  if (!z) return "<p>不知道出生時間，排不出紫微。</p>";
+  const st = (s) => esc(s[0]) + (s[2] ? `<i>${esc(s[2])}</i>` : "");
+  const cells = z.pal.map((p, i) => `<div class="pl${p.soul ? " ming" : ""}" style="grid-row:${CELL[p.eb][0]};grid-column:${CELL[p.eb][1]}">
+    <div class="tags">${day && day.ix ? TAG.map((t, k) => (day.ix[k] === i ? `<u style="background:${t[1]}">${t[0]}</u>` : "")).join("") : ""}</div>
+    <div class="maj">${p.maj.map(st).join(" ")}</div><div class="min">${p.min.map(st).join(" ")}</div>
+    <div class="ft"><b>${esc(p.n)}${p.body ? "・身" : ""}</b><span>${esc(p.hs + p.eb)}</span><span>${p.rng[0]}–${p.rng[1]}</span></div></div>`);
+  const exact = z.yd === "exact";
+  return `<div class="zw">${cells.join("")}<div class="mid"><b>${esc(b.date)}${b.dst ? "（夏令時間）" : ""}</b><br>${esc(b.time)}・${esc(z.time)}・${esc(b.gender)}<em>農曆</em>${esc(z.lunar)}<em>${exact ? "八字（立春換年）" : "干支（農曆年換年）"}</em>${esc(z.gz)}<br>屬${esc(z.zodiac)}・${esc(z.ju)}</div></div>
+    <small>標籤：限＝大限、年＝今年、月＝這個月、日＝今天。粉紅框是命宮。</small>`;
+}
+function render() {
+  const d = chart.days[today()];
+  $("wheel").innerHTML = wheel(chart.west);
+  $("zw").innerHTML = ziwei(chart.zw, chart.birth, d);
+  const rows = [["今天", d && d.t], ["大限", chart.decadal], ["今年", d && chart.years[d.y]], ["這個月", d && chart.months[d.m]], ["本命摘要", chart.natal]];
+  $("txt").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join("");
+  $("till").textContent = `運勢資料排到 ${Object.keys(chart.days).sort().pop()}，剩不到 60 天時打開這頁會自動重排。`;
+  show("view");
+}
+(async () => {
+  try {
+    chart = await api("GET");
+    if (!chart) { msg("還沒有命盤，填好出生資料就能排。"); openForm(); return; }
+    render(); msg("");
+    const last = Object.keys(chart.days).sort().pop();
+    if ((Date.parse(last) - Date.parse(today())) / 86400000 < 60 || !chart.days[today()]) await compute(chart.birth, "運勢資料快用完了，自動重排中…");
+  } catch (e) { if (!e.login) msg("讀不到命盤：" + e.message, true); }
+})();
+})();
+</script></body></html>
