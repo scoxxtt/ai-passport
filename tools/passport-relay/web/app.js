@@ -16,13 +16,13 @@ const DLG_IDLE_TICKS = Math.floor(5000 / 60);
 const MOOD_IDLE_TICKS = Math.floor(3000 / 60);   // 講完、字打完後 3 秒，表情換回普通臉
 const HEARTS = 10, HEART_Y = 306;
 const NAME_TEXT = "晞亞811";
-const MENU_ROW_H = 22, MENU_TOP = 32, MENU_VIS = 12;
+const MENU_ROW_H = 22, MENU_TOP = 31, MENU_VIS = 10;
 const HOLD_MS = 2000, EGG_SEQ_MS = 2000, MAX_RECORD_MS = 12000;
 
 const THEMES = [
-  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", idle: "#00F0FF", rec: "#FF2A6D", think: "#00F0FF", speak: "#00F0FF",
+  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#6B8794", line: "#1D2A36", idle: "#00F0FF", rec: "#FF2A6D", think: "#00F0FF", speak: "#00F0FF",
     error: "#FF2A6D", offline: "#4F6A75", title: "#00F0FF", accent: "#00F0FF", frame: "#00F0FF", sel_bg: "#00F0FF", sel_ink: "#05060A", value: "#00F0FF" },
-  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", idle: "#EEAED8", rec: "#FF2A6D", think: "#EEAED8", speak: "#EEAED8",
+  { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#6B8794", line: "#1D2A36", idle: "#EEAED8", rec: "#FF2A6D", think: "#EEAED8", speak: "#EEAED8",
     error: "#FF2A6D", offline: "#4F6A75", title: "#EEAED8", accent: "#EEAED8", frame: "#EEAED8", sel_bg: "#EEAED8", sel_ink: "#05060A", value: "#EEAED8" },
 ];
 let th = THEMES[0];
@@ -40,6 +40,7 @@ const DEFS = [   // v36：順序照工牌的設定選單（劇情模式、語音
   { k: "mode", name: "對話模式", def: 0, labels: ["按住說話", "按一下開始"] },
   { k: "voice", name: "聲音", def: 0, labels: ["曉臻", "曉雨"] },
   { k: "pitch", name: "音調", def: 2, labels: ["原聲", "稍高", "高", "更高"] },
+  { k: "crt", name: "CRT 效果", def: 3, labels: ["關閉", "柔和", "三原色", "粗三原色"] },   // v39
 ];
 const BRIGHT = [40, 60, 80, 100];   // 網頁版最暗 40%，免得暗到看不見
 const SCREEN_S = [60, 180, 300, 600, 1800, 3600, 7200, 0];
@@ -80,22 +81,26 @@ async function loadAssets() {
 }
 
 // ---- 畫圖 ----
+// v39：先把 240×320 的畫面畫在 low，再交給 CRT（WebGL）放大到螢幕上；瀏覽器沒有 WebGL 就直接放大
 const cv = $("scr");
-const ctx = cv.getContext("2d");
+const low = document.createElement("canvas");
+low.width = W; low.height = H;
+const ctx = low.getContext("2d", { willReadFrequently: false });
 let S = 2;
+const CRT = window.makeCRT ? makeCRT(cv, low, W, H) : null;
+const flat2d = CRT ? null : cv.getContext("2d");
 function fit() {
   const keysH = 46 + 12, barH = 44 + 12, hintH = 40 + 12;   // 冒險頁用同一組數字，兩頁的框才會一樣大
   const availH = window.innerHeight - keysH - barH - hintH - 30;
   const availW = Math.min(window.innerWidth - 20, 720);
   const scale = Math.max(1, Math.min(availW / W, availH / H));
   const dpr = window.devicePixelRatio || 1;
-  S = Math.max(1, Math.round(scale * dpr));
-  cv.width = W * S; cv.height = H * S;
+  S = CRT ? scale * dpr : Math.max(1, Math.floor(scale * dpr));   // v39：有 CRT 就不用整數倍，剛好貼齊螢幕寬
+  cv.width = Math.round(W * S); cv.height = Math.round(H * S);
   cv.style.width = (W * S / dpr) + "px";
   cv.style.height = (H * S / dpr) + "px";
   $("bar").style.maxWidth = (W * S / dpr) + "px";
   $("keys").style.width = (W * S / dpr) + "px";   // 五顆鍵不超出框的左右
-  ctx.imageSmoothingEnabled = false;
 }
 window.addEventListener("resize", fit);
 
@@ -368,8 +373,28 @@ function faceTick() {
 }
 
 // ---- 一格畫面 ----
+// v39：轉檔時每隔一列壓暗 62%、每三欄壓暗 88%。顯示時除回去，掃描線改由 CRT 統一處理（圖檔不動）
+const FH = 298, faceCv = document.createElement("canvas");
+faceCv.width = W; faceCv.height = FH;
+const faceCtx = faceCv.getContext("2d", { willReadFrequently: true });
+const UNROW = 1 / 0.62, UNCOL = 1 / 0.88, UNT = [1 / 0.96, 1, 1 / 1.04];
+const LUT = [0, 1, 2, 3].map((m) => UNT.map((t) => Uint8ClampedArray.from({ length: 256 }, (_, v) => v * t * (m & 1 ? UNROW : 1) * (m & 2 ? UNCOL : 1))));
+function cleanFace() {
+  const d = faceCtx.getImageData(0, 0, W, FH), q = d.data;
+  for (let y = 0, i = 0; y < FH; y++) for (let x = 0; x < W; x++, i += 4) {
+    const l = LUT[(y & 1) | (x % 3 === 2 ? 2 : 0)];
+    q[i] = l[0][q[i]]; q[i + 1] = l[1][q[i + 1]]; q[i + 2] = l[2][q[i + 2]];
+  }
+  faceCtx.putImageData(d, 0, 0);
+}
+let faceKey = "";
 function drawFace() {
-  const fx = faceX, fy = TOP_H;
+  const key = [faceFrame, mood, eyesClosed, state === ST.SPEAK ? (level >= 30 ? 2 : level >= 8 ? 1 : 0) : 0, glasses].join();
+  if (key !== faceKey) { faceKey = key; faceCtx.fillStyle = th.bg; faceCtx.fillRect(0, 0, W, FH); facePaint(); cleanFace(); }
+  ctx.drawImage(faceCv, faceX, TOP_H);
+}
+function facePaint() {
+  const fx = 0, fy = 0, img = (name, x, y) => { const im = IMG[name]; if (im && im.naturalWidth) faceCtx.drawImage(im, x, y); };
   let f = faceFrame;
   const full = f >= 0 && f < 10, wink = f === 19;
   if (f === 19) f = 10 + C.wink_head;
@@ -409,26 +434,24 @@ function drawTopbar() {
   rect(0, 0, W, TOP_H, th.bg);
   const c = th.speak;
   for (let i = 0; i < 4; i++) pix(9, 7, WIFI, String(i), !online ? (i === 0 ? th.rec : th.dim) : c);
-  pix(140, 7, SPK, "#", c);
-  if (volume > 0) pix(140, 7, SPK, "1", c);
-  if (volume > 50) pix(140, 7, SPK, "2", c);
-  bold(FONT.chakra, String(volume), 154, 4, c);
-  bold(FONT.chakra, clock, 96, 4, c);
-  hatch(32, 9, 4, 6, 7, c);
+  const cw = textW(FONT.chakra, clock) + 1;
+  bold(FONT.chakra, clock, Math.round((W - cw) / 2), 4, th.ink);
+  // 音量：喇叭＋五格
+  pix(30, 7, SPK, "#", c);
+  for (let i = 0; i < 5; i++) rect(39 + i * 3, 14 - i, 2, 2 + i, volume > i * 20 ? c : th.line);
   const soc = battery ? battery.soc : -1, chg = battery ? battery.chg : false;
   const low = soc >= 0 && soc < 15 && !chg, bc = low ? th.rec : c;
   const s = soc < 0 ? "--" : String(soc);
-  const bw = textW(FONT.chakra, s) + 1, bx = W - 9 - bw;
-  bold(FONT.chakra, s, bx, 4, bc);
-  const ix = bx - 4 - 19, iy = 4 + Math.round(FONT.chakra.lh / 2) - 4;
-  rect(ix, iy, 17, 1, c); rect(ix, iy + 8, 17, 1, c); rect(ix, iy, 1, 9, c); rect(ix + 16, iy, 1, 9, c);
-  rect(ix + 17, iy + 3, 2, 3, c);
-  const sc = Math.max(0, Math.min(100, soc));
-  let fw = Math.round(13 * sc / 100);
-  if (soc > 0 && fw < 1) fw = 1;
+  const bw = textW(FONT.chakra, s) + 1, ix = W - 9 - 19, iy = 7;
+  bold(FONT.chakra, s, ix - 5 - bw, 4, low ? th.rec : th.ink);
+  rect(ix, iy, 17, 1, bc); rect(ix, iy + 8, 17, 1, bc); rect(ix, iy, 1, 9, bc); rect(ix + 16, iy, 1, 9, bc);
+  rect(ix + 17, iy + 3, 2, 3, bc);
+  const fw = soc > 0 ? Math.max(1, Math.round(13 * Math.min(100, soc) / 100)) : 0;
   if (chg) pix(ix + 6, iy + 2, BOLT, "#", c);
   rect(ix + 2, iy + 2, fw, 5, bc);
   if (chg) { ctx.save(); ctx.beginPath(); ctx.rect(ix + 2, iy + 2, fw, 5); ctx.clip(); pix(ix + 6, iy + 2, BOLT, "#", th.bg); ctx.restore(); }
+  rect(0, TOP_H - 1, W, 1, th.line);
+  rect(Math.round((W - cw) / 2) - 6, TOP_H - 1, cw + 12, 1, c);
 }
 // 劇情模式的粉紅愛心：用黃色那組換色（外框粉紅 #EEAED8，裡面填深一點的粉紅，才分得出來）
 function pinkHearts() {
@@ -476,50 +499,69 @@ function stateColor() {
     default: return th.idle;
   }
 }
+// 四角括號：框住畫面，不再整圈壓在臉上
+function brackets(x, y, w, h, n, c) {
+  const r = x + w - 1, b = y + h - 1;
+  poly([[x, y + n], [x, y + 4], [x + 4, y], [x + n, y]], c); poly([[r - n, y], [r - 4, y], [r, y + 4], [r, y + n]], c);
+  poly([[x, b - n], [x, b - 4], [x + 4, b], [x + n, b]], c); poly([[r - n, b], [r - 4, b], [r, b - 4], [r, b - n]], c);
+}
+// 左上、右下切角的實心框
+function chip(x, y, w, h, k, c) { for (let r = 0; r < h; r++) { const a = Math.max(0, k - r), b = Math.max(0, k - (h - 1 - r)); rect(x + a, y + r, w - a - b, 1, c); } }
+function chipLine(x, y, w, h, k, c) { const r = x + w - 1, b = y + h - 1; poly([[x + k, y], [r, y], [r, b - k], [r - k, b], [x, b], [x, y + k], [x + k, y]], c); }
+function shade(y0, y1, a) { const g = ctx.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, "rgba(5,6,10,0)"); g.addColorStop(1, "rgba(5,6,10," + a + ")"); ctx.fillStyle = g; ctx.fillRect(0, y0, W, H - y0); }
+const eq = [0, 0, 0, 0, 0];
 function drawDialog() {
-  // 對話框：半透明暗底＋霓虹細框，字會往上捲
-  rect(BOX_X, BOX_Y, BOX_W, BOX_H, th.card, 0.8);
+  const x0 = BOX_X, y0 = BOX_Y, x1 = x0 + BOX_W - 1, y1 = 311, c = th.frame;
+  shade(BOX_Y - 56, BOX_Y + 6, 0.9);
+  chip(x0, y0, BOX_W, y1 - y0 + 1, 0, "rgba(10,13,21,.82)");
+  rect(x0, y0, 2, y1 - y0 + 1, c);   // 左邊一條主色
   ctx.save();
-  ctx.beginPath(); ctx.rect(BOX_X, BOX_Y, BOX_W, BOX_H); ctx.clip();
-  const lx = BOX_X + BOX_PAD, ly = BOX_Y + BOX_PAD - Math.max(0, typeScroll);
+  ctx.beginPath(); ctx.rect(x0, y0 + 5, BOX_W, 306 - y0 - 5); ctx.clip();
+  const lx = x0 + BOX_PAD + 1, ly = y0 + BOX_PAD - Math.max(0, typeScroll);
   let x = 0, y = 0;
   for (let i = 0; i < typePos; i++) {
     const ch = typeBuf[i];
     if (ch === "\n") { x = 0; y += LINE_PX; continue; }
     const cp = ch.codePointAt(0);
-    if (ly + y > BOX_Y - LINE_PX && ly + y < BOX_Y + BOX_H) drawChar(FONT.cubic, cp, lx + x, ly + y, th.ink);
+    if (ly + y > y0 - LINE_PX && ly + y < y0 + BOX_H) drawChar(FONT.cubic, cp, lx + x, ly + y, i < typeQEnd ? th.dim : th.ink);   // 你問的那句淡一點
     x += charW(FONT.cubic, cp);
   }
   if (decoding) drawChar(FONT.cubic, noise.charCodeAt(0), lx + caret.x, ly + caret.y, th.speak);
   if (cursorOn) rect(lx + caret.x + (decoding ? 8 : 1), ly + caret.y + 1, 6, 12, th.speak);
   ctx.restore();
-  const c = th.frame;
-  poly([[BOX_X, BOX_Y], [BOX_X + BOX_W - 9, BOX_Y], [BOX_X + BOX_W - 1, BOX_Y + 8], [BOX_X + BOX_W - 1, BOX_Y + BOX_H - 1],
-    [BOX_X + 8, BOX_Y + BOX_H - 1], [BOX_X, BOX_Y + BOX_H - 9], [BOX_X, BOX_Y]], c);
-  line(BOX_X + BOX_W + 2, BOX_Y + 12, BOX_X + BOX_W + 2, BOX_Y + BOX_H - 20, c);
-  hatch(BOX_X + 150, BOX_Y + BOX_H + 1, 5, 3, 6, c);
-  // 名字標籤
-  const nw = textW(FONT.cubic, NAME_TEXT);
-  rect(BOX_X + 8, BOX_Y - 9, nw + 12, FONT.cubic.lh + 2, th.accent);
-  text(FONT.cubic, NAME_TEXT, BOX_X + 14, BOX_Y - 8, th.sel_ink);
-  // 狀態字
+  // 框線：下緣在愛心的位置留缺口
+  const hx = affScore >= 0 ? HEARTS * (C.heart_w + 2) / 2 + 5 : 0;
+  rect(x0, y0, BOX_W, 1, c); rect(x1, y0, 1, 16, c); rect(x1, y1 - 8, 1, 9, c);
+  rect(x1, y0 + 16, 1, y1 - y0 - 24, th.line);
+  rect(x0, y1, W / 2 - hx - x0, 1, c); rect(W / 2 + hx, y1, x1 - W / 2 - hx + 1, 1, c);
+  if (hx) { rect(W / 2 - hx, y1 - 3, 1, 7, c); rect(W / 2 + hx, y1 - 3, 1, 7, c); }
+  // 名字
+  const nw = textW(FONT.cubic, NAME_TEXT) + 16, ny = y0 - 11;
+  chip(x0, ny, nw, 17, 5, th.accent);
+  text(FONT.cubic, NAME_TEXT, x0 + 9, ny + 2, th.sel_ink);
+  // 狀態：聽、想、說各有自己的小動畫
   if (statusText) {
-    const sw = textW(FONT.cubic, statusText), bw = sw + 12, bh = FONT.cubic.lh + 4, right = BOX_X + BOX_W - 8;
-    rect(right - bw, BOX_Y - 9, bw, bh, th.card);
-    const fc = th.frame;
-    rect(right - bw, BOX_Y - 9, bw, 1, fc); rect(right - bw, BOX_Y - 9 + bh - 1, bw, 1, fc);
-    rect(right - bw, BOX_Y - 9, 1, bh, fc); rect(right - 1, BOX_Y - 9, 1, bh, fc);
-    text(FONT.cubic, statusText, right - bw + 6, BOX_Y - 9 + 2, stateColor());
+    const sc = stateColor(), sw = textW(FONT.cubic, statusText), bw = sw + 32, bx = x1 - bw + 1, by = ny;
+    chip(bx, by, bw, 17, 5, th.card); chipLine(bx, by, bw, 17, 5, sc);
+    if (state === ST.REC || state === ST.SPEAK) {
+      for (let i = 0; i < 4; i++) {
+        const want = state === ST.REC ? rand(2, 9) : Math.min(9, 1 + level / 9 * (0.6 + Math.random() * 0.7));
+        eq[i] += (want - eq[i]) * 0.55;
+        const h = Math.max(1, Math.round(eq[i]));
+        rect(bx + 8 + i * 3, by + 8 - (h >> 1), 2, h, sc);
+      }
+    } else if (state === ST.THINK) { for (let i = 0; i < 3; i++) rect(bx + 8 + i * 4, by + 7, 3, 3, Math.floor(tTick / 4) % 3 === i ? sc : th.line); }
+    else { const on = Math.floor(tTick / 10) % 2 === 0; rect(bx + 11, by + 7, 4, 4, on ? sc : th.line); }
+    text(FONT.cubic, statusText, bx + 23, by + 2, state === ST.IDLE ? th.ink : sc);
   }
-  if (typePos < typeBuf.length) rect(BOX_X + 1, BOX_Y + 2 + (tTick * 2) % (BOX_H - 4), BOX_W - 2, 1, th.speak, 0.3);
 }
 function drawMain() {
   rect(0, 0, W, H, th.bg);
   drawFace();
   for (const b of glitchBars) rect(b.x, b.y, b.w, b.h, b.c, 0.8);
   drawTopbar();
-  screenFrame(TOP_H + 1, th.speak);
-  if (dlgShown) drawDialog();
+  if (dlgShown) { brackets(4, TOP_H + 4, W - 8, BOX_Y - TOP_H - 22, 14, th.frame); drawDialog(); }
+  else { shade(270, 320, 0.85); brackets(4, TOP_H + 4, W - 8, H - TOP_H - 8, 14, th.frame); }
   drawHearts();
 }
 
@@ -534,64 +576,135 @@ function menuRows() {
   rows.push({ name: "離開", value: "", act: "exit" });
   return rows;
 }
-function drawMenu() {
+const ICON = {
+  story: [".##...##.", "####.####", "#########", "#########", ".#######.", "..#####..", "...###...", "....#...."],
+  speak: ["...#.....", "..##..#..", "####...#.", "####.#.#.", "####.#.#.", "####...#.", "..##..#..", "...#....."],
+  bri: ["....#....", ".#.....#.", "...###...", "..#####..", "#.#####.#", "..#####..", "...###...", ".#.....#.", "....#...."],
+  scr: ["...###...", "..##.....", ".##......", ".##......", ".##......", ".###...#.", "..#####..", "...###..."],
+  speed: ["#...#....", "##..##...", "###.###..", "########.", "########.", "###.###..", "##..##...", "#...#...."],
+  mode: ["...###...", "...###...", "...###...", ".#.###.#.", ".#.###.#.", "..#...#..", "...###...", "....#....", "..#####.."],
+  voice: ["....#....", "....#.#..", "..#.#.#..", "#.#.#.#.#", "#.#.#.#.#", "..#.#.#..", "....#.#..", "....#...."],
+  pitch: ["....####.", "....#..#.", "....#..#.", "....#..#.", ".####..#.", "####.###.", "####.###.", ".##......"],
+  crt: ["#########", "#.......#", "#.#####.#", "#.......#", "#.#####.#", "#.......#", "#########", "...###..."],
+  aff: [".##...##.", "###.#.###", "####.####", "###.#####", ".###.###.", "..#.###..", "...###...", "....#...."],
+  notes: ["...###...", "#########", ".........", ".#######.", ".#.#.#.#.", ".#.#.#.#.", ".#.#.#.#.", ".#######."],
+  prog: ["#........", "#######..", "########.", "#######..", "#........", "#........", "#........"],
+  info: [".......", "########.", "#......#.", "#.####.##", "#.####.##", "#......#.", "########."],
+  exit: ["#####....", "#...#..#.", "#......##", "#..######", "#......##", "#...#..#.", "#####...."],
+};
+const TIPS = {
+  story: "開啟後，跟晞亞解謎、推進劇情。畫面會換成粉紅色。", speak: "關閉後只出字，不念出來。", bri: "調整這個網頁畫面的亮度。",
+  scr: "多久沒操作就把畫面關掉。按任意鍵會再打開。", speed: "晞亞說話的快慢。", mode: "按住說話，或按一下開始、再按一下送出。",
+  voice: "選晞亞用哪一種聲音說話。", pitch: "數字越高，聲音越細。", crt: "映像管質感。三原色是老電視的紅綠藍格子，粗的顆粒更大。",
+  aff: "回到陌生 20 分，不能復原。", notes: "清掉晞亞記下的你的事。", prog: "看主線和支線解到哪裡。", info: "這台裝置現在的電量。", exit: "回到跟晞亞聊天的畫面。",
+};
+let menuY = -1;   // 選取框的位置（會滑過去）
+const rowId = (r) => r.k || r.act;
+function header(title, right) {
   rect(0, 0, W, H, th.bg);
-  const title = "設定";
-  const tw = textW(FONT.cubic, title);
-  for (let k = 0; k < 2; k++) text(FONT.cubic, title, Math.floor((W - tw) / 2) + k, 6, th.title);
-  screenFrame(23, th.frame);
-  hatch(14, 8, 4, 6, 7, th.frame);
-  dots(196, 9, 4, 2, th.dim);
-  const rows = menuRows(), n = rows.length, sel = menu.sel;
-  let first = 0;
-  if (n > MENU_VIS) {
-    first = Math.max(0, Math.min(n - MENU_VIS, sel - Math.floor(MENU_VIS / 2)));
-    const track = MENU_VIS * MENU_ROW_H - 3;
-    rect(234, MENU_TOP, 1, track, th.dim);
-    rect(233, MENU_TOP + Math.floor(track * first / n), 3, Math.floor(track * MENU_VIS / n), th.frame);
-  }
-  for (let j = first; j < n && j < first + MENU_VIS; j++) {
-    const y = MENU_TOP + (j - first) * MENU_ROW_H, on = j === sel, rh = MENU_ROW_H - 3;
-    rect(10, y, 220, rh, on ? th.sel_bg : th.card);
-    for (let k = 0; k < 4; k++) { rect(10, y + k, 4 - k, 1, th.bg); rect(10 + 220 - (k + 1), y + rh - 4 + k, k + 1, 1, th.bg); }
-    if (on) rect(4, y + 4, 3, MENU_ROW_H - 11, th.sel_bg);
-    const ink = on ? th.sel_ink : th.ink, ty = y + Math.floor((rh - FONT.cubic.lh) / 2);
-    for (let k = 0; k < 2; k++) {
-      text(FONT.cubic, rows[j].name, 20 + k, ty, ink);
-      if (rows[j].value) text(FONT.cubic, rows[j].value, 220 - textW(FONT.cubic, rows[j].value) + k, ty, on ? th.sel_ink : th.value);
-    }
-  }
-  const foot = "網頁版  ·  " + VER;
-  text(FONT.cubic, foot, Math.floor((W - textW(FONT.cubic, foot)) / 2), H - 4 - FONT.cubic.lh, th.dim);
+  for (let y = 0; y < H; y += 8) for (let x = (y / 8 % 2) * 4 + 2; x < W; x += 8) rect(x, y, 1, 1, "#0D131C");
+  const tw = textW(FONT.cubic, title) + 25;
+  chip(8, 6, tw, 18, 5, th.accent);
+  bold(FONT.cubic, title, 20, 8, th.sel_ink);
+  rect(8 + tw + 4, 23, W - tw - 20, 1, th.line); rect(8 + tw + 4, 23, 18, 1, th.frame);
+  if (right) text(FONT.chakra, right, W - 9 - textW(FONT.chakra, right), 6, th.dim);
 }
-function drawMessage(msg) {
-  rect(0, 0, W, H, th.bg);
-  const lines = msg.split("\n"), lh = FONT.cubic.lh;
-  let y = Math.floor((H - lines.length * lh) / 2);
-  for (const l of lines) { text(FONT.cubic, l, Math.floor((W - textW(FONT.cubic, l)) / 2), y, th.ink); y += lh; }
+function footer(parts) {   // [[鍵, 說明], …]
+  let w = -10;
+  for (const [k, t] of parts) w += textW(FONT.cubic, k) + 9 + textW(FONT.cubic, t) + 14;
+  let x = Math.round((W - w) / 2);
+  for (const [k, t] of parts) {
+    const kw = textW(FONT.cubic, k) + 5;
+    rect(x, 302, kw, 14, th.line);
+    text(FONT.cubic, k, x + 3, 303, th.frame);
+    x = text(FONT.cubic, t, x + kw + 4, 303, th.dim) + 14;
+  }
+}
+const menuFirst = (n, sel) => (n > MENU_VIS ? Math.max(0, Math.min(n - MENU_VIS, sel - Math.floor(MENU_VIS / 2))) : 0);
+function drawMenu() {
+  const rows = menuRows(), n = rows.length, sel = menu.sel, first = menuFirst(n, sel);
+  header("設定", String(sel + 1).padStart(2, "0") + " / " + String(n).padStart(2, "0"));
+  const track = MENU_VIS * MENU_ROW_H - 4, th0 = Math.round(track * MENU_VIS / n);
+  rect(234, MENU_TOP, 1, track, th.line);
+  rect(233, MENU_TOP + Math.round((track - th0) * first / Math.max(1, n - MENU_VIS)), 3, th0, th.frame);
+  const goal = MENU_TOP + (sel - first) * MENU_ROW_H;
+  menuY = menuY < 0 ? goal : Math.abs(goal - menuY) < 1.5 ? goal : menuY + (goal - menuY) * 0.6;
+  const my = Math.round(menuY), warn = (r) => r.act === "aff" || r.act === "notes";
+  chip(8, my, 220, MENU_ROW_H - 2, 5, warn(rows[sel]) ? th.rec : th.sel_bg);
+  for (let j = first; j < Math.min(n, first + MENU_VIS); j++) {
+    const r = rows[j], y = MENU_TOP + (j - first) * MENU_ROW_H, on = j === sel && Math.abs(my - y) < 8, ty = y + 3;
+    const ink = on ? th.sel_ink : warn(r) ? th.rec : th.ink;
+    if (!on && j !== sel) rect(16, y + MENU_ROW_H - 2, 204, 1, "#121A24");
+    pix(16, y + 6, ICON[rowId(r)], "#", on ? th.sel_ink : warn(r) ? th.rec : th.value);
+    (on ? bold : text)(FONT.cubic, r.name, 33, ty, ink);
+    const vc = on ? th.sel_ink : th.value, off = on ? "rgba(5,6,10,.28)" : th.line;
+    if (r.k) {
+      const d = DEFS.find((q) => q.k === r.k), v = set[r.k], m = d.labels.length;
+      const lx = 220 - textW(FONT.cubic, r.value);
+      text(FONT.cubic, r.value, lx, ty, vc);
+      const onoff = m === 2 && d.labels.includes("開啟");
+      if (onoff) {   // 開關
+        const yes = d.labels[v] === "開啟", sx = 164;
+        rect(sx, y + 6, 20, 9, yes ? vc : off); rect(yes ? sx + 11 : sx + 1, y + 7, 8, 7, yes ? (on ? th.sel_bg : th.bg) : (on ? th.sel_ink : th.dim));
+      } else {       // 一段一段的刻度，最右邊對齊
+        const step = m > 4 ? 4 : 7, bw = step - 2, x0 = Math.min(170, lx - 6) - m * step;
+        for (let i = 0; i < m; i++) rect(x0 + i * step, y + 7, bw, 7, (d.k === "voice" || d.k === "mode" ? i === v : i <= v) ? vc : off);
+      }
+    } else if (r.value) text(FONT.cubic, r.value, 220 - textW(FONT.cubic, r.value), ty, vc);
+    else if (r.act !== "exit") pix(214, y + 6, ["#...", "##..", "###.", "####", "###.", "##..", "#..."], "#", on ? th.sel_ink : warn(r) ? th.rec : th.dim);
+  }
+  // 說明欄
+  rect(8, 256, 224, 39, th.card); rect(8, 256, 2, 39, warn(rows[sel]) ? th.rec : th.frame);
+  let tx = 17, tyy = 260;
+  for (const ch of TIPS[rowId(rows[sel])]) {
+    const w = charW(FONT.cubic, ch.codePointAt(0));
+    if (tx + w > 226 && !NO_START.has(ch.codePointAt(0))) { tx = 17; tyy += 16; }
+    tx += drawChar(FONT.cubic, ch.codePointAt(0), tx, tyy, th.ink);
+  }
+  const a = rows[sel];
+  footer([["▲▼", "選擇"], ["確認", a.k ? "切換" : a.act === "info" ? "—" : a.act === "exit" ? "離開" : "打開"]].filter((q) => q[1] !== "—"));
+}
+function drawMessage(msg) {   // 空一行以後的部分是按鍵說明
+  const [body, keys] = msg.split("\n\n"), lines = body.split("\n"), ask = !!keys, c = ask ? th.rec : th.frame;
+  header("設定", VER);
+  const h = 40 + lines.length * 18 + (ask ? 24 : 0), y0 = Math.round((H - h) / 2);
+  chip(14, y0, 212, h, 8, th.card); chipLine(14, y0, 212, h, 8, c);
+  if (ask) for (let x = 24; x < 214; x += 10) line(x, y0 + 9, x + 5, y0 + 4, th.rec);   // 警示斜紋
+  let y = y0 + 23;
+  lines.forEach((l, i) => { const x = Math.round((W - textW(FONT.cubic, l)) / 2); (i === 0 ? bold : text)(FONT.cubic, l, x, y, i === 0 ? th.ink : th.dim); y += 18; });
+  if (ask) {
+    const ks = keys.split("\n").map((l) => l.replace(/^再?按(確認鍵|其他鍵)/, "$1 "));
+    y += 8;
+    ks.forEach((l, i) => {
+      const x = 24 + i * 98, w = 94, lx = x + Math.round((w - textW(FONT.cubic, l)) / 2);
+      if (i === 0) { chip(x, y, w, 20, 5, th.rec); text(FONT.cubic, l, lx, y + 3, th.bg); }
+      else { chipLine(x, y, w, 20, 5, th.dim); text(FONT.cubic, l, lx, y + 3, th.ink); }
+    });
+  }
 }
 let progress = null;
 function drawProgress() {
-  rect(0, 0, W, H, th.bg);
-  const title = "劇情進度";
-  const tw = textW(FONT.cubic, title);
-  for (let k = 0; k < 2; k++) text(FONT.cubic, title, Math.floor((W - tw) / 2) + k, 6, th.title);
-  screenFrame(23, th.frame);
-  if (!progress) { text(FONT.cubic, "讀取中…", 20, 40, th.dim); return; }
-  let y = 34;
+  header("劇情進度", "");
+  if (!progress) { text(FONT.cubic, "讀取中…", 17, 40, th.dim); footer([["任意鍵", "返回"]]); return; }
+  let y = 32;
+  const sect = (t) => { text(FONT.cubic, t, 10, y, th.frame); rect(10 + textW(FONT.cubic, t) + 6, y + 7, 214 - textW(FONT.cubic, t), 1, th.line); y += 18; };
   const row = (name, q) => {
-    rect(10, y, 220, MENU_ROW_H - 3, th.card);
-    const ty = y + Math.floor((MENU_ROW_H - 3 - FONT.cubic.lh) / 2);
-    text(FONT.cubic, (q.active ? "▶ " : "") + name, 20, ty, q.solved ? th.ink : th.dim);
-    const v = q.solved ? "已解開" : q.locked ? "需要 ♥" + q.gate : "線索 " + q.clues + "/" + q.total;
-    text(FONT.cubic, v, 220 - textW(FONT.cubic, v), ty, q.solved ? th.value : th.dim);
-    y += MENU_ROW_H;
+    rect(8, y, 224, 20, q.active ? "#14202C" : th.card);
+    rect(8, y, 2, 20, q.solved || q.active ? th.frame : th.line);
+    text(FONT.cubic, name, 17, y + 3, q.locked ? th.dim : th.ink);
+    if (q.solved || q.locked) {
+      const v = q.solved ? "已解開" : "需要 ♥" + q.gate;
+      text(FONT.cubic, v, 225 - textW(FONT.cubic, v), y + 3, q.solved ? th.value : th.dim);
+    } else {
+      const v = q.clues + "/" + q.total;
+      text(FONT.chakra, v, 225 - textW(FONT.chakra, v), y + 2, th.ink);
+      for (let i = 0; i < q.total; i++) rect(196 - (q.total - i) * 9, y + 7, 7, 6, i < q.clues ? th.value : th.line);
+    }
+    y += 22;
   };
-  progress.main.forEach((q) => row("第" + "一二三"[q.n - 1] + "章", q));
-  y += 6;
-  progress.side.forEach((q) => row("支線 " + q.n, q));
-  const foot = "按任意鍵返回";
-  text(FONT.cubic, foot, Math.floor((W - textW(FONT.cubic, foot)) / 2), H - 4 - FONT.cubic.lh, th.dim);
+  sect("主線"); progress.main.forEach((q) => row("第" + "一二三"[q.n - 1] + "章", q));
+  y += 4; sect("支線"); progress.side.forEach((q) => row("支線 " + q.n, q));
+  footer([["任意鍵", "返回"]]);
 }
 
 // ---- 螢幕開關、亮度 ----
@@ -604,12 +717,14 @@ function wakeInput() {   // 有按鍵：記下時間。螢幕關著就打開（�
 }
 
 function render() {
-  ctx.setTransform(S, 0, 0, S, 0, 0);
   ctx.imageSmoothingEnabled = false;
   if (!menu) drawMain();
   else if (menu.page === "msg") drawMessage(menu.msg);
   else if (menu.page === "prog") drawProgress();
   else drawMenu();
+  if (CRT) return CRT(glitchLeft > 0 && !menu ? 6 : 0, S, set.crt);
+  flat2d.imageSmoothingEnabled = false;
+  flat2d.drawImage(low, 0, 0, cv.width, cv.height);
 }
 
 // ---- 聲音：播放回答（串流 MP3）＋對嘴用的音量 ----
@@ -1017,7 +1132,7 @@ document.addEventListener("keyup", (e) => {
 window.addEventListener("blur", () => { for (const k of ["up", "down", "ok"]) keyUp(k); });
 
 // ---- 設定選單的操作 ----
-function openMenu() { interrupt(); if (rec) stopRec(false); menu = { sel: 0, page: "menu", confirm: 0 }; }
+function openMenu() { interrupt(); if (rec) stopRec(false); menuY = -1; menu = { sel: 0, page: "menu", confirm: 0 }; }
 function closeMenu() { menu = null; showIdle(); }
 function menuMsg(msg, ms, then) {
   menu.page = "msg"; menu.msg = msg;
@@ -1074,7 +1189,7 @@ cv.addEventListener("pointerdown", (e) => {   // 手機上直接點選單的那�
   if (menu.page !== "menu") { menuKey("ok"); return; }
   const r = cv.getBoundingClientRect(), y = (e.clientY - r.top) / r.height * H;
   const rows = menuRows(), n = rows.length;
-  const first = n > MENU_VIS ? Math.max(0, Math.min(n - MENU_VIS, menu.sel - Math.floor(MENU_VIS / 2))) : 0;
+  const first = menuFirst(n, menu.sel);
   const j = first + Math.floor((y - MENU_TOP) / MENU_ROW_H);
   if (y < MENU_TOP || j < first || j >= n || j >= first + MENU_VIS) return;
   menu.sel = j;

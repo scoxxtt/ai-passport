@@ -4,19 +4,27 @@
 <meta name="theme-color" content="#05060A">
 <title>晞亞・霓港夜行</title>
 <style>
-:root{--c:#FCEE0A;--bg:#05060A;--card:#0E1018;--ink:#E6F9FF;--dim:#4F6A75}
+:root{--c:#FCEE0A;--bg:#05060A;--card:#0E1018;--ink:#E6F9FF;--dim:#7F98A6;--line:#2A2A22;--rec:#FF2A6D}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;overscroll-behavior:none}
+html,body{margin:0;height:100%;background:#020308;color:var(--ink);font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;overscroll-behavior:none}
 .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:12px;padding:12px 10px calc(12px + env(safe-area-inset-bottom))}
-#scr{display:block;background:var(--bg);image-rendering:pixelated;image-rendering:crisp-edges;touch-action:none;border:1px solid #1a2230;border-radius:6px}
-.keys{display:flex;gap:10px;user-select:none;-webkit-user-select:none}
-.key{flex:1 1 0;min-width:0;height:46px;background:var(--card);color:var(--c);border:1px solid var(--c);font:700 15px inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:none;clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px))}
-.key.ok{flex:1.6 1 0}
-.key.hold{font-size:13px;white-space:nowrap}
-.key.down{background:var(--c);color:var(--bg)}
-.bar{display:flex;gap:8px;width:100%;height:44px;flex:none}
-.bar a{flex:1;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--c);border:1px solid var(--c);font-size:15px;text-decoration:none}
-.hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.5}
+#scr{display:block;background:var(--bg);touch-action:none;border-radius:10px;box-shadow:0 0 0 1px #243140,0 0 0 5px #0A0D14,0 0 0 6px #1A2430,0 0 44px -6px color-mix(in srgb,var(--c) 38%,transparent)}
+.keys{display:flex;gap:7px;user-select:none;-webkit-user-select:none}
+.key{flex:1 1 0;min-width:0;height:46px;background:linear-gradient(#141A25,#0B0F17);color:var(--ink);border:0;border-bottom:3px solid var(--line);font:700 15px inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:none;clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+.key.ok{flex:1.7 1 0;background:var(--c);color:var(--bg);border-bottom-color:rgba(5,6,10,.35)}
+.key.hold{font-size:13px;white-space:nowrap;color:var(--dim)}
+.key:hover{color:var(--c)}.key.ok:hover{color:var(--bg);filter:brightness(1.08)}
+.key.down{background:var(--c);color:var(--bg);border-bottom-color:transparent;padding-top:3px}
+.key.ok.down{background:var(--rec);color:#fff;filter:none}
+.bar{display:flex;gap:7px;width:100%;height:44px;flex:none}
+.bar input{flex:1;min-width:0;background:var(--card);color:var(--ink);border:0;border-left:2px solid var(--c);padding:10px 12px;font:16px inherit;font-family:inherit;border-radius:0}
+.bar input::placeholder{color:var(--dim)}
+.bar button{background:var(--card);color:var(--c);border:1px solid var(--c);padding:0 16px;font:15px inherit;font-family:inherit;cursor:pointer;clip-path:polygon(0 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%)}
+.bar button:hover{background:var(--c);color:var(--bg)}
+:focus-visible{outline:2px solid var(--c);outline-offset:2px}
+.bar a{flex:1;display:flex;align-items:center;justify-content:center;background:var(--card);color:var(--c);font-size:15px;text-decoration:none;border-left:2px solid var(--c)}
+.bar a:hover{background:var(--c);color:var(--bg)}
+.hint{color:var(--dim);font-size:12px;text-align:center;line-height:1.6}
 .keylog{width:100%;max-width:340px;color:var(--dim);font-size:13px}
 .keylog summary{cursor:pointer;color:var(--c);text-align:center}
 .keylog .q{color:var(--c);margin-top:6px}
@@ -51,6 +59,7 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:"Not
   </div>
 </div>
 <div id="load">讀取中…</div>
+<script src="/web/crt.js?v=__VER__"></script>
 <script>
 "use strict";
 // 這一頁跟對話頁同一個 240x320 畫面、同一組外框和點陣字（從 app.js 複製過來的畫圖工具），冒險模式用黃色
@@ -59,7 +68,7 @@ const VER = "__VER__";
 const W = 240, H = 320, TOP_H = 22;
 const BOX_X = 6, BOX_Y = 250, BOX_W = 228, BOX_H = 66, BOX_PAD = 8, LINE_PX = 16, ROWS = 3;
 const LABEL_W = BOX_W - 2 * BOX_PAD - 2;
-const th = { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#4F6A75", rec: "#FF2A6D", frame: "#FCEE0A", accent: "#FCEE0A", sel_bg: "#FCEE0A", sel_ink: "#05060A", speak: "#FCEE0A" };
+const th = { bg: "#05060A", card: "#0E1018", ink: "#E6F9FF", dim: "#7C8A93", line: "#2A2A22", rec: "#FF2A6D", frame: "#FCEE0A", accent: "#FCEE0A", sel_bg: "#FCEE0A", sel_ink: "#05060A", speak: "#FCEE0A" };
 const Y = th.frame;
 let volume = Math.min(100, Math.max(10, parseInt(localStorage.getItem("vol") || "70", 10) || 70));
 const BRIGHT = [40, 60, 80, 100];
@@ -87,7 +96,11 @@ async function loadAssets() {
 // ---- 畫圖 ----
 const cv = $("scr");
 setTimeout(() => applyBri(), 0);   // v36：亮度跟對話頁同一個設定
-const ctx = cv.getContext("2d");
+// v39：跟對話頁一樣，先畫在 240×320 的小畫布，再交給 CRT 放大
+const low = document.createElement("canvas");
+low.width = W; low.height = H;
+const ctx = low.getContext("2d");
+const CRT = window.makeCRT ? makeCRT(cv, low, W, H) : null, flat2d = CRT ? null : cv.getContext("2d");
 let S = 2;
 function fit() {
   const keysH = 46 + 12, barH = 44 + 12, hintH = 40 + 12;   // 跟對話頁完全一樣，兩頁的框才會一樣大
@@ -95,13 +108,12 @@ function fit() {
   const availW = Math.min(window.innerWidth - 20, 720);
   const scale = Math.max(1, Math.min(availW / W, availH / H));
   const dpr = window.devicePixelRatio || 1;
-  S = Math.max(1, Math.round(scale * dpr));
-  cv.width = W * S; cv.height = H * S;
+  S = CRT ? scale * dpr : Math.max(1, Math.floor(scale * dpr));
+  cv.width = Math.round(W * S); cv.height = Math.round(H * S);
   cv.style.width = (W * S / dpr) + "px";
   cv.style.height = (H * S / dpr) + "px";
   document.getElementById("bar").style.maxWidth = (W * S / dpr) + "px";
   document.getElementById("keys").style.width = (W * S / dpr) + "px";   // 五顆鍵不超出框的左右
-  ctx.imageSmoothingEnabled = false;
   const b = parseInt(localStorage.getItem("set_bri") || "3", 10);
   cv.style.filter = "brightness(" + (BRIGHT[b] || 100) / 100 + ")";
 }
@@ -202,27 +214,36 @@ function drawTopbar() {
   rect(0, 0, W, TOP_H, th.bg);
   const c = th.speak;
   for (let i = 0; i < 4; i++) pix(9, 7, WIFI, String(i), !online ? (i === 0 ? th.rec : th.dim) : c);
-  pix(140, 7, SPK, "#", c);
-  if (volume > 0) pix(140, 7, SPK, "1", c);
-  if (volume > 50) pix(140, 7, SPK, "2", c);
-  bold(FONT.chakra, String(volume), 154, 4, c);
-  bold(FONT.chakra, clock, 96, 4, c);
-  hatch(32, 9, 4, 6, 7, c);
+  const cw = textW(FONT.chakra, clock) + 1;
+  bold(FONT.chakra, clock, Math.round((W - cw) / 2), 4, th.ink);
+  // 音量：喇叭＋五格
+  pix(30, 7, SPK, "#", c);
+  for (let i = 0; i < 5; i++) rect(39 + i * 3, 14 - i, 2, 2 + i, volume > i * 20 ? c : th.line);
   const soc = battery ? battery.soc : -1, chg = battery ? battery.chg : false;
   const low = soc >= 0 && soc < 15 && !chg, bc = low ? th.rec : c;
   const s = soc < 0 ? "--" : String(soc);
-  const bw = textW(FONT.chakra, s) + 1, bx = W - 9 - bw;
-  bold(FONT.chakra, s, bx, 4, bc);
-  const ix = bx - 4 - 19, iy = 4 + Math.round(FONT.chakra.lh / 2) - 4;
-  rect(ix, iy, 17, 1, c); rect(ix, iy + 8, 17, 1, c); rect(ix, iy, 1, 9, c); rect(ix + 16, iy, 1, 9, c);
-  rect(ix + 17, iy + 3, 2, 3, c);
-  const sc = Math.max(0, Math.min(100, soc));
-  let fw = Math.round(13 * sc / 100);
-  if (soc > 0 && fw < 1) fw = 1;
+  const bw = textW(FONT.chakra, s) + 1, ix = W - 9 - 19, iy = 7;
+  bold(FONT.chakra, s, ix - 5 - bw, 4, low ? th.rec : th.ink);
+  rect(ix, iy, 17, 1, bc); rect(ix, iy + 8, 17, 1, bc); rect(ix, iy, 1, 9, bc); rect(ix + 16, iy, 1, 9, bc);
+  rect(ix + 17, iy + 3, 2, 3, bc);
+  const fw = soc > 0 ? Math.max(1, Math.round(13 * Math.min(100, soc) / 100)) : 0;
   if (chg) pix(ix + 6, iy + 2, BOLT, "#", c);
   rect(ix + 2, iy + 2, fw, 5, bc);
   if (chg) { ctx.save(); ctx.beginPath(); ctx.rect(ix + 2, iy + 2, fw, 5); ctx.clip(); pix(ix + 6, iy + 2, BOLT, "#", th.bg); ctx.restore(); }
+  rect(0, TOP_H - 1, W, 1, th.line);
+  rect(Math.round((W - cw) / 2) - 6, TOP_H - 1, cw + 12, 1, c);
 }
+// 四角括號：框住畫面，不再整圈壓在臉上
+function brackets(x, y, w, h, n, c) {
+  const r = x + w - 1, b = y + h - 1;
+  poly([[x, y + n], [x, y + 4], [x + 4, y], [x + n, y]], c); poly([[r - n, y], [r - 4, y], [r, y + 4], [r, y + n]], c);
+  poly([[x, b - n], [x, b - 4], [x + 4, b], [x + n, b]], c); poly([[r - n, b], [r - 4, b], [r, b - 4], [r, b - n]], c);
+}
+// 左上、右下切角的實心框
+function chip(x, y, w, h, k, c) { for (let r = 0; r < h; r++) { const a = Math.max(0, k - r), b = Math.max(0, k - (h - 1 - r)); rect(x + a, y + r, w - a - b, 1, c); } }
+function chipLine(x, y, w, h, k, c) { const r = x + w - 1, b = y + h - 1; poly([[x + k, y], [r, y], [r, b - k], [r - k, b], [x, b], [x, y + k], [x + k, y]], c); }
+// 資訊小框：深色底、左邊一條主色
+function panel(x, y, w, h, c) { rect(x, y, w, h, th.card, 0.88); rect(x, y, 2, h, c); rect(x + 2, y, 8, 1, c); rect(x + w - 6, y + h - 1, 6, 1, c); }
 
 // ============ 小工具 ============
 const RAR = ["N", "R", "SR", "SSR", "UR"];
@@ -1374,6 +1395,7 @@ function rows(p = pg) {
     R.push({ t: `跑馬燈：${on(tickOn())}`, c: th.ink, a: () => lsSet("adv_tick", tickOn() ? 0 : 1) });
     R.push({ t: `傷害數字：${on(numsOn())}`, c: th.ink, a: () => { lsSet("adv_num", numsOn() ? 0 : 1); if (!numsOn()) nums.length = 0; } });
     R.push({ t: `亮度：${BRI[bri]}%`, c: th.ink, a: () => { try { localStorage.setItem("set_bri", String((bri + 1) % BRI.length)); } catch (e) {} applyBri(); } });
+    if (CRT) R.push({ t: `CRT 效果：${["關閉", "柔和", "三原色", "粗三原色"][crtLevel()]}`, c: th.ink, a: () => { try { localStorage.setItem("set_crt", String((crtLevel() + 1) % 4)); } catch (e) {} } });   // v39
     R.push({ t: "關螢幕", c: th.ink, a: () => { closeList(); scrOff = true; } });
     R.push({ t: "離開冒險", c: th.ink, a: () => { location.href = "/web"; } });
     return R;
@@ -1532,10 +1554,10 @@ function grid(t) {
   const C9 = cells();
   C9.forEach((c, i) => {
     const x = GX + (i % 3) * (GC + GG), y = GY + Math.floor(i / 3) * (GC + GG), on = insp && insp.i === i;
-    rect(x, y, GC, GC, th.card, 0.9);
-    const fc = on ? th.accent : c.col;
-    rect(x, y, GC, 1, fc); rect(x, y + GC - 1, GC, 1, fc); rect(x, y, 1, GC, fc); rect(x + GC - 1, y, 1, GC, fc);
-    if (on) { rect(x - 2, y - 2, 5, 1, th.accent); rect(x - 2, y - 2, 1, 5, th.accent); rect(x + GC - 3, y + GC + 1, 5, 1, th.accent); rect(x + GC + 1, y + GC - 3, 1, 5, th.accent); }
+    chip(x, y, GC, GC, 6, on ? "#1E1D0C" : "rgba(14,16,24,.92)");
+    chipLine(x, y, GC, GC, 6, on ? th.accent : th.line);
+    rect(x + 8, y + GC - 5, GC - 16, 2, c.col);   // 稀有度：下面一條色
+    if (on) brackets(x - 3, y - 3, GC + 6, GC + 6, 9, th.accent);
     icon8(c.ic, x + 6, y + 6, 4, c.col);
     if (c.it && c.it.r >= 3 && Math.floor(t * 3) % 2) rect(x + GC - 5, y + 3, 2, 2, "#FFFFFF");
   });
@@ -1587,9 +1609,7 @@ function enemyIcon(x, y) {
 }
 function nameBox() {
   const b = battle, boss = b.boss;
-  rect(6, 30, 146, 26, th.card, 0.85);
-  const fc = boss ? th.rec : th.frame;
-  rect(6, 30, 146, 1, fc); rect(6, 55, 146, 1, fc); rect(6, 30, 1, 26, fc); rect(151, 30, 1, 26, fc);
+  panel(6, 30, 146, 26, boss ? th.rec : th.frame);
   enemyIcon(8, 32);
   text(FONT.cubic, clip(`${boss ? "BOSS " : ""}${b.name}`, 114), 34, 32, boss ? th.rec : th.ink);
   const hw = 112, f = Math.max(0, Math.min(1, b.hp));
@@ -1598,18 +1618,18 @@ function nameBox() {
 }
 // v35：跑馬燈（最近三則重點通知），跟敵人名牌同一款框，在名牌下面；每 3 秒往上滑一段
 const tickOn = () => lsGet("adv_tick", 1) !== 0;   // v36：冒險設定可以關掉跑馬燈
+const cur0 = (L) => L[tick.i % L.length];
 function tickBox() {
   const L = tick.L;
   if (!L.length || !tickOn()) return;
   const now = performance.now(), lh = FONT.cubic.lh, h = lh + 4;
   if (L.length > 1 && now - tick.at > TICK_MS) { tick.i = (tick.i + 1) % L.length; tick.at = now; }
-  rect(6, TK_Y, 228, h, th.card, 0.85);
-  rect(6, TK_Y, 228, 1, th.frame); rect(6, TK_Y + h - 1, 228, 1, th.frame); rect(6, TK_Y, 1, h, th.frame); rect(233, TK_Y, 1, h, th.frame);
+  panel(6, TK_Y, 228, h, cur0(L).c);
   ctx.save(); ctx.beginPath(); ctx.rect(8, TK_Y + 2, 224, lh); ctx.clip();
   const k = L.length > 1 ? Math.min(1, (now - tick.at) / 250) : 1, cur = L[tick.i % L.length], prev = L[(tick.i + L.length - 1) % L.length];
   const dy = Math.round((1 - k) * lh);
-  if (dy) text(FONT.cubic, prev.t, 10, TK_Y + 2 + dy - lh, prev.c);
-  text(FONT.cubic, cur.t, 10, TK_Y + 2 + dy, cur.c);
+  if (dy) text(FONT.cubic, prev.t, 12, TK_Y + 2 + dy - lh, prev.c);
+  text(FONT.cubic, cur.t, 12, TK_Y + 2 + dy, cur.c);
   ctx.restore();
 }
 const FACE_IM = new Image(); FACE_IM.src = ADV_FACE;
@@ -1617,21 +1637,21 @@ function heroBox() {
   // v36：血條左邊的晞亞小頭像（對話頁的人物圖裁頭縮小）
   rect(106, 213, 24, 24, th.card, 0.85);
   if (FACE_IM.complete && FACE_IM.naturalWidth) ctx.drawImage(FACE_IM, 107, 214, 22, 22);
-  rect(106, 213, 24, 1, th.frame); rect(106, 236, 24, 1, th.frame); rect(106, 213, 1, 24, th.frame); rect(129, 213, 1, 24, th.frame);
+  brackets(106, 213, 24, 24, 7, th.frame);
   // 等級移到下面的框，這裡只剩血條
   rect(132, 228, 102, 9, th.card, 0.85);
-  rect(132, 228, 102, 1, th.frame); rect(132, 236, 102, 1, th.frame); rect(132, 228, 1, 9, th.frame); rect(233, 228, 1, 9, th.frame);
   const f = battle.heroHp;
   rect(136, 231, 94, 3, "#1A2230");
   rect(136, 231, Math.round(94 * f), 3, f < 0.3 ? th.rec : "#00FF9C");
+  for (let i = 1; i < 10; i++) rect(136 + i * 94 / 10 | 0, 231, 1, 3, th.card);   // 分成十格
 }
 function iconStrip(t) {
   const w = SV.eq.gun || SV.eq.blade, wic = SV.eq.gun ? "gun" : "blade";
   const boxes = [[w ? RCOL[w.r] : th.dim, wic, flashW], [SV.veh.i ? th.accent : th.dim, "veh", flashV]];
   boxes.forEach(([c, ic, fl], i) => {
     const x = 196 + i * 20, y = 34, now = performance.now(), on = fl > now && Math.floor(now / 150) % 2;
-    rect(x, y, 18, 18, on ? c : th.card, on ? 1 : 0.85);
-    rect(x, y, 18, 1, c); rect(x, y + 17, 18, 1, c); rect(x, y, 1, 18, c); rect(x + 17, y, 1, 18, c);
+    if (on) chip(x, y, 18, 18, 3, c); else chip(x, y, 18, 18, 3, "rgba(14,16,24,.88)");
+    chipLine(x, y, 18, 18, 3, c);
     icon8(ic, x + 1, y + 1, 2, on ? th.bg : c);
   });
   starBox();
@@ -1647,8 +1667,7 @@ function starProg() {
 function starBox() {
   const x = 176, y = 34, now = performance.now(), fl = flashS > now, on = fl && Math.floor(now / 150) % 2;
   const P = starProg(), lit = fl ? 5 : P.n, c = "#00FF9C", fc = lit ? c : th.dim;
-  rect(x, y, 18, 18, on ? c : th.card, on ? 1 : 0.85);
-  rect(x, y, 18, 1, fc); rect(x, y + 17, 18, 1, fc); rect(x, y, 1, 18, fc); rect(x + 17, y, 1, 18, fc);
+  chip(x, y, 18, 18, 3, on ? c : "rgba(14,16,24,.88)"); chipLine(x, y, 18, 18, 3, fc);
   const cx = x + 9, cy = y + 9, ink = on ? th.bg : c;
   for (let i = 0; i < 10; i++) { const a = STAR[i], b = STAR[(i + 1) % 10]; line(cx + a[0], cy + a[1], cx + b[0], cy + b[1], th.dim); }
   for (let k = 0; k < lit; k++) {   // 亮的角：角的兩條邊＋往中心的一條線
@@ -1706,14 +1725,16 @@ function drawNums() {   // 畫在戰鬥小畫布 g 上（跟工牌一樣，放�
   }
 }
 function drawBox(t) {
-  rect(BOX_X, BOX_Y, BOX_W, BOX_H, th.card, 0.85);
+  const by1 = 311, bh1 = by1 - BOX_Y + 1;
+  rect(BOX_X, BOX_Y, BOX_W, bh1, "#0A0D15", 0.92);
+  rect(BOX_X, BOX_Y, 2, bh1, th.frame);
   const lx = BOX_X + BOX_PAD, now = performance.now();
-  ctx.save(); ctx.beginPath(); ctx.rect(BOX_X, BOX_Y, BOX_W, BOX_H); ctx.clip();
+  ctx.save(); ctx.beginPath(); ctx.rect(BOX_X, BOX_Y, BOX_W, 55); ctx.clip();
   if (toast) {
     const L = toast.pages[toast.i];
     L.forEach((s, i) => text(FONT.cubic, s, lx, BOX_Y + BOX_PAD + i * LINE_PX, i ? th.ink : toast.c));
     const k = 1 - Math.max(0, toast.until - now) / toast.ms;
-    rect(BOX_X + 2, BOX_Y + BOX_H - 3, Math.round((BOX_W - 4) * k), 1, toast.c, 0.6);
+    rect(BOX_X + 2, BOX_Y + 53, Math.round((BOX_W - 4) * k), 1, toast.c, 0.6);
   } else if (insp && SV) {
     if (insp.i >= 9) {   // 九宮格最後一站：離開（按確認回選單）
       const y = BOX_Y + BOX_PAD;
@@ -1732,46 +1753,44 @@ function drawBox(t) {
       if (!r) continue;
       const y = BOX_Y + BOX_PAD + i * LINE_PX, cur = sel >= 0 && top0 + i === sel;
       const pulse = r.hot && Math.floor(t * 2) % 2;
-      if (cur) rect(BOX_X + 4, y - 1, BOX_W - 8, LINE_PX, pulse ? th.rec : th.sel_bg);
+      if (cur) chip(BOX_X + 4, y - 1, BOX_W - 9, LINE_PX, 4, pulse ? th.rec : th.sel_bg);
       const rc = r.fl ? (Math.floor(t * 2.5) % 2 ? th.rec : th.accent) : r.c || th.ink;
       text(FONT.cubic, clip(r.t, LABEL_W - 4), lx, y, cur ? th.sel_ink : rc);
     }
     if (R.length > ROWS) {   // 捲軸
-      const h = Math.max(6, Math.round((BOX_H - 12) * ROWS / R.length)), y = BOX_Y + 6 + Math.round((BOX_H - 12 - h) * top0 / Math.max(1, R.length - ROWS));
-      rect(BOX_X + BOX_W - 3, y, 1, h, th.accent);
+      const tr = 44, h = Math.max(6, Math.round(tr * ROWS / R.length)), y = BOX_Y + 8 + Math.round((tr - h) * top0 / Math.max(1, R.length - ROWS));
+      rect(BOX_X + BOX_W - 4, BOX_Y + 8, 1, tr, th.line); rect(BOX_X + BOX_W - 5, y, 3, h, th.accent);
     }
   }
   ctx.restore();
-  const c = th.frame;
-  poly([[BOX_X, BOX_Y], [BOX_X + BOX_W - 9, BOX_Y], [BOX_X + BOX_W - 1, BOX_Y + 8], [BOX_X + BOX_W - 1, BOX_Y + BOX_H - 1],
-    [BOX_X + 8, BOX_Y + BOX_H - 1], [BOX_X, BOX_Y + BOX_H - 9], [BOX_X, BOX_Y]], c);
-  line(BOX_X + BOX_W + 2, BOX_Y + 12, BOX_X + BOX_W + 2, BOX_Y + BOX_H - 20, c);
-  hatch(BOX_X + 150, BOX_Y + BOX_H + 1, 5, 3, 6, c);
-  // 名牌跟對話頁一樣寫晞亞811；旁邊是頁名（同樣大小、外框款，提示目前選項在哪一類），再旁邊五個小格是頁數（有新東西會閃）
-  const nm = TAG, nw = textW(FONT.cubic, nm), lh = FONT.cubic.lh + 2;
-  rect(BOX_X + 8, BOX_Y - 9, nw + 12, lh, th.accent);
-  text(FONT.cubic, nm, BOX_X + 14, BOX_Y - 8, th.sel_ink);
-  const qx = BOX_X + 8 + nw + 12 + 4, pn = pg === SETPG ? "設定" : PAGES[pg], qw = textW(FONT.cubic, pn) + 12;
-  rect(qx, BOX_Y - 9, qw, lh, th.card);
-  rect(qx, BOX_Y - 9, qw, 1, th.accent); rect(qx, BOX_Y - 10 + lh, qw, 1, th.accent); rect(qx, BOX_Y - 9, 1, lh, th.accent); rect(qx + qw - 1, BOX_Y - 9, 1, lh, th.accent);
-  text(FONT.cubic, pn, qx + 6, BOX_Y - 8, th.accent);
-  const px0 = qx + qw + 5;
+  // 框線：下緣在進度格的位置留缺口（跟對話頁的愛心一樣）
+  const c = th.frame, x1 = BOX_X + BOX_W - 1, hx = 61;
+  rect(BOX_X, BOX_Y, BOX_W, 1, c); rect(x1, BOX_Y, 1, 16, c); rect(x1, by1 - 8, 1, 9, c); rect(x1, BOX_Y + 16, 1, bh1 - 25, th.line);
+  rect(BOX_X, by1, W / 2 - hx - BOX_X, 1, c); rect(W / 2 + hx, by1, x1 - W / 2 - hx + 1, 1, c);
+  rect(W / 2 - hx, by1 - 3, 1, 7, c); rect(W / 2 + hx, by1 - 3, 1, 7, c);
+  // 名牌、頁名、頁數小格（有新東西會閃）
+  const ny = BOX_Y - 11, nw = textW(FONT.cubic, TAG) + 16;
+  chip(BOX_X, ny, nw, 17, 5, th.accent);
+  text(FONT.cubic, TAG, BOX_X + 9, ny + 2, th.sel_ink);
+  const qx = BOX_X + nw + 3, pn = pg === SETPG ? "設定" : PAGES[pg], qw = textW(FONT.cubic, pn) + 14;
+  chip(qx, ny, qw, 17, 4, th.card); chipLine(qx, ny, qw, 17, 4, c);
+  text(FONT.cubic, pn, qx + 7, ny + 2, th.ink);
+  pipX = qx + qw + 5;
   for (let p = 0; p < PAGES.length; p++) {
-    const x = px0 + p * 6, y = BOX_Y - 4, nw2 = hasNew(p);
-    if (p === pg) rect(x, y, 4, 4, th.accent);
-    else if (nw2 && Math.floor(t * 3) % 2) rect(x, y, 4, 4, th.rec);
-    else { const c2 = nw2 ? th.rec : th.dim; rect(x, y, 4, 1, c2); rect(x, y + 3, 4, 1, c2); rect(x, y, 1, 4, c2); rect(x + 3, y, 1, 4, c2); }
+    const x = pipX + p * 7, y = ny + 6, nw2 = hasNew(p);
+    if (p === pg) rect(x, y - 1, 5, 7, th.accent);
+    else rect(x, y, 5, 5, nw2 ? (Math.floor(t * 3) % 2 ? th.rec : "#6B1734") : "#3A3A2C");
   }
   if (SV) {   // 右邊：等級和經驗條（關卡進度看最下面的 10 格）
-    const st = `Lv.${SV.lv}`, sw = textW(FONT.cubic, st), bw = Math.max(52, sw + 12), bh = FONT.cubic.lh + 4, right = BOX_X + BOX_W - 8, bx = right - bw, by = BOX_Y - 9;
-    rect(bx, by, bw, bh, th.card);
-    rect(bx, by, bw, 1, c); rect(bx, by + bh - 1, bw, 1, c); rect(bx, by, 1, bh, c); rect(right - 1, by, 1, bh, c);
-    text(FONT.cubic, st, bx + 6, by, th.accent);
+    const st = `Lv.${SV.lv}`, sw = textW(FONT.cubic, st), bw = Math.max(52, sw + 16), bx = x1 - bw + 1;
+    chip(bx, ny, bw, 17, 5, th.card); chipLine(bx, ny, bw, 17, 5, c);
+    text(FONT.cubic, st, bx + 8, ny, th.ink);
     const xf = Math.max(0, Math.min(1, SV.xp / Math.max(1, SV.xpNeed)));
-    rect(bx + 4, by + 14, bw - 8, 2, "#1A2230");
-    rect(bx + 4, by + 14, Math.round((bw - 8) * xf), 2, th.accent);
+    rect(bx + 7, ny + 13, bw - 15, 2, th.line);
+    rect(bx + 7, ny + 13, Math.round((bw - 15) * xf), 2, th.accent);
   }
 }
+let pipX = 140;   // 頁數小格從哪裡開始（點畫面跳頁用）
 // 進度：原本愛心那一列，10 個往右斜的平行四邊形（每個 9x8、間隔 2）
 const PB_N = 10, PB_W = 9, PB_H = 8, PB_G = 2, PB_Y = 306, PB_X = W / 2 - (PB_N * PB_W + (PB_N - 1) * PB_G) / 2;
 function block(x, y, fill, c, outline) {
@@ -1805,10 +1824,9 @@ function drawProgress(t) {
 const SCAN_A = 0.38;
 function scanlines() { ctx.fillStyle = "rgba(0,0,0," + SCAN_A + ")"; for (let y = BT + 1 - (BT % 2 ? 1 : 0); y < BT + BH; y += 2) ctx.fillRect(0, y, W, 1); }
 function render(t) {
-  ctx.setTransform(S, 0, 0, S, 0, 0);
   ctx.imageSmoothingEnabled = false;
   rect(0, 0, W, H, th.bg);
-  if (scrOff) { rect(0, 0, W, H, "#000000"); return; }   // v36：冒險設定的「關螢幕」
+  if (scrOff) { rect(0, 0, W, H, "#000000"); return present(); }   // v36：冒險設定的「關螢幕」
   if (SV) {
     bg(SV.stage.scene, t);
     g.clearRect(0, 0, 120, 112);
@@ -1820,15 +1838,22 @@ function render(t) {
     const sh = battle.shake > 0 ? Math.round(Math.random() * 2 - 1) * 2 : 0;
     ctx.save(); ctx.beginPath(); ctx.rect(1, BT, W - 2, BH); ctx.clip();
     ctx.drawImage(sp, 0, 0, 120, 112, sh, BT, 240, 224);
-    scanlines();
+    if (!CRT) scanlines();   // 有 CRT 就由它統一處理
     ctx.restore();
     nameBox(); tickBox(); heroBox(); iconStrip(t);
     if (pg === 2) grid(t);
   }
   drawTopbar();
-  screenFrame(TOP_H + 1, th.speak);
+  brackets(3, TOP_H + 3, W - 6, BOX_Y - TOP_H - 19, 8, th.frame);
   drawBox(t);
   drawProgress(t);
+  present();
+}
+let skip = false;
+function present() {
+  if (CRT) { skip = !skip; if (!skip) CRT(battle.shake > 0 ? 5 : 0, S, crtLevel()); return; }   // 每兩格送一次，手機比較不燙
+  flat2d.imageSmoothingEnabled = false;
+  flat2d.drawImage(low, 0, 0, cv.width, cv.height);
 }
 
 // ---- 按鍵：▲▼ 選擇、確認執行；按住 ▼ 換頁；按住 ▲ 2 秒回到晞亞 ----
@@ -1926,10 +1951,10 @@ cv.addEventListener("pointercancel", dragEnd);
 cv.addEventListener("pointerdown", (e) => {
   const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;
   if (anyKeyEatsToast()) return;
-  const nw = textW(FONT.cubic, TAG), px0 = BOX_X + 8 + nw + 12 + 5;
+  const px0 = pipX - 3;
   if (y >= BOX_Y - 12 && y < BOX_Y + 6) {
-    if (x >= BOX_X + 4 && x < px0) { setPage(pg + 1); return; }
-    if (x >= px0 && x < px0 + PAGES.length * 7 + 2) { setPage(Math.floor((x - px0) / 7)); return; }
+    if (x >= BOX_X && x < px0) { setPage(pg + 1); return; }
+    if (x >= px0 && x < px0 + PAGES.length * 7 + 3) { setPage(Math.min(PAGES.length - 1, Math.floor((x - px0) / 7))); return; }
   }
   if (pg === 2 && y >= BT && y < BT + BH) {
     const i = gridHit(x, y);

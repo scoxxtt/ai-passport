@@ -62,7 +62,7 @@ import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很�
 import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
 import { choiceById, choiceMatch, choicePick, CHOICE_TTL, CHOICE_ASK_RE } from "./choices.js";   // v38：選項對話
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
-import { WEB_HTML, WEB_APP } from "./webui.js";
+import { WEB_HTML, WEB_APP, WEB_CRT } from "./webui.js";
 import { WEB_ASSETS } from "./webassets.js";
 import { gameRoom, gameKeys, gameBadge } from "./game.js";   // v26：晞亞放置冒險（網頁公測）
 const GDEV = new Map();   // v28：每台工牌上次看到的開發者模式（記憶體快取，有變才寫進儲存）
@@ -71,7 +71,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v38";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v39";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -1460,6 +1460,9 @@ async function handleWeb(request, env, url) {
   if (request.method === "GET" && url.pathname === "/web/app.js") {
     return new Response(WEB_APP.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
   }
+  if (request.method === "GET" && url.pathname === "/web/crt.js") {   // v39：三頁共用的 CRT 效果
+    return new Response(WEB_CRT, { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
+  }
   if (request.method === "GET" && url.pathname === "/web/assets.json") {
     return new Response(WEB_ASSETS, { headers: { "content-type": "application/json; charset=utf-8", ...forever } });
   }
@@ -1471,7 +1474,7 @@ async function handleWeb(request, env, url) {
     return new Response(JSON.stringify(GAME_ART || {}), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-cache" } });
   }
   if (request.method === "GET" && (url.pathname === "/web/chart" || url.pathname === "/web/chart/")) {   // v38 命盤頁：頁面本身沒有資料，資料要登入
-    return new Response(CHART_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
+    return new Response(CHART_HTML.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY" } });
   }
   if (!env.WEB_PASSWORD) return json({ error: "WEB_PASSWORD not set" }, 503);
   if (!deviceAllowed(env, id) || !env.TALK) return json({ error: "no device" }, 500);

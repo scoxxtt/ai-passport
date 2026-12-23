@@ -106,11 +106,11 @@ with open(OUT, "w", encoding="utf-8") as f:
     f.write("export const WEB_ASSETS = " + json.dumps(body) + ";\n")
 print("wrote", OUT, len(body), "bytes")
 
-# 網頁本身（tools/passport-relay/web/index.html、app.js）也包成 JS 模組，Worker 直接送出。改了這兩個檔要重跑這支。
+# 網頁本身（tools/passport-relay/web/index.html、app.js、crt.js）也包成 JS 模組，Worker 直接送出。改了這幾個檔要重跑這支。
 WEB = os.path.join(ROOT, "tools", "passport-relay", "web")
 UI = os.path.join(ROOT, "tools", "passport-relay", "src", "webui.js")
 with open(UI, "w", encoding="utf-8") as f:
     f.write("// 由 tools/avatar/make_web_assets.py 從 tools/passport-relay/web/ 產生，請勿手改。\n")
-    for name, fn in (("WEB_HTML", "index.html"), ("WEB_APP", "app.js")):
+    for name, fn in (("WEB_HTML", "index.html"), ("WEB_APP", "app.js"), ("WEB_CRT", "crt.js")):
         f.write("export const %s = %s;\n" % (name, json.dumps(open(os.path.join(WEB, fn), encoding="utf-8").read(), ensure_ascii=False)))
 print("wrote", UI)
