@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- 由 tools/make_chart_page.mjs 從 chart.src.html 和 chartcalc.js 產生，請勿手改 -->
+<!-- 由 tools/make_chart_page.mjs 從 chart.src.html、chartcalc.js、chartread.js 產生，請勿手改 -->
 <html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#05060A">
@@ -37,7 +37,7 @@ button:disabled{opacity:.5;cursor:default}
 #wheel svg{display:block;width:100%;max-width:460px;margin:0 auto}
 #wheel text{font-family:inherit;text-anchor:middle;dominant-baseline:central}
 .zw{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px}
-.pl{border:1px solid var(--line);min-height:104px;padding:4px 5px;display:flex;flex-direction:column;font-size:12px;line-height:1.35;background:var(--bg)}
+.pl,button.pl{border:1px solid var(--line);min-height:104px;padding:4px 5px;display:flex;flex-direction:column;font-size:12px;line-height:1.35;background:var(--bg)}
 .pl.ming{border-color:var(--p);box-shadow:inset 0 0 0 1px var(--p)}
 .pl .maj{color:var(--y);font-size:13px}.pl .min{color:var(--dim)}
 .pl i{font-style:normal;color:var(--p);font-size:11px}
@@ -47,7 +47,21 @@ button:disabled{opacity:.5;cursor:default}
 .mid{grid-column:2/4;grid-row:2/4;padding:8px;font-size:13px;line-height:1.6;align-self:center;text-align:center;overflow-wrap:anywhere}
 .mid em{font-style:normal;color:var(--dim);font-size:12px;display:block}
 dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}
-.scroll{overflow-x:auto}
+.pick{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0}
+.pick button{padding:5px 0;width:38px;clip-path:none;border-color:var(--line);color:var(--ink);background:var(--bg)}
+.pick button.up{width:auto;padding:5px 10px}
+.pick button[aria-pressed=true]{background:var(--c);color:var(--bg);border-color:var(--c);font-weight:700}
+.read{margin-top:12px;background:var(--card);border-left:2px solid var(--y);padding:12px 14px;min-height:180px}
+.read b{color:var(--y);display:block;margin-bottom:4px}.read p{margin:0 0 7px}
+button.pl{font-family:inherit;font-size:12px;color:var(--ink);clip-path:none;text-align:left;cursor:pointer;border-radius:0;min-width:0}
+button.pl.ming{border-color:var(--p)}
+button.pl.on{background:#0B2A33;box-shadow:inset 0 0 0 1px var(--c)}button.pl:hover{background:#0A1C24}
+button.pl:focus-visible{outline:2px solid var(--y);outline-offset:-2px}
+.pl .none{color:var(--dim)}
+#wheel g.hit{cursor:pointer}
+dd .plain{color:var(--ink)}dd details{margin-top:4px;color:var(--dim)}dd summary{cursor:pointer;color:var(--c);font-size:13px}
+#xiaText{white-space:pre-line;margin:0 0 12px;max-width:44em}#xiaText:empty{display:none}
+.note{color:var(--dim);font-size:13px}
 </style></head><body><main>
 <header><h1>命盤</h1><a href="/web">← 回去找晞亞</a></header>
 <div id="msg" role="status">讀取中…</div>
@@ -73,6 +87,7 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
 <div id="view" hidden>
   <div class="two"><section class="box"><h2>西洋星盤</h2><div id="wheel"></div></section>
   <section class="box"><h2>紫微十二宮</h2><div id="zw"></div></section></div>
+  <section class="box" id="xia"><h2>晞亞的解讀</h2><p id="xiaText"></p><div class="acts"><button class="go" id="bXia">叫晞亞解讀</button></div><small id="xiaNote">她會把整張盤串起來講。按一次用一次免費 AI 額度，講過的會存著。</small></section>
   <section class="box"><dl id="txt"></dl><small id="till"></small></section>
   <div class="acts"><button id="bEdit">修改出生資料</button><button id="bRe">重新排盤</button><button id="bDel" class="del">刪除我的命盤</button></div>
 </div>
@@ -152,6 +167,8 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
   }
 
   const stars = (p) => p.majorStars.map((s) => s.name).join("、");
+  const opp = (a, p) => a.palaces[(a.palaces.indexOf(p) + 6) % 12];
+  const starsOf = (a, p) => stars(p) || `空宮，借${palaceSay(opp(a, p).name)}的${stars(opp(a, p))}`;   // v40：空宮借對面那一宮
   const palaceSay = (n) => (/宮$/.test(n) ? n : n + "宮");
   function ziwei(iztro, birth) {
     const c = clock(birth), yd = birth.yd === "exact" ? "exact" : "normal";
@@ -172,7 +189,7 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
     const p = a.palaces[x.index];
     const where = (name) => { const q = a.palaces.find((o) => [...o.majorStars, ...o.minorStars].some((s) => s.name === name)); return q ? palaceSay(q.name) : ""; };
     const m = x.mutagen.map((s, i) => { const w = where(s); return w ? `${s}化${MUT[i]}在${w}` : ""; }).filter(Boolean);
-    return `${label}${x.heavenlyStem}${x.earthlyBranch}，命宮走到本命${palaceSay(p.name)}（${stars(p) || "沒有主星"}）；${m.join("、")}。`;
+    return `${label}${x.heavenlyStem}${x.earthlyBranch}，命宮走到本命${palaceSay(p.name)}（${starsOf(a, p)}）；${m.join("、")}。`;
   }
 
   function natalText(west, zw, a) {
@@ -183,9 +200,9 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
     if (asp.length) out.push("主要相位：" + asp.map((x) => `${P[x.a].n}${x.t}${P[x.b].n}`).join("、") + "。");
     if (zw) {
       const all = a.palaces, body = all.find((p) => p.isBodyPalace), soul = all.find((p) => p.name === "命宮");
-      const bright = (p) => p.majorStars.map((s) => s.name + (s.mutagen ? "化" + s.mutagen : "")).concat(p.minorStars.filter((s) => s.mutagen).map((s) => s.name + "化" + s.mutagen)).join("、") || "沒有主星";
+      const bright = (p) => p.majorStars.map((s) => s.name + (s.mutagen ? "化" + s.mutagen : "")).concat(p.minorStars.filter((s) => s.mutagen).map((s) => s.name + "化" + s.mutagen)).join("、");
       out.push(`紫微斗數（${zw.yd === "exact" ? "立春" : "農曆年"}換年）：${zw.gz.split(" ")[0]}年、屬${zw.zodiac}、${zw.ju}，命宮在${soul.earthlyBranch}、身宮在${palaceSay(body.name)}。`);
-      out.push("十二宮主星：" + all.map((p) => `${palaceSay(p.name)}${bright(p)}`).join("；") + "。");
+      out.push("十二宮主星：" + all.map((p) => `${palaceSay(p.name)}${p.majorStars.length ? "" : starsOf(a, p) + (bright(p) ? "、" : "")}${bright(p)}`).join("；") + "。");
     }
     return out.join("\n");
   }
@@ -199,7 +216,7 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
     const west = western(A, birth);
     let a = null, zw = null;
     if (birth.time) ({ a, zw } = ziwei(iztro, birth));
-    const out = { v: 1, made: today, birth, west, zw, natal: natalText(west, zw, a), decadal: "", days: {}, months: {}, years: {} };
+    const out = { v: 1, rev: 2, made: today, birth, west, zw, natal: natalText(west, zw, a), decadal: "", days: {}, months: {}, years: {} };
 
     const fill = (date) => {   // 紫微：流年、流月的文字（同一段只寫一次），回傳這天的資料
       const h = a.horoscope(date, 6);   // 6 = 午時（台灣中午）
@@ -253,6 +270,104 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
 });
 </script>
 <script>
+// chartread.js：v40 命盤的固定解析（不用問 AI）。每顆星、每一宮的說法先寫好，照盤面挑出來組合。
+// 瀏覽器：self.ChartRead；Node：require 進來測試。傳統說法，寫得白話一點，不給健康、投資建議。
+(function (root, make) {
+  if (typeof module === "object" && module.exports) module.exports = make();
+  else root.ChartRead = make();
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+  const SIGNS = ["牡羊", "金牛", "雙子", "巨蟹", "獅子", "處女", "天秤", "天蠍", "射手", "摩羯", "水瓶", "雙魚"];
+  // ---- 西洋：太陽、月亮、上升各自寫，其他行星用「管什麼＋怎麼做」組 ----
+  const SUN = ["想到就做，喜歡當第一個動手的人。衝勁是你的本錢，等待最磨你。", "求穩、重質感，決定了就慢慢做到好。別人催不動你，你也不愛一直換。", "好奇心強，什麼都想知道一點。靠聊天和換題目充電，同一件事做太久會悶。", "重感情、念舊，先照顧自己人。外表看起來沒事，其實都記在心裡。", "做事要有樣子，也希望被看見。對自己人很大方，最怕被當空氣。", "看得到別人漏掉的細節，習慣把事情弄到對。對自己的標準常常比對別人更嚴。", "在意公平和感覺對不對，擅長把兩邊拉到一起。難的是自己做決定。", "要嘛不投入，投入就很深。看人很準，不太說破，心事也不輕易讓人知道。", "喜歡往外跑、往前看，講話直接。被綁住會難受，有遠一點的目標就有勁。", "耐得住，願意一步一步爬。習慣先把責任扛起來，也容易忘記休息。", "看事情先抽離一步，想法跟別人不太一樣，也不急著被認同。喜歡新東西，討厭照本宣科。", "感受力強，很容易讀到別人的情緒。想像力是強項，界線要自己記得畫。"];
+  const MOON = ["情緒來得快、去得也快。不開心的時候，動一動比講道理有用。", "需要熟悉的東西才安心：固定的作息、喜歡的食物、老地方。", "心情不好會想講出來，或找別的事分心。講完通常就好一半。", "很需要被放在心上。一句關心記很久，一句冷淡也記很久。", "難過時不想被可憐，想被肯定。有人真心稱讚，馬上回血。", "心煩時會開始整理東西、找問題。安全感來自事情都在掌握中。", "怕衝突，常常先顧氣氛，自己的不舒服晚一點才發現。", "感受很深但不說。信任要時間建立，一旦被騙就很難回頭。", "心煩就想出門、看遠一點的東西。給你空間，你自己會好。", "習慣自己消化，不想麻煩別人。其實你也可以喊累。", "情緒來了會先退開，用想的處理。不是冷淡，是需要自己待一下。", "很容易被氣氛影響。獨處、音樂、睡一覺，對你特別有用。"];
+  const ASC = ["給人的第一印象是直接、有精神，走路講話都快。", "看起來沉穩、好相處，步調不急。", "看起來反應快、話題多，比實際年齡輕。", "一開始有點保護色，熟了才發現很會照顧人。", "一進場就有存在感，不說話也看得到你。", "看起來安靜、仔細，先觀察再開口。", "給人舒服、有禮貌的感覺，不太有攻擊性。", "有點神祕，眼神很有力，別人不太敢隨便開玩笑。", "看起來隨和、開朗，像什麼都能聊。", "看起來穩重、可靠，甚至有點嚴肅。", "有自己的風格，親切但有一點距離。", "看起來柔和、有點迷糊，讓人想靠近。"];
+  const STYLE = ["快、直接，先做再說", "慢慢來，要穩、要實際", "靠聊、靠想，喜歡同時試很多種", "看感覺，熟了才放開", "要做得漂亮、有自己的樣子", "講究細節，會一直修到對", "找平衡，會先看對方的反應", "專注又徹底，不做表面", "往大的、遠的地方想", "有計畫，照步驟來", "走自己的路，不照慣例", "憑直覺，跟著感覺走"];
+  const ROLE = { 水: ["想事情和講話", "水星"], 金: ["喜歡什麼、怎麼對人好", "金星"], 火: ["怎麼行動、怎麼生氣", "火星"], 木: ["哪裡容易有機會", "木星"], 土: ["哪裡要花時間學、要扛責任", "土星"], 天: ["哪裡會想打破規則（同一世代的人差不多）", "天王星"], 海: ["哪裡有夢想，也容易看不清（同一世代的人差不多）", "海王星"], 冥: ["哪裡會經歷大的改變（同一世代的人差不多）", "冥王星"] };
+  const HOUSE = ["自己、外表和給人的印象", "收入和自己擁有的東西", "溝通、學習、兄弟姊妹和身邊的人", "家和內心的根", "創作、玩樂和戀愛", "日常工作和生活習慣", "伴侶、合作對象和一對一的關係", "跟別人共享的資源、很深的信任", "遠行、進修和看世界的方式", "事業、名聲和別人眼中的你", "朋友、社群和未來的目標", "獨處、休息和不太說出口的部分"];
+  const RETRO = "逆行：這部分的力量比較往內走，會多想幾次、晚一點才表現出來，不是壞事。";
+  const ASPECT = { 合: "兩股力量綁在一起，會一起出現", 六合: "互相幫得上忙，主動一點就用得到", 三分: "天生就順，常常不自覺在用", 四分: "會互相卡住，也因此逼你想辦法", 對分: "像拔河，常要在兩邊之間找平衡" };
+  const SHORT = { 太陽: "你是誰", 月亮: "內心的感受", 水星: "想法和溝通", 金星: "喜好和感情", 火星: "行動力", 木星: "機會", 土星: "責任和限制", 天王星: "變化", 海王星: "想像", 冥王星: "深層的改變", 上升: "給人的感覺" };
+
+  function planet(west, i) {
+    const p = west.planets[i], s = Math.floor(p.lon / 30), body = [];
+    if (i === 0) body.push("太陽代表你的核心。" + SUN[s]);
+    else if (i === 1) body.push("月亮代表你私底下的情緒。" + MOON[s] + (west.moonUnsure ? "（那天月亮換過星座，沒有出生時間就不能確定。）" : ""));
+    else body.push(`${p.n}看的是${ROLE[p.k][0]}。落在${SIGNS[s]}，你的方式是：${STYLE[s]}。`);
+    if (p.house) body.push(`在第 ${p.house} 宮，主要用在：${HOUSE[p.house - 1]}。`);
+    if (p.retro) body.push(RETRO);
+    const a = west.aspects.filter((x) => x.a === i || x.b === i).sort((x, y) => x.off - y.off).slice(0, 2);
+    for (const x of a) { const o = west.planets[x.a === i ? x.b : x.a]; body.push(`跟${o.n}${x.t}：「${SHORT[p.n]}」和「${SHORT[o.n]}」${ASPECT[x.t]}。`); }
+    return { title: `${p.n}・${SIGNS[s]} ${Math.floor(p.lon % 30)}°`, body };
+  }
+  function rising(west) {
+    const s = Math.floor(west.asc / 30), m = Math.floor(west.mc / 30);
+    return { title: `上升・${SIGNS[s]} ${Math.floor(west.asc % 30)}°`, body: ["上升是別人第一眼看到的你。" + ASC[s], `天頂在${SIGNS[m]}：在工作和外面的場合，你走的路線是${STYLE[m]}。`] };
+  }
+
+  // ---- 紫微：每顆主星六種說法（自己、感情、工作、錢、人際、內心）----
+  const K = { self: 0, love: 1, work: 2, money: 3, ppl: 4, mind: 5 };
+  const STAR = {
+    紫微: ["有主見、愛面子，習慣自己做主，也扛得起場面。", "希望對方尊重你，要的是能並肩的人。", "適合帶頭或獨當一面，被管太細會悶。", "花錢看格調，該花的不手軟。", "身邊容易有能幹或強勢的人。", "心裡有標準，不太願意將就。"],
+    天機: ["腦筋轉得快，喜歡研究和想辦法，也容易想太多。", "要聊得來才有感覺，心思變化多。", "適合企劃、分析、動腦和常有新東西的工作。", "錢靠點子和技術來，進出比較活。", "身邊的人聰明、變動多，來來去去。", "腦袋停不太下來，睡前特別會想。"],
+    太陽: ["熱心、大方，喜歡照亮別人，常常先付出。", "對喜歡的人很主動，也容易太操心。", "適合要露面、要影響別人的工作。", "賺得到名聲，錢常花在別人身上。", "願意幫人，也容易遇到愛出頭的人。", "閒不下來，做事才有踏實感。"],
+    武曲: ["剛毅、務實，說到做到，講話比較硬。", "用行動表示，不太會說好聽話。", "適合講求執行和成果的工作，越有壓力越做得出來。", "對錢很有概念，靠自己一筆一筆賺。", "朋友不多但實在，不喜歡拐彎抹角。", "習慣自己扛，不太說心事。"],
+    天同: ["隨和、有童心，懂得享受，不愛跟人爭。", "重視相處舒服，喜歡被疼。", "適合氣氛好、能發揮創意的地方，太競爭會沒勁。", "夠用就好，花在吃喝玩樂的比例不低。", "人緣不錯，相處起來沒有壓力。", "容易滿足，但也容易拖。"],
+    廉貞: ["個性鮮明、好惡清楚，有魅力，也有自己的原則。", "感情濃烈，喜歡就很投入，也會在意輸贏。", "適合有挑戰、要應變、要跟人周旋的工作。", "敢拚也敢花，起伏比較大。", "交友圈廣，關係常常又近又複雜。", "心裡戲比外表多，不服輸。"],
+    天府: ["穩重、有氣度，做事留後路，讓人安心。", "找的是能一起過日子的人。", "適合管理、守成、把東西管好的位置。", "會存、會規劃，不太冒險。", "身邊的人可靠，幫得上忙。", "要有餘裕才覺得安全。"],
+    太陰: ["細膩、溫和，重感覺，也重生活品質。", "體貼、會替對方想，也希望對方看得懂暗示。", "適合需要美感、耐心或幕後規劃的工作。", "慢慢累積型，錢留得住。", "跟人相處柔軟，女性緣好。", "情緒藏得住，需要自己的空間。"],
+    貪狼: ["多才多藝、好奇心重，什麼都想試，很會跟人打成一片。", "桃花和話題都多，怕無聊。", "適合跟人接觸、有變化、要靠魅力的工作。", "想賺的念頭強，來得快花得也快。", "交際廣，各種圈子都有朋友。", "想要的很多，選一個最難。"],
+    巨門: ["觀察力強、會質疑，嘴巴是武器也是專長。", "有話要講開，悶著最傷感情。", "適合靠說、靠寫、靠研究的工作。", "靠口才和專業賺錢，條件要先講清楚。", "容易有口舌，但也交得到講真話的人。", "疑心重一點，想把事情弄到明白。"],
+    天相: ["公正、講義氣，很會協調，穿著談吐有樣子。", "重視禮貌和承諾，願意配合。", "適合當輔佐、溝通、把關的角色。", "用錢有分寸，衣食不太缺。", "常當和事佬，人際平穩。", "怕失禮，會把別人的事放前面。"],
+    天梁: ["老成、有原則，喜歡照顧人，也愛講道理。", "像長輩一樣照顧對方，要小心變成說教。", "適合顧問、教學、處理麻煩事的工作。", "對錢看得比較淡，有困難時常有人幫。", "有長輩緣，也常被當成可以商量的人。", "心裡有一把尺，看不慣的事會記著。"],
+    七殺: ["獨立、敢衝，決定了就很難拉回來，不喜歡被管。", "來得直接，要給彼此空間。", "適合開創、單兵作戰、壓力大的工作。", "敢賭敢拚，大起大落要自己踩煞車。", "朋友少而精，合則來不合則去。", "靜不下來，越難越想試。"],
+    破軍: ["敢打掉重練，不愛守舊，變化就是你的節奏。", "感情起伏大，要新鮮感也要自由。", "適合從零開始、改革、做新東西的工作。", "先花再賺，進出都大。", "朋友換得快，但每一段都很真。", "舊的不想留，常想重新開始。"],
+  };
+  const MINOR = { 左輔: "有人幫忙", 右弼: "有人幫忙", 文昌: "文筆和條理好", 文曲: "口才和才藝好", 天魁: "有貴人", 天鉞: "有貴人", 祿存: "穩定的財氣，也比較保守", 天馬: "變動多、常往外跑", 擎羊: "衝勁強，也容易硬碰硬", 陀羅: "會拖、會繞路", 火星: "爆發力強、急", 鈴星: "悶著燒、耐力強", 地空: "想法跳脫，也容易落空", 地劫: "起伏大，錢和計畫要留餘地" };
+  const MUT = { 祿: "化祿：這裡比較順，有機會也有人緣。", 權: "化權：這裡你想自己掌控，也要自己扛。", 科: "化科：這裡容易有好名聲，遇事有人幫。", 忌: "化忌：這裡最放不下，容易卡住或想太多，需要多花心思。" };
+  const PAL = {
+    命宮: ["self", "看的是你的個性和一生的基調。", "自己"], 兄弟: ["ppl", "看的是兄弟姊妹，還有很親的朋友。", "兄弟姊妹和好友"], 夫妻: ["love", "看的是感情，還有你會被什麼樣的人吸引。", "感情"],
+    子女: ["ppl", "看的是跟晚輩的緣分，也看你的作品和創意。", "晚輩和作品"], 財帛: ["money", "看的是怎麼賺錢、怎麼花錢。", "錢"], 疾厄: ["mind", "看的是壓力來的時候，你內在的反應。", "壓力和作息"],
+    遷移: ["self", "看的是你在外面的樣子，還有出門遇到的事。", "在外面的發展"], 僕役: ["ppl", "看的是朋友、同事和一起做事的人。", "朋友和同事"], 官祿: ["work", "看的是工作和做事的方式。", "工作"],
+    田宅: ["mind", "看的是家、住的地方和安全感。", "家裡"], 福德: ["mind", "看的是內心、興趣，還有怎樣才會快樂。", "心情和休息"], 父母: ["ppl", "看的是跟父母、長輩和主管的關係。", "長輩和主管"],
+  };
+  const key = (n) => (n === "命宮" ? n : n.replace(/宮$/, ""));
+  const full = (n) => (/宮$/.test(n) ? n : n + "宮");
+  const opposite = (i) => (i + 6) % 12;
+
+  function palace(zw, i) {
+    const p = zw.pal[i], info = PAL[key(p.n)], borrow = !p.maj.length, src = borrow ? zw.pal[opposite(i)] : p, body = [info[1]];
+    if (borrow) body.push(`這裡沒有主星，叫「空宮」，很常見。照傳統借對面${full(src.n)}的${src.maj.map((s) => s[0]).join("、")}來看，力道比較弱，也比較容易受環境影響。`);
+    for (const s of src.maj) body.push(`${s[0]}：${STAR[s[0]][K[info[0]]]}`);
+    for (const s of [...p.maj, ...p.min]) if (s[2]) body.push(`${s[0]}${MUT[s[2]]}`);
+    const mi = p.min.filter((s) => MINOR[s[0]]);
+    if (mi.length) body.push("輔星：" + mi.map((s) => `${s[0]}（${MINOR[s[0]]}）`).join("、") + "。");
+    if (p.body) body.push("身宮也在這裡：越到中年，這一塊對你越重要。");
+    return { title: full(p.n) + (borrow ? "・空宮" : "・" + p.maj.map((s) => s[0]).join(" ")), body };
+  }
+  // 一段運勢（流日、流月、流年、大限）的白話重點：從排好的文字裡讀出命宮、化祿、化忌落在哪
+  function period(text, when) {
+    const at = (re) => { const m = re.exec(text || ""); return m ? PAL[key(m[1])] || PAL[m[1]] : null; };
+    const c = at(/命宮走到本命(.+?宮)（/), good = at(/化祿在(.+?宮)/), bad = at(/化忌在(.+?宮)/);
+    if (!c) return "";
+    let s = `${when}的重心在「${c[2]}」。`;
+    if (good && good === bad) s += `「${good[2]}」有機會也有麻煩，好壞會一起來，慢一點處理。`;
+    else {
+      if (good) s += `「${good[2]}」比較順，想推的事可以放這裡。`;
+      if (bad) s += `「${bad[2]}」容易卡住，別急著下結論。`;
+    }
+    return s;
+  }
+  // 今天的行運相位，白話一句
+  const TONE = { 合: "會特別明顯", 六合: "有小小的助力", 三分: "很順手", 四分: "有點卡，慢一點", 對分: "會有拉扯，別硬碰" };
+  function transits(text) {
+    return [...String(text || "").matchAll(/行運(太陽|月亮|水星|金星|火星|木星|土星)(六合|四分|三分|對分|合)本命(太陽|月亮|水星|金星|火星|上升)/g)].slice(0, 2)
+      .map((m) => `「${SHORT[m[3]]}」${TONE[m[2]]}（${m[1]}${m[2]}${m[3]}）。`).join("");
+  }
+  return { planet, rising, palace, period, transits, opposite, full, STAR, PAL, MINOR };
+});
+</script>
+<script>
 (() => {
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -262,6 +377,7 @@ const PLACES = [["台北市",25.04,121.56],["新北市",25.01,121.46],["基隆�
 const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 let chart = null, busy = false;
+const sel = { p: 0, z: 0 };   // 現在看哪顆行星、哪一宮
 
 $("place").innerHTML = PLACES.map((p) => `<option>${p[0]}</option>`).join("") + "<option>其他</option>";
 const msg = (t, err) => { $("msg").textContent = t || ""; $("msg").className = err ? "err" : ""; };
@@ -295,7 +411,7 @@ async function compute(birth, note) {   // 排盤＋存到伺服器
     await new Promise((r) => setTimeout(r, 30));   // 先讓「排盤中」畫出來
     const c = ChartCalc.computeChart(window.iztro, window.Astronomy, birth, { today: today(), days: 120 });
     await api("PUT", JSON.stringify(c));
-    chart = c; render(); msg("排好了，已經存起來。晞亞現在看得到你的命盤。");
+    chart = c; sel.z = soulAt(); render(); xiaLoad(); msg("排好了，已經存起來。晞亞現在看得到你的命盤。");
     return true;
   } catch (e) { if (!e.login) msg("沒有排成：" + e.message, true); return false; }
   finally { busy = false; $("calc").disabled = $("bRe").disabled = $("bEdit").disabled = $("bDel").disabled = false; }
@@ -346,39 +462,73 @@ function wheel(w) {
     let k = 0;
     while (k < 2 && put.some((o) => { const d = Math.abs(o.lon - p.lon); return o.k === k && Math.min(d, 360 - d) < 9 + k * 2; })) k++;
     put.push({ lon: p.lon, k });
-    s += line(p.lon, 146, 141, 'stroke="#E6F9FF"') + text(p.lon, 133 - k * 18, p.k, `fill="${p.retro ? "#FF2A6D" : "#E6F9FF"}" font-size="15" font-weight="700"`);
+    const id = w.planets.indexOf(p), c = at(p.lon, 133 - k * 18);
+    s += line(p.lon, 146, 141, 'stroke="#E6F9FF"') + `<g class="hit" data-p="${id}"><circle cx="${c[0]}" cy="${c[1]}" r="11" fill="${sel.p === id ? "#0B4A55" : "transparent"}" stroke="${sel.p === id ? "#00F0FF" : "none"}"/>` + text(p.lon, 133 - k * 18, p.k, `fill="${p.retro ? "#FF2A6D" : "#E6F9FF"}" font-size="15" font-weight="700"`) + "</g>";
   }
-  return s + `</svg><small>粉紅色的行星是逆行。線：青色是三分、六合，粉紅是四分、對分。${w.asc != null ? "黃色虛線是上升，青色粗線是天頂。" : "不知道出生時間，所以沒有上升和宮位。"}</small>`;
+  const r = sel.p === "up" ? ChartRead.rising(w) : ChartRead.planet(w, sel.p);
+  const btns = w.planets.map((p, i) => `<button type="button" data-p="${i}" aria-pressed="${sel.p === i}" aria-label="${p.n}">${p.k}</button>`).join("") + (w.asc != null ? `<button type="button" class="up" data-p="up" aria-pressed="${sel.p === "up"}">上升</button>` : "");
+  return s + `</svg><div class="pick">${btns}</div>${card(r)}<small>點圓圖上的行星或上面的按鈕看解析。粉紅色的行星是逆行。線：青色是三分、六合，粉紅是四分、對分。${w.asc != null ? "黃色虛線是上升，青色粗線是天頂。" : "不知道出生時間，所以沒有上升和宮位。"}</small>`;
 }
+const card = (r) => `<div class="read" aria-live="polite"><b>${esc(r.title)}</b>${r.body.map((x) => `<p>${esc(x)}</p>`).join("")}</div>`;
 const CELL = { 巳: [1, 1], 午: [1, 2], 未: [1, 3], 申: [1, 4], 辰: [2, 1], 酉: [2, 4], 卯: [3, 1], 戌: [3, 4], 寅: [4, 1], 丑: [4, 2], 子: [4, 3], 亥: [4, 4] };
 const TAG = [["限", "#7F98A6"], ["年", "#FF2A6D"], ["月", "#00F0FF"], ["日", "#FCEE0A"]];
 function ziwei(z, b, day) {
   if (!z) return "<p>不知道出生時間，排不出紫微。</p>";
   const st = (s) => esc(s[0]) + (s[2] ? `<i>${esc(s[2])}</i>` : "");
-  const cells = z.pal.map((p, i) => `<div class="pl${p.soul ? " ming" : ""}" style="grid-row:${CELL[p.eb][0]};grid-column:${CELL[p.eb][1]}">
+  const cells = z.pal.map((p, i) => `<button type="button" data-z="${i}" aria-pressed="${sel.z === i}" class="pl${p.soul ? " ming" : ""}${sel.z === i ? " on" : ""}" style="grid-row:${CELL[p.eb][0]};grid-column:${CELL[p.eb][1]}">
     <div class="tags">${day && day.ix ? TAG.map((t, k) => (day.ix[k] === i ? `<u style="background:${t[1]}">${t[0]}</u>` : "")).join("") : ""}</div>
-    <div class="maj">${p.maj.map(st).join(" ")}</div><div class="min">${p.min.map(st).join(" ")}</div>
-    <div class="ft"><b>${esc(p.n)}${p.body ? "・身" : ""}</b><span>${esc(p.hs + p.eb)}</span><span>${p.rng[0]}–${p.rng[1]}</span></div></div>`);
+    <div class="maj">${p.maj.length ? p.maj.map(st).join(" ") : `<span class="none">空宮・借${z.pal[ChartRead.opposite(i)].maj.map((q) => esc(q[0])).join(" ")}</span>`}</div><div class="min">${p.min.map(st).join(" ")}</div>
+    <div class="ft"><b>${esc(p.n)}${p.body ? "・身" : ""}</b><span>${esc(p.hs + p.eb)}</span><span>${p.rng[0]}–${p.rng[1]}</span></div></button>`);
   const exact = z.yd === "exact";
-  return `<div class="zw">${cells.join("")}<div class="mid"><b>${esc(b.date)}${b.dst ? "（夏令時間）" : ""}</b><br>${esc(b.time)}・${esc(z.time)}・${esc(b.gender)}<em>農曆</em>${esc(z.lunar)}<em>${exact ? "八字（立春換年）" : "干支（農曆年換年）"}</em>${esc(z.gz)}<br>屬${esc(z.zodiac)}・${esc(z.ju)}</div></div>
-    <small>標籤：限＝大限、年＝今年、月＝這個月、日＝今天。粉紅框是命宮。</small>`;
+  return `<div class="zw">${cells.join("")}<div class="mid"><b>${esc(b.date)}${b.dst ? "（夏令時間）" : ""}</b><br>${esc(b.time)}・${esc(z.time)}・${esc(b.gender)}<em>農曆</em>${esc(z.lunar)}<em>${exact ? "八字（立春換年）" : "干支（農曆年換年）"}</em>${esc(z.gz)}<br>屬${esc(z.zodiac)}・${esc(z.ju)}</div></div>${card(ChartRead.palace(z, sel.z))}
+    <small>點宮位看解析。標籤：限＝大限、年＝今年、月＝這個月、日＝今天。粉紅框是命宮。</small>`;
 }
 function render() {
-  const d = chart.days[today()];
+  const d = chart.days[today()], R = ChartRead;
+  if (sel.p === "up" && chart.west.asc == null) sel.p = 0;
   $("wheel").innerHTML = wheel(chart.west);
   $("zw").innerHTML = ziwei(chart.zw, chart.birth, d);
-  const rows = [["今天", d && d.t], ["大限", chart.decadal], ["今年", d && chart.years[d.y]], ["這個月", d && chart.months[d.m]], ["本命摘要", chart.natal]];
-  $("txt").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join("");
+  const y = d && chart.years[d.y], m = d && chart.months[d.m];
+  const rows = [["今天", d && d.t, d && R.period(d.t, "今天") + R.transits(d.t)], ["這個月", m, R.period(m, "這個月")], ["今年", y, R.period(y, "今年")], ["這十年（大限）", chart.decadal, R.period(chart.decadal, "這十年")], ["本命盤原始資料", chart.natal, ""]];
+  $("txt").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${r[2] ? `<span class="plain">${esc(r[2])}</span>` : ""}<details><summary>看盤面術語</summary>${esc(r[1])}</details></dd>`).join("") + '<p class="note">以上是傳統說法，當參考和好玩就好。</p>';
   $("till").textContent = `運勢資料排到 ${Object.keys(chart.days).sort().pop()}，剩不到 60 天時打開這頁會自動重排。`;
   show("view");
 }
+// 點行星、點宮位：只重畫那一塊，焦點留在原本的按鈕上
+$("wheel").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-p]");
+  if (!t) return;
+  sel.p = t.dataset.p === "up" ? "up" : +t.dataset.p;
+  $("wheel").innerHTML = wheel(chart.west);
+  $("wheel").querySelector(`button[data-p="${sel.p}"]`).focus({ preventScroll: true });
+});
+$("zw").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-z]");
+  if (!t) return;
+  sel.z = +t.dataset.z;
+  $("zw").innerHTML = ziwei(chart.zw, chart.birth, chart.days[today()]);
+  $("zw").querySelector(`button[data-z="${sel.z}"]`).focus({ preventScroll: true });
+});
+function xia(t) { $("xiaText").textContent = t || ""; $("bXia").textContent = t ? "再解讀一次" : "叫晞亞解讀"; $("bXia").className = t ? "" : "go"; }
+$("bXia").onclick = async () => {
+  $("bXia").disabled = true; $("bXia").textContent = "晞亞在看你的盤…";
+  const old = $("xiaText").textContent;
+  try {
+    const r = await fetch("/web/chart/read", { method: "POST", credentials: "same-origin" });
+    if (!r.ok) throw new Error(r.status === 429 || r.status === 503 ? "AI 現在太忙或額度用完了，等一下再試" : `伺服器回應 ${r.status}`);
+    xia((await r.json()).t); $("xiaNote").textContent = "存起來了，下次打開直接看得到。";
+  } catch (e) { xia(old); $("xiaNote").textContent = "沒有解讀成：" + e.message; }
+  $("bXia").disabled = false;
+};
+async function xiaLoad() { try { const r = await fetch("/web/chart/read", { credentials: "same-origin" }); xia(r.ok ? (await r.json()).t : ""); } catch (e) { xia(""); } }
+const soulAt = () => (chart.zw ? Math.max(0, chart.zw.pal.findIndex((p) => p.soul)) : 0);
 (async () => {
   try {
     chart = await api("GET");
     if (!chart) { msg("還沒有命盤，填好出生資料就能排。"); openForm(); return; }
-    render(); msg("");
+    sel.z = soulAt(); render(); msg(""); xiaLoad();
     const last = Object.keys(chart.days).sort().pop();
-    if ((Date.parse(last) - Date.parse(today())) / 86400000 < 60 || !chart.days[today()]) await compute(chart.birth, "運勢資料快用完了，自動重排中…");
+    if ((Date.parse(last) - Date.parse(today())) / 86400000 < 60 || !chart.days[today()] || chart.rev !== 2) await compute(chart.birth, "更新命盤資料中…");
   } catch (e) { if (!e.login) msg("讀不到命盤：" + e.message, true); }
 })();
 })();

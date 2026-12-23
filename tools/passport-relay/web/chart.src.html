@@ -36,7 +36,7 @@ button:disabled{opacity:.5;cursor:default}
 #wheel svg{display:block;width:100%;max-width:460px;margin:0 auto}
 #wheel text{font-family:inherit;text-anchor:middle;dominant-baseline:central}
 .zw{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px}
-.pl{border:1px solid var(--line);min-height:104px;padding:4px 5px;display:flex;flex-direction:column;font-size:12px;line-height:1.35;background:var(--bg)}
+.pl,button.pl{border:1px solid var(--line);min-height:104px;padding:4px 5px;display:flex;flex-direction:column;font-size:12px;line-height:1.35;background:var(--bg)}
 .pl.ming{border-color:var(--p);box-shadow:inset 0 0 0 1px var(--p)}
 .pl .maj{color:var(--y);font-size:13px}.pl .min{color:var(--dim)}
 .pl i{font-style:normal;color:var(--p);font-size:11px}
@@ -46,7 +46,21 @@ button:disabled{opacity:.5;cursor:default}
 .mid{grid-column:2/4;grid-row:2/4;padding:8px;font-size:13px;line-height:1.6;align-self:center;text-align:center;overflow-wrap:anywhere}
 .mid em{font-style:normal;color:var(--dim);font-size:12px;display:block}
 dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}
-.scroll{overflow-x:auto}
+.pick{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0}
+.pick button{padding:5px 0;width:38px;clip-path:none;border-color:var(--line);color:var(--ink);background:var(--bg)}
+.pick button.up{width:auto;padding:5px 10px}
+.pick button[aria-pressed=true]{background:var(--c);color:var(--bg);border-color:var(--c);font-weight:700}
+.read{margin-top:12px;background:var(--card);border-left:2px solid var(--y);padding:12px 14px;min-height:180px}
+.read b{color:var(--y);display:block;margin-bottom:4px}.read p{margin:0 0 7px}
+button.pl{font-family:inherit;font-size:12px;color:var(--ink);clip-path:none;text-align:left;cursor:pointer;border-radius:0;min-width:0}
+button.pl.ming{border-color:var(--p)}
+button.pl.on{background:#0B2A33;box-shadow:inset 0 0 0 1px var(--c)}button.pl:hover{background:#0A1C24}
+button.pl:focus-visible{outline:2px solid var(--y);outline-offset:-2px}
+.pl .none{color:var(--dim)}
+#wheel g.hit{cursor:pointer}
+dd .plain{color:var(--ink)}dd details{margin-top:4px;color:var(--dim)}dd summary{cursor:pointer;color:var(--c);font-size:13px}
+#xiaText{white-space:pre-line;margin:0 0 12px;max-width:44em}#xiaText:empty{display:none}
+.note{color:var(--dim);font-size:13px}
 </style></head><body><main>
 <header><h1>命盤</h1><a href="/web">← 回去找晞亞</a></header>
 <div id="msg" role="status">讀取中…</div>
@@ -72,6 +86,7 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
 <div id="view" hidden>
   <div class="two"><section class="box"><h2>西洋星盤</h2><div id="wheel"></div></section>
   <section class="box"><h2>紫微十二宮</h2><div id="zw"></div></section></div>
+  <section class="box" id="xia"><h2>晞亞的解讀</h2><p id="xiaText"></p><div class="acts"><button class="go" id="bXia">叫晞亞解讀</button></div><small id="xiaNote">她會把整張盤串起來講。按一次用一次免費 AI 額度，講過的會存著。</small></section>
   <section class="box"><dl id="txt"></dl><small id="till"></small></section>
   <div class="acts"><button id="bEdit">修改出生資料</button><button id="bRe">重新排盤</button><button id="bDel" class="del">刪除我的命盤</button></div>
 </div>
@@ -79,6 +94,7 @@ dl{margin:0}dt{color:var(--y);font-weight:700}dd{margin:0 0 12px;white-space:pre
 <script src="/web/crt.js?v=__VER__"></script>
 <script>window.crtOverlay && crtOverlay();</script>
 <script>/*__CHARTCALC__*/</script>
+<script>/*__CHARTREAD__*/</script>
 <script>
 (() => {
 "use strict";
@@ -89,6 +105,7 @@ const PLACES = [["台北市",25.04,121.56],["新北市",25.01,121.46],["基隆�
 const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 let chart = null, busy = false;
+const sel = { p: 0, z: 0 };   // 現在看哪顆行星、哪一宮
 
 $("place").innerHTML = PLACES.map((p) => `<option>${p[0]}</option>`).join("") + "<option>其他</option>";
 const msg = (t, err) => { $("msg").textContent = t || ""; $("msg").className = err ? "err" : ""; };
@@ -122,7 +139,7 @@ async function compute(birth, note) {   // 排盤＋存到伺服器
     await new Promise((r) => setTimeout(r, 30));   // 先讓「排盤中」畫出來
     const c = ChartCalc.computeChart(window.iztro, window.Astronomy, birth, { today: today(), days: 120 });
     await api("PUT", JSON.stringify(c));
-    chart = c; render(); msg("排好了，已經存起來。晞亞現在看得到你的命盤。");
+    chart = c; sel.z = soulAt(); render(); xiaLoad(); msg("排好了，已經存起來。晞亞現在看得到你的命盤。");
     return true;
   } catch (e) { if (!e.login) msg("沒有排成：" + e.message, true); return false; }
   finally { busy = false; $("calc").disabled = $("bRe").disabled = $("bEdit").disabled = $("bDel").disabled = false; }
@@ -173,39 +190,73 @@ function wheel(w) {
     let k = 0;
     while (k < 2 && put.some((o) => { const d = Math.abs(o.lon - p.lon); return o.k === k && Math.min(d, 360 - d) < 9 + k * 2; })) k++;
     put.push({ lon: p.lon, k });
-    s += line(p.lon, 146, 141, 'stroke="#E6F9FF"') + text(p.lon, 133 - k * 18, p.k, `fill="${p.retro ? "#FF2A6D" : "#E6F9FF"}" font-size="15" font-weight="700"`);
+    const id = w.planets.indexOf(p), c = at(p.lon, 133 - k * 18);
+    s += line(p.lon, 146, 141, 'stroke="#E6F9FF"') + `<g class="hit" data-p="${id}"><circle cx="${c[0]}" cy="${c[1]}" r="11" fill="${sel.p === id ? "#0B4A55" : "transparent"}" stroke="${sel.p === id ? "#00F0FF" : "none"}"/>` + text(p.lon, 133 - k * 18, p.k, `fill="${p.retro ? "#FF2A6D" : "#E6F9FF"}" font-size="15" font-weight="700"`) + "</g>";
   }
-  return s + `</svg><small>粉紅色的行星是逆行。線：青色是三分、六合，粉紅是四分、對分。${w.asc != null ? "黃色虛線是上升，青色粗線是天頂。" : "不知道出生時間，所以沒有上升和宮位。"}</small>`;
+  const r = sel.p === "up" ? ChartRead.rising(w) : ChartRead.planet(w, sel.p);
+  const btns = w.planets.map((p, i) => `<button type="button" data-p="${i}" aria-pressed="${sel.p === i}" aria-label="${p.n}">${p.k}</button>`).join("") + (w.asc != null ? `<button type="button" class="up" data-p="up" aria-pressed="${sel.p === "up"}">上升</button>` : "");
+  return s + `</svg><div class="pick">${btns}</div>${card(r)}<small>點圓圖上的行星或上面的按鈕看解析。粉紅色的行星是逆行。線：青色是三分、六合，粉紅是四分、對分。${w.asc != null ? "黃色虛線是上升，青色粗線是天頂。" : "不知道出生時間，所以沒有上升和宮位。"}</small>`;
 }
+const card = (r) => `<div class="read" aria-live="polite"><b>${esc(r.title)}</b>${r.body.map((x) => `<p>${esc(x)}</p>`).join("")}</div>`;
 const CELL = { 巳: [1, 1], 午: [1, 2], 未: [1, 3], 申: [1, 4], 辰: [2, 1], 酉: [2, 4], 卯: [3, 1], 戌: [3, 4], 寅: [4, 1], 丑: [4, 2], 子: [4, 3], 亥: [4, 4] };
 const TAG = [["限", "#7F98A6"], ["年", "#FF2A6D"], ["月", "#00F0FF"], ["日", "#FCEE0A"]];
 function ziwei(z, b, day) {
   if (!z) return "<p>不知道出生時間，排不出紫微。</p>";
   const st = (s) => esc(s[0]) + (s[2] ? `<i>${esc(s[2])}</i>` : "");
-  const cells = z.pal.map((p, i) => `<div class="pl${p.soul ? " ming" : ""}" style="grid-row:${CELL[p.eb][0]};grid-column:${CELL[p.eb][1]}">
+  const cells = z.pal.map((p, i) => `<button type="button" data-z="${i}" aria-pressed="${sel.z === i}" class="pl${p.soul ? " ming" : ""}${sel.z === i ? " on" : ""}" style="grid-row:${CELL[p.eb][0]};grid-column:${CELL[p.eb][1]}">
     <div class="tags">${day && day.ix ? TAG.map((t, k) => (day.ix[k] === i ? `<u style="background:${t[1]}">${t[0]}</u>` : "")).join("") : ""}</div>
-    <div class="maj">${p.maj.map(st).join(" ")}</div><div class="min">${p.min.map(st).join(" ")}</div>
-    <div class="ft"><b>${esc(p.n)}${p.body ? "・身" : ""}</b><span>${esc(p.hs + p.eb)}</span><span>${p.rng[0]}–${p.rng[1]}</span></div></div>`);
+    <div class="maj">${p.maj.length ? p.maj.map(st).join(" ") : `<span class="none">空宮・借${z.pal[ChartRead.opposite(i)].maj.map((q) => esc(q[0])).join(" ")}</span>`}</div><div class="min">${p.min.map(st).join(" ")}</div>
+    <div class="ft"><b>${esc(p.n)}${p.body ? "・身" : ""}</b><span>${esc(p.hs + p.eb)}</span><span>${p.rng[0]}–${p.rng[1]}</span></div></button>`);
   const exact = z.yd === "exact";
-  return `<div class="zw">${cells.join("")}<div class="mid"><b>${esc(b.date)}${b.dst ? "（夏令時間）" : ""}</b><br>${esc(b.time)}・${esc(z.time)}・${esc(b.gender)}<em>農曆</em>${esc(z.lunar)}<em>${exact ? "八字（立春換年）" : "干支（農曆年換年）"}</em>${esc(z.gz)}<br>屬${esc(z.zodiac)}・${esc(z.ju)}</div></div>
-    <small>標籤：限＝大限、年＝今年、月＝這個月、日＝今天。粉紅框是命宮。</small>`;
+  return `<div class="zw">${cells.join("")}<div class="mid"><b>${esc(b.date)}${b.dst ? "（夏令時間）" : ""}</b><br>${esc(b.time)}・${esc(z.time)}・${esc(b.gender)}<em>農曆</em>${esc(z.lunar)}<em>${exact ? "八字（立春換年）" : "干支（農曆年換年）"}</em>${esc(z.gz)}<br>屬${esc(z.zodiac)}・${esc(z.ju)}</div></div>${card(ChartRead.palace(z, sel.z))}
+    <small>點宮位看解析。標籤：限＝大限、年＝今年、月＝這個月、日＝今天。粉紅框是命宮。</small>`;
 }
 function render() {
-  const d = chart.days[today()];
+  const d = chart.days[today()], R = ChartRead;
+  if (sel.p === "up" && chart.west.asc == null) sel.p = 0;
   $("wheel").innerHTML = wheel(chart.west);
   $("zw").innerHTML = ziwei(chart.zw, chart.birth, d);
-  const rows = [["今天", d && d.t], ["大限", chart.decadal], ["今年", d && chart.years[d.y]], ["這個月", d && chart.months[d.m]], ["本命摘要", chart.natal]];
-  $("txt").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join("");
+  const y = d && chart.years[d.y], m = d && chart.months[d.m];
+  const rows = [["今天", d && d.t, d && R.period(d.t, "今天") + R.transits(d.t)], ["這個月", m, R.period(m, "這個月")], ["今年", y, R.period(y, "今年")], ["這十年（大限）", chart.decadal, R.period(chart.decadal, "這十年")], ["本命盤原始資料", chart.natal, ""]];
+  $("txt").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${r[2] ? `<span class="plain">${esc(r[2])}</span>` : ""}<details><summary>看盤面術語</summary>${esc(r[1])}</details></dd>`).join("") + '<p class="note">以上是傳統說法，當參考和好玩就好。</p>';
   $("till").textContent = `運勢資料排到 ${Object.keys(chart.days).sort().pop()}，剩不到 60 天時打開這頁會自動重排。`;
   show("view");
 }
+// 點行星、點宮位：只重畫那一塊，焦點留在原本的按鈕上
+$("wheel").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-p]");
+  if (!t) return;
+  sel.p = t.dataset.p === "up" ? "up" : +t.dataset.p;
+  $("wheel").innerHTML = wheel(chart.west);
+  $("wheel").querySelector(`button[data-p="${sel.p}"]`).focus({ preventScroll: true });
+});
+$("zw").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-z]");
+  if (!t) return;
+  sel.z = +t.dataset.z;
+  $("zw").innerHTML = ziwei(chart.zw, chart.birth, chart.days[today()]);
+  $("zw").querySelector(`button[data-z="${sel.z}"]`).focus({ preventScroll: true });
+});
+function xia(t) { $("xiaText").textContent = t || ""; $("bXia").textContent = t ? "再解讀一次" : "叫晞亞解讀"; $("bXia").className = t ? "" : "go"; }
+$("bXia").onclick = async () => {
+  $("bXia").disabled = true; $("bXia").textContent = "晞亞在看你的盤…";
+  const old = $("xiaText").textContent;
+  try {
+    const r = await fetch("/web/chart/read", { method: "POST", credentials: "same-origin" });
+    if (!r.ok) throw new Error(r.status === 429 || r.status === 503 ? "AI 現在太忙或額度用完了，等一下再試" : `伺服器回應 ${r.status}`);
+    xia((await r.json()).t); $("xiaNote").textContent = "存起來了，下次打開直接看得到。";
+  } catch (e) { xia(old); $("xiaNote").textContent = "沒有解讀成：" + e.message; }
+  $("bXia").disabled = false;
+};
+async function xiaLoad() { try { const r = await fetch("/web/chart/read", { credentials: "same-origin" }); xia(r.ok ? (await r.json()).t : ""); } catch (e) { xia(""); } }
+const soulAt = () => (chart.zw ? Math.max(0, chart.zw.pal.findIndex((p) => p.soul)) : 0);
 (async () => {
   try {
     chart = await api("GET");
     if (!chart) { msg("還沒有命盤，填好出生資料就能排。"); openForm(); return; }
-    render(); msg("");
+    sel.z = soulAt(); render(); msg(""); xiaLoad();
     const last = Object.keys(chart.days).sort().pop();
-    if ((Date.parse(last) - Date.parse(today())) / 86400000 < 60 || !chart.days[today()]) await compute(chart.birth, "運勢資料快用完了，自動重排中…");
+    if ((Date.parse(last) - Date.parse(today())) / 86400000 < 60 || !chart.days[today()] || chart.rev !== 2) await compute(chart.birth, "更新命盤資料中…");
   } catch (e) { if (!e.login) msg("讀不到命盤：" + e.message, true); }
 })();
 })();

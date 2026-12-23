@@ -71,7 +71,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v39";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v40";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -531,6 +531,84 @@ async function chartGet(env, id) {
     return c && c.v === 1 && c.days ? c : null;
   } catch (e) { return null; }
 }
+// v40：「給我看星盤」→ 叫出命盤頁。0 今日運勢、1 西洋星盤、2 紫微十二宮；不是在叫頁面就回 -1
+function chartPage(q) {
+  q = String(q || "").replace(/[\s，。！!、]/g, "");
+  if (!q || q.length > 16 || /嗎|怎|什麼|如何|為何|準不準|[？?]|不要|不想|別|[你妳]會|去看|昨天/.test(q.replace(/(可以|能|能不能|可不可以).{0,8}(看|開|叫|顯示)/, "").replace(/(好|可以|行)?嗎[？?]?$/, ""))) return -1;
+  const noun = "(星盤|命盤|紫微(斗數)?(盤)?|十二宮|(今日|今天的?)?運勢(頁)?)(頁面?|畫面|圖)?";
+  if (!new RegExp("(打開|開啟|開一下|開|叫出來?|顯示|秀|看|給我|切到|調出).{0,6}" + noun + "|^(我的)?" + noun + "$|" + noun + "(打開|叫出來|秀出來|給我看)").test(q)) return -1;
+  return /紫微|十二宮/.test(q) ? 2 : /星盤|命盤/.test(q) ? 1 : 0;
+}
+const PAGE_SAY = [["[開心]來，今天的運勢。", "[平常]喏，今天的在這裡。"], ["[平常]來，你的星盤。", "[開心]給你看，這張是你。"], ["[平常]紫微十二宮，自己看。", "[思考]來，十二宮都在這了。"]];
+// v40：命盤三頁的資料，排成工牌（韌體 0.0.57 起）直接能畫的文字：一行一筆，欄位用 tab 分開。版面跟網頁同一套
+const SIGN12 = ["牡羊", "金牛", "雙子", "巨蟹", "獅子", "處女", "天秤", "天蠍", "射手", "摩羯", "水瓶", "雙魚"];
+const EB_CELL = { 巳: 0, 午: 1, 未: 2, 申: 3, 辰: 4, 酉: 7, 卯: 8, 戌: 11, 寅: 12, 丑: 13, 子: 14, 亥: 15 };
+function chartBadge(c, page) {
+  const today = twDay(Date.now()), d = c.days[today], z = c.zw, w = c.west, L = [], M4 = "祿權科忌";
+  const add = (...f) => L.push(f.map((x) => String(x == null ? "" : x).replace(/[\t\n]/g, " ")).join("\t"));
+  const gong = (n) => (/宮$/.test(n) ? n : n + "宮"), deg = (l) => SIGN12[Math.floor(l / 30)] + Math.floor(l % 30) + "°", names = (a) => a.map((q) => q[0]);
+  add("V", page, z ? 1 : 0, w.asc != null ? 1 : 0, d ? 1 : 0);
+  if (d) {
+    const m = /月亮在(..)(?:（你的第(\d+)宮）)?/.exec(d.t), p = z && d.ix ? z.pal[d.ix[3]] : null;
+    add("T", today.slice(5).replace("-", "/"), p ? gong(p.n) : "", ((/^流日(..)/.exec(d.t) || [])[1] || "") + "日", p ? names(p.maj).join(" ") || "空宮" : "", m ? `月亮 ${m[1]}${m[2] ? ` 第${m[2]}宮` : ""}` : "");
+    for (const q of [...d.t.matchAll(/([^；、，。]{2})化([祿權科忌])在(.+?宮)/g)].slice(0, 4)) add("M", M4.indexOf(q[2]), q[1], q[3]);
+    for (const q of [...d.t.matchAll(/行運(.+?)本命(..)/g)].slice(0, 3)) add("S", `${q[1]} 本命${q[2]}`);
+    const r = /逆行中：(.+?)。/.exec(d.t);
+    if (r) add("R", ...r[1].split("、"));
+  } else add("T", today.slice(5).replace("-", "/"));
+  add("W", Math.round((w.asc || 0) * 10), Math.round((w.mc || 0) * 10), deg(w.planets[0].lon), deg(w.planets[1].lon), w.asc != null ? deg(w.asc) : "不知道");
+  const put = [], ring = new Map();
+  for (const p of [...w.planets].sort((a, b) => a.lon - b.lon)) {   // 太近的往內錯開
+    let k = 0;
+    while (k < 2 && put.some((o) => { const g = Math.abs(o.l - p.lon); return o.k === k && Math.min(g, 360 - g) < 11 + k * 2; })) k++;
+    put.push({ l: p.lon, k }); ring.set(p, k);
+  }
+  for (const p of w.planets) add("P", p.k, Math.round(p.lon * 10), p.retro ? 1 : 0, ring.get(p));
+  for (const a of w.aspects) if (a.t !== "合") add("A", a.a, a.b, a.t === "三分" || a.t === "六合" ? 1 : 0);
+  if (z) {
+    add("Z", `屬${z.zodiac} ${z.ju}`);
+    const ix = (d && d.ix) || [];
+    z.pal.forEach((p, i) => {
+      const o = z.pal[(i + 6) % 12], mi = names(p.min), mj = (k) => (p.maj[k] ? [p.maj[k][0], M4.indexOf(p.maj[k][2] || "x") + 1] : ["", 0]);
+      let tags = 0;
+      for (let k = 0; k < 4; k++) if (ix[k] === i) tags |= 1 << k;
+      add("C", EB_CELL[p.eb], gong(p.n), p.hs + p.eb, p.eb, (p.soul ? 1 : 0) | (p.body ? 2 : 0) | (p.maj.length ? 0 : 4), tags, `${p.rng[0]}～${p.rng[1]} 歲`, ...mj(0), ...mj(1),
+        names((p.maj.length ? p : o).maj).join(" "), mi.slice(0, 2).join(" "), mi.slice(2, 4).join(" "), mi.slice(4, 6).join(" "));
+    });
+  }
+  return L.join("\n") + "\n";
+}
+// v40：叫晞亞解讀整張盤（網頁按鈕）。先用 Groq，忙線就換下一個模型、再換 Gemini；都不行回 null
+async function chartRead(env, chart) {
+  const today = twDay(Date.now()), d = chart.days[today];
+  const sys = systemPrompt(env) + "\n【這次的任務】葬把他的命盤給你看，請你照下面的資料解讀。這次不是聊天，不要加方括號標籤，不要用條列、標題或符號。" +
+    "用你平常的口氣寫 250 到 350 個字，分三小段：他是什麼樣的人；工作、錢和感情怎麼看；今年要注意什麼。" +
+    "把星盤和紫微串起來講，講白話，術語最多提兩三個。只能用資料裡有的星和宮位。這是好玩的，不要講得像鐵口直斷，也不要給健康、醫療、投資、賭博的建議。";
+  const user = [chart.natal, chart.decadal, d && chart.years && chart.years[d.y] ? "今年：" + chart.years[d.y] : ""].filter(Boolean).join("\n");
+  const tidy = (t) => String(t || "").replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*\[[^\]\n]{1,12}\]\s*/gm, "").replace(/[*#]/g, "").trim().slice(0, 1500);
+  if (env.GROQ_API_KEY) for (const model of chatModels(env)) {
+    if (groqCooling(model)) continue;
+    try {
+      const body = { model, temperature: 0.8, max_completion_tokens: 1500, messages: [{ role: "system", content: sys }, { role: "user", content: user }] };
+      if (model.startsWith("openai/gpt-oss")) body.reasoning_effort = "low"; else if (model.startsWith("qwen/")) body.reasoning_effort = "none";
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000) });
+      if (r.status === 429) groqCoolDown(model, r);
+      if (!r.ok) continue;
+      const t = tidy((await r.json())?.choices?.[0]?.message?.content);
+      if (t.length >= 60) return t;
+    } catch (e) { console.log("chart read", model, String(e && e.message)); }
+  }
+  if (env.GEMINI_API_KEY) for (const model of geminiModels(env)) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents: [{ role: "user", parts: [{ text: user }] }], generationConfig: { maxOutputTokens: 1500 } }), signal: AbortSignal.timeout(25000) });
+      if (!r.ok) continue;
+      const t = tidy(((await r.json())?.candidates?.[0]?.content?.parts || []).filter((x) => !x.thought).map((x) => x.text || "").join(""));
+      if (t.length >= 60) return t;
+    } catch (e) { console.log("chart read", model, String(e && e.message)); }
+  }
+  return null;
+}
 // 存進來之前檢查格式，回傳錯誤代碼（0 = 可以存）
 function chartBad(text) {
   if (new TextEncoder().encode(text).length > CHART_MAX) return 413;
@@ -563,7 +641,7 @@ function chartPrompt(chart, q, aff, prev = "", quiet = false) {
       if (nm) p.push("下個月：" + flow(nm, true, false));
       if (/明年/.test(q)) { const ys = Object.keys(chart.years || {}), k = ys[ys.indexOf(d.y) + 1]; if (k) p.push("明年：" + chart.years[k]); }
     }
-    p.push("規則：問星座、上升、命宮這種資料就直接說答案；問運勢就挑一兩個重點，用你的口氣講成白話，不要唸一串術語。盤上沒有的星、宮位不能編。這是好玩的，不要講得像鐵口直斷。不給健康、醫療、投資、賭博的建議。");
+    p.push("規則：問星座、上升、命宮這種資料就直接說答案；問運勢就挑一兩個重點，用你的口氣講成白話，不要唸一串術語。盤上沒有的星、宮位不能編；寫「空宮」的就用借來的星講。這是好玩的，不要講得像鐵口直斷。不給健康、醫療、投資、賭博的建議。");
     if (q && aff && d) aff.fz = today;   // 今天已經聊過運勢：不用再主動提
     return p.join("\n");
   }
@@ -816,6 +894,13 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   const choiceOn = () => aff && !TEST && env.CHOICE !== "0" && !(st && st.mode) && sm !== 1;
   const heardNote = () => (choice && choice.i != null ? `（你剛剛問我：${choice.ev.line}）我選：${choice.ev.opts[choice.i].t}` : heard);
   const choiceTurn = async () => {   // 不用問 AI：直接說寫好的回應，回傳要記進對話的文字
+    if (choice.page != null) {   // v40 叫出命盤頁（工牌要等新韌體，開了會帶 cp=1）
+      const t = !chart ? "[思考]你還沒填出生資料，我排不出來。先去網頁的命盤頁填一下。"
+        : !env.CHART_VIEW ? "[思考]工牌這邊還看不到圖，先用網頁看。想聽的話，問我今天運勢怎樣就好。" : PAGE_SAY[choice.page][Math.floor(Math.random() * 2)];
+      for (const x of sentences(t)) await say(x);
+      if (chart && env.CHART_VIEW) await frame("V", enc.encode(env.WEB_CHAT ? String(choice.page) : chartBadge(chart, choice.page)));
+      return t.replace(/^\[[^\]]*\]/, "");
+    }
     if (choice.i == null) return choiceOffer(choice.ev);
     const o = choice.ev.opts[choice.i];
     const add = affBonus(aff, o.n);
@@ -848,6 +933,8 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   };
   const storyReady = (q) => {
     env = Object.create(env);
+    const page = chartOn ? chartPage(q) : -1;
+    if (page >= 0) { choice = { page }; mg = null; return; }
     if (choiceOn() && (choice = choiceFind(q))) { mg = null; return; }
     if (st) {
       route = storyRoute(st, q, aff ? aff.score : 0, sm, game && game.want);
@@ -1496,6 +1583,9 @@ async function handleWeb(request, env, url) {
     }
     return talkRoom(env, id).fetch(new Request(`https://room/chart?id=${encodeURIComponent(id)}`, { method: request.method, body }));
   }
+  if (url.pathname === "/web/chart/read" && (request.method === "GET" || request.method === "POST")) {   // v40 晞亞的解讀
+    return talkRoom(env, id).fetch(new Request(`https://room/chartread?id=${encodeURIComponent(id)}`, { method: request.method }));
+  }
   if (request.method === "GET" && url.pathname === "/web/state") return json(await webState(env, id));
   if (url.pathname === "/web/game/state" && request.method === "GET") {   // v36：附上版本，開著的舊網頁看到就自己重新載入
     const r = await gameCall(env, id, "/game/state");
@@ -1582,6 +1672,7 @@ function webChat(env, id, state, request) {
       }
       const tenv = voiceFrom(env, { v: q.get("v"), p: q.get("p"), r: q.get("r") });
       tenv.STORE = state.storage;
+      tenv.CHART_VIEW = "1";   // v40：網頁可以叫出命盤頁
       tenv.WEB_CHAT = "1";   // v38：網頁可以顯示選項按鈕
       if (env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;
       if (q.get("vo") === "0") tenv.SPEAK_OFF = "1";   // 網頁設定「語音」關掉：只回文字
@@ -1593,6 +1684,7 @@ function webChat(env, id, state, request) {
         if (type === "T") return line({ t: "T", s: dec.decode(data) });
         if (type === "A") return line({ t: "A", b: Buffer.from(data).toString("base64") });
         if (type === "E") return line({ t: "E" });
+        if (type === "V") return line({ t: "V", p: +dec.decode(data) });   // v40 命盤頁
         if (type === "C") return line({ t: "C", o: JSON.parse(dec.decode(data)) });   // v38 選項按鈕
         const m = dec.decode(data);
         if (m.startsWith("M:")) return line({ t: "M", m: m.slice(2) });
@@ -1678,9 +1770,31 @@ export class TalkRoom {
     }
     if (url.pathname === "/chart") {   // v38 命盤
       const k = "chart:" + (url.searchParams.get("id") || "").toLowerCase();
-      if (request.method === "PUT") { await this.state.storage.put(k, await request.text()); return json({ ok: true }); }
-      if (request.method === "DELETE") { await this.state.storage.delete(k); return json({ ok: true }); }
+      const rk = "cread:" + k.slice(6);
+      if (request.method === "PUT") {
+        const next = await request.text(), birth = (t) => { try { return JSON.stringify(JSON.parse(t).birth); } catch (e) { return ""; } };
+        const old = await this.state.storage.get(k);
+        if (old && birth(old) !== birth(next)) await this.state.storage.delete(rk);   // 換了出生資料：舊的解讀不能用
+        await this.state.storage.put(k, next);
+        return json({ ok: true });
+      }
+      if (request.method === "DELETE") { await this.state.storage.delete(k); await this.state.storage.delete(rk); return json({ ok: true }); }
       return new Response((await this.state.storage.get(k)) || "null", { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+    }
+    if (url.pathname === "/chartread") {   // v40 晞亞的解讀：GET 讀存著的，POST 重新講一次
+      const id = (url.searchParams.get("id") || "").toLowerCase(), k = "cread:" + id;
+      if (request.method === "GET") return json({ t: (await this.state.storage.get(k)) || "" });
+      const raw = await this.state.storage.get("chart:" + id);
+      if (!raw) return json({ error: "no chart" }, 404);
+      if (this.reading) return json({ error: "busy" }, 429);
+      this.reading = true;
+      try {
+        const t = await chartRead(this.env, JSON.parse(raw));
+        if (!t) return json({ error: "ai busy" }, 503);
+        const now = await this.state.storage.get("chart:" + id);   // 講的時候盤被刪掉或換掉：不存
+        if (now && JSON.stringify(JSON.parse(now).birth) === JSON.stringify(JSON.parse(raw).birth)) await this.state.storage.put(k, t);
+        return json({ t });
+      } finally { this.reading = false; }
     }
     if (url.pathname.startsWith("/game/")) return gameRoom(this.state.storage, url.pathname, request);   // v26 冒險存檔
     if (url.pathname === "/stest") return storyTestSet(this.state, (url.searchParams.get("id") || "").toLowerCase(), url.searchParams.get("on") === "1");
@@ -1761,11 +1875,17 @@ function wsSession(env, id, state = null) {
           if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
           if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
           if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
+          if (turn.opts.cp) tenv.CHART_VIEW = "1";   // 韌體 0.0.57 起：畫得出命盤頁
           if (typeof turn.opts.bat === "number") { tenv.BAT = turn.opts.bat; tenv.CHG = turn.opts.chg ? 1 : 0; }   // v0.0.51 起：電量（她會說想睡）
         }
         if (test) {
           await runAnswer(tenv, null, id, frame, () => turn.cancelled);
           await storyTestDone(state, test);
+          return;
+        }
+        const ask = String(turn.opts.q || "").replace(/\s+/g, " ").trim().slice(0, 60);   // 命盤頁的「聽她說」：直接問一句話，沒有錄音
+        if (ask) {
+          await runAnswer(tenv, null, id, frame, () => turn.cancelled, ask);
           return;
         }
         if (pcm.length < 16000 * 2 * 0.3) {

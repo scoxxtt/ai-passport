@@ -28,6 +28,7 @@ int settings_get(chat_setting_t s);
 void settings_next(chat_setting_t s);
 void settings_set(chat_setting_t s, int v);   // 超出範圍就不改
 
+int settings_count(chat_setting_t s);             // 有幾個選項
 const char *settings_name(chat_setting_t s);    // 「亮度」
 const char *settings_value(chat_setting_t s);   // 「80%」
 

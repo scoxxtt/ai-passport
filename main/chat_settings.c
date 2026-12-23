@@ -74,6 +74,7 @@ void settings_set(chat_setting_t s, int v)
     if (v >= 0 && v < DEFS[s].count) s_val[s] = (uint8_t)v;
 }
 
+int settings_count(chat_setting_t s) { return DEFS[s].count; }
 const char *settings_name(chat_setting_t s) { return DEFS[s].name; }
 const char *settings_value(chat_setting_t s) { return DEFS[s].labels[s_val[s]]; }
 

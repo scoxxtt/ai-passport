@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS "chat_app.c"
          "chat_ui.c"
+         "ui_draw.c"
+         "chart_ui.c"
          "chat_net.c"
          "chat_relay.c"
          "chat_settings.c"

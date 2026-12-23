@@ -25,6 +25,7 @@
 #include "chat_relay.h"
 #include "chat_settings.h"
 #include "chat_ui.h"
+#include "chart_ui.h"
 #include "adv_art.h"
 #include "adv_ui.h"
 #include "esp_log.h"
@@ -47,7 +48,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.56"
+#define FW_VERSION        "0.0.57"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -70,9 +71,13 @@ typedef enum {
     EV_ADV_NET,       // 冒險畫面有動作要送：叫醒 app task
     EV_ADV_BRIGHT,    // v36 冒險設定換了亮度：套用並存檔
     EV_ADV_SAVE,      // v36 冒險設定換了：存檔
+    EV_CHART_UP,      // v0.0.57 命盤頁：上／下／聽她說／離開
+    EV_CHART_DOWN,
+    EV_CHART_OK,
+    EV_CHART_CLOSE,
 } app_event_t;
 
-typedef enum { VOL_UP, VOL_DOWN } vol_event_t;
+typedef enum { VOL_UP, VOL_DOWN, VOL_CHART } vol_event_t;   // VOL_CHART：命盤頁按了下鍵，看是按一下還是按住
 
 static QueueHandle_t s_queue;
 static QueueHandle_t s_vol_queue;   // 音量鍵另外處理，對講中也能調
@@ -101,6 +106,9 @@ static volatile bool s_combo;        // 舊的「上下一起按」旗標：硬�
 static uint8_t s_egg_k[4];           // 最近四下音量鍵（1=上 2=下）
 static int64_t s_egg_t[4];
 static volatile bool s_menu_open;
+static volatile bool s_chart_open;   // 命盤頁開著
+static int64_t s_chart_used_us;
+#define CHART_TIMEOUT_US (90LL * 1000 * 1000)
 static volatile bool s_in_setup_ui;
 static volatile bool s_going_to_sleep;
 static volatile int64_t s_last_input_us;   // 最後一次按鍵或對話的時間
@@ -233,6 +241,18 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     if (s_menu_open) {
         if (ev != BSP_BTN_PRESS) return;
         send_ev(btn == BSP_BTN_UP ? EV_MENU_UP : btn == BSP_BTN_DOWN ? EV_MENU_DOWN : EV_MENU_OK);
+        return;
+    }
+
+    // 命盤頁：上下換頁／換宮位，確認＝叫晞亞講，按住下鍵 2 秒離開
+    if (s_chart_open) {
+        if (ev != BSP_BTN_PRESS) return;
+        if (btn == BSP_BTN_DOWN) {
+            vol_event_t v = VOL_CHART;
+            if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
+        } else {
+            send_ev(btn == BSP_BTN_UP ? EV_CHART_UP : EV_CHART_OK);
+        }
         return;
     }
 
@@ -411,6 +431,12 @@ static void volume_task(void *arg)
     vol_event_t e;
     for (;;) {
         if (xQueueReceive(s_vol_queue, &e, portMAX_DELAY) != pdTRUE) continue;
+        if (e == VOL_CHART) {
+            int held = 0;
+            while (s_down_held && held < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); held += 50; }
+            send_ev(held >= MENU_HOLD_MS ? EV_CHART_CLOSE : EV_CHART_DOWN);
+            continue;
+        }
         int before = s_volume;
         volume_apply(e == VOL_UP ? 10 : -10);
         int delta = s_volume - before;
@@ -518,6 +544,7 @@ static void on_net_status(const char *st)
     if (!s_busy && !chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, st);
 }
 
+static const char *s_ask;   // 不錄音，直接問這句（命盤頁的「聽她說」）
 static esp_err_t talk_once(bool tap)
 {
     char err[96] = "";
@@ -540,6 +567,8 @@ static esp_err_t talk_once(bool tap)
         .on_speaking = cb_speaking,
         .on_level = cb_level,
         .on_mood = cb_mood,
+        .on_chart = chart_ui_feed,
+        .ask = s_ask,
         .aff_reset = s_aff_rst,
         .speak_off = !settings_speak(),
         .story = s_story_pending ? settings_get(SET_STORY) : -1,
@@ -553,7 +582,9 @@ static esp_err_t talk_once(bool tap)
     s_answering = false;
     s_interrupt = false;
     s_text_spoke = false;
+    chart_ui_free();   // 上一次的命盤資料
     esp_err_t r = chat_relay_talk(&io);
+    if (r != ESP_OK || s_interrupt) chart_ui_free();
     snprintf(s_last_err, sizeof(s_last_err), "%s", err);
     s_answering = false;
     if (s_interrupt) ESP_LOGI(TAG, "answer interrupted by OK key");
@@ -564,6 +595,7 @@ static esp_err_t talk_once(bool tap)
     return r;
 }
 
+static void chart_show(void);
 static void do_talk(void)
 {
     if (!chat_net_connected()) {
@@ -576,7 +608,15 @@ static void do_talk(void)
     audio_wake();
     bool tap = settings_tap_mode();
     bool failed = false;
-    if (!tap) {
+    if (s_ask) {
+        s_answering = true;
+        chat_ui_poke();
+        chat_ui_set_answer("");
+        chat_ui_set_state(CHAT_UI_THINKING, "思考中…");
+        failed = talk_once(false) != ESP_OK;
+        s_ask = NULL;
+        s_holding = s_talk_pending && s_holding;
+    } else if (!tap) {
         chat_ui_set_state(CHAT_UI_RECORDING, "錄音中 1 秒");
         failed = talk_once(false) != ESP_OK;
     } else {
@@ -586,6 +626,7 @@ static void do_talk(void)
             s_last_input_us = esp_timer_get_time();
             esp_err_t r = talk_once(true);
             if (r != ESP_OK) { failed = r != ESP_ERR_NOT_FOUND; break; }
+            if (chart_ui_ready()) break;   // 她叫出了命盤頁：先看，不接著聽
         }
         s_holding = false;
     }
@@ -596,7 +637,8 @@ static void do_talk(void)
     bool again = s_talk_pending && s_holding && !tap;
     s_talk_pending = false;
     s_busy = false;
-    if (again) send_ev(EV_TALK);   // 回答剛結束時就按住了：直接開始下一次錄音
+    if (again) { chart_ui_free(); send_ev(EV_TALK); }   // 回答剛結束時就按住了：直接開始下一次錄音
+    else if (!failed && s_test_clip < 0 && chart_ui_ready()) chart_show();   // 她說完了：把命盤頁叫出來
 }
 
 // ---- Wi-Fi 設定 ----
@@ -611,8 +653,44 @@ static void back_to_main(void)
     show_idle();
 }
 
+// ---- 命盤頁（v0.0.57）----
+static void chart_show(void)
+{
+    s_chart_used_us = esp_timer_get_time();
+    s_chart_open = true;
+    chat_ui_show_chart();
+}
+
+static void chart_close(void)
+{
+    if (!s_chart_open) return;
+    s_chart_open = false;
+    back_to_main();      // 先換掉畫面，再把資料還給系統
+    chart_ui_free();
+}
+
+static void chart_event(app_event_t e)
+{
+    s_chart_used_us = esp_timer_get_time();
+    if (e == EV_CHART_CLOSE) { chart_close(); return; }
+    if (e == EV_CHART_OK) {
+        static char q[64];
+        chart_ui_question(q, sizeof(q));
+        chart_close();
+        s_ask = q;
+        do_talk();
+        s_ask = NULL;
+        return;
+    }
+    bsp_lvgl_lock(1000);   // 畫面正在讀這份資料：換頁時擋一下
+    chart_ui_move(e == EV_CHART_UP ? -1 : 1);
+    bsp_lvgl_unlock();
+    chat_ui_show_chart();
+}
+
 static void do_setup(void)
 {
+    chart_close();
     ESP_LOGW(TAG, "opening Wi-Fi setup hotspot");
     s_busy = true;
     chat_relay_release();   // 設定 Wi-Fi 時記憶體很吃緊，先把連線用的記憶體全部還回去
@@ -642,28 +720,33 @@ static RTC_DATA_ATTR int s_soc_before_sleep = -1;
 
 static void menu_draw(void)
 {
-    const char *names[MENU_ROWS];
-    const char *values[MENU_ROWS];
-    static char info[24];
+    static const struct { uint8_t icon; const char *tip; } SET_INFO[SET_COUNT] = {
+        [SET_STORY]  = { CHAT_ICON_STORY, "開啟後，跟晞亞解謎、推進劇情。畫面會換成粉紅色。" },
+        [SET_SPEAK]  = { CHAT_ICON_SPEAK, "關閉後只出字，不念出來。" },
+        [SET_BRIGHT] = { CHAT_ICON_BRIGHT, "調整螢幕亮度。越暗越省電。" },
+        [SET_SCREEN] = { CHAT_ICON_SCREEN, "多久沒操作就關螢幕。按任意鍵會再打開。" },
+        [SET_SLEEP]  = { CHAT_ICON_SLEEP, "多久沒操作就休眠，最省電。" },
+        [SET_SPEED]  = { CHAT_ICON_SPEED, "晞亞說話的快慢。" },
+        [SET_DEV]    = { CHAT_ICON_DEV, "除錯用。平常關著就好。" },
+    };
+    static chat_row_t rows[MENU_ROWS];
+    static char info[24], about[72];
     for (int i = 0; i < MENU_NSET; i++) {
-        names[i] = settings_name(MENU_SET[i]);
-        values[i] = settings_value(MENU_SET[i]);
+        chat_setting_t st = MENU_SET[i];
+        bool toggle = st == SET_STORY || st == SET_SPEAK;
+        rows[i] = (chat_row_t){ .name = settings_name(st), .value = settings_value(st), .tip = SET_INFO[st].tip, .icon = SET_INFO[st].icon,
+                                .kind = toggle ? CHAT_ROW_TOGGLE : CHAT_ROW_STEP, .count = (uint8_t)settings_count(st),
+                                .idx = (uint8_t)(st == SET_SPEAK ? settings_speak() : settings_get(st)) };
     }
-    names[MENU_SCROFF] = "關螢幕";
-    values[MENU_SCROFF] = "";
-    names[MENU_WIFI] = "新增 Wi-Fi";
-    values[MENU_WIFI] = "";
-    names[MENU_AFF] = "重設好感度";
-    values[MENU_AFF] = "";
-    names[MENU_INFO] = "電量";
     if (s_battery_soc >= 0) snprintf(info, sizeof(info), "%d%%", s_battery_soc);
     else snprintf(info, sizeof(info), "--");
-    values[MENU_INFO] = info;
-    names[MENU_EXIT] = "離開";
-    values[MENU_EXIT] = "";
-    char footer[48];
-    snprintf(footer, sizeof(footer), "ID %s  ·  v%s", s_id, FW_VERSION);
-    chat_ui_show_menu("設定", MENU_ROWS, names, values, s_menu_sel, footer);
+    snprintf(about, sizeof(about), "回到跟晞亞聊天的畫面。\nID %s  v%s", s_id, FW_VERSION);
+    rows[MENU_SCROFF] = (chat_row_t){ .name = "關螢幕", .tip = "馬上關掉螢幕。按任意鍵再打開。", .icon = CHAT_ICON_SCREEN, .kind = CHAT_ROW_ACTION };
+    rows[MENU_WIFI] = (chat_row_t){ .name = "新增 Wi-Fi", .tip = "用手機幫工牌連上新的網路。", .icon = CHAT_ICON_WIFI, .kind = CHAT_ROW_ACTION };
+    rows[MENU_AFF] = (chat_row_t){ .name = "重設好感度", .tip = "回到陌生 20 分，不能復原。", .icon = CHAT_ICON_AFF, .kind = CHAT_ROW_DANGER };
+    rows[MENU_INFO] = (chat_row_t){ .name = "電量", .value = info, .tip = "工牌現在的電量。", .icon = CHAT_ICON_BATTERY, .kind = CHAT_ROW_INFO };
+    rows[MENU_EXIT] = (chat_row_t){ .name = "離開", .tip = about, .icon = CHAT_ICON_EXIT, .kind = CHAT_ROW_EXIT };
+    chat_ui_show_menu("設定", MENU_ROWS, rows, s_menu_sel);
 }
 
 static void menu_open(void)
@@ -687,8 +770,8 @@ static void menu_close(void)
 static void aff_ask(void)
 {
     s_aff_confirm_us = esp_timer_get_time();
-    if (s_aff_confirm == 1) chat_ui_show_message("確定要重設好感度嗎？\n\n按確認鍵繼續\n按其他鍵取消");
-    else chat_ui_show_message("真的要重設嗎？\n會回到陌生 20 分，無法復原\n\n再按確認鍵重設\n按其他鍵取消");
+    if (s_aff_confirm == 1) chat_ui_show_message("確定要重設好感度嗎？\n\n確認鍵 繼續\n其他鍵 取消");
+    else chat_ui_show_message("真的要重設嗎？\n會回到陌生 20 分，無法復原\n\n確認鍵 重設\n其他鍵 取消");
 }
 
 static void menu_event(app_event_t e)
@@ -798,6 +881,7 @@ static void power_check(void)
         s_menu_used_us = now;
         menu_draw();
     }
+    if (s_chart_open && now - s_chart_used_us > CHART_TIMEOUT_US) chart_close();   // 一分半沒按鍵：回對話
     if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) { s_aff_confirm = 0; menu_close(); }
 
     // 插著線（充電中，或接著電腦 USB）：只變到最暗，不關螢幕、不休眠
@@ -1244,18 +1328,24 @@ static void app_task(void *arg)
         if (xQueueReceive(s_queue, &e, pdMS_TO_TICKS(1000)) == pdTRUE) {
             switch (e) {
             case EV_TALK:
-                if (!s_menu_open) do_talk();
+                if (!s_menu_open) { chart_close(); do_talk(); }
                 break;
             case EV_SCREEN_OFF:
                 if (!s_busy) { screen_set(SCR_OFF); s_manual_off = true; }   // 按任意鍵會叫醒
                 break;
             case EV_MENU_OPEN:
-                if (!s_menu_open && !s_busy) menu_open();
+                if (!s_menu_open && !s_busy && !s_chart_open) menu_open();
                 break;
             case EV_MENU_UP:
             case EV_MENU_DOWN:
             case EV_MENU_OK:
                 if (s_menu_open) menu_event(e);
+                break;
+            case EV_CHART_UP:
+            case EV_CHART_DOWN:
+            case EV_CHART_OK:
+            case EV_CHART_CLOSE:
+                if (s_chart_open) chart_event(e);
                 break;
             case EV_WARM:
                 break;   // 下面的 bg_check 會處理
@@ -1263,7 +1353,7 @@ static void app_task(void *arg)
                 if (!s_menu_open && !s_busy) chat_ui_easter_egg();
                 break;
             case EV_ADV:
-                if (!s_menu_open && !s_busy && !s_in_setup_ui && !adv_ui_active() && !adv_ui_open())
+                if (!s_menu_open && !s_chart_open && !s_busy && !s_in_setup_ui && !adv_ui_active() && !adv_ui_open())
                     ESP_LOGW(TAG, "adventure: not enough memory");
                 break;
             case EV_ADV_NET:
@@ -1276,6 +1366,7 @@ static void app_task(void *arg)
                 settings_save();
                 break;
             case EV_TEST:
+                chart_close();
                 if (adv_ui_active()) adv_ui_close();   // 自動測試要用對話畫面
                 if (!s_menu_open && !s_busy && s_test_rounds > 0) do_test(s_test_rounds);
                 else ESP_LOGW("ppt", "BUSY");
@@ -1316,7 +1407,7 @@ static void app_task(void *arg)
             // 掉線後又接回來：紀錄馬上送上去（不等 10 分鐘，免得斷線那幾行被新紀錄洗掉）
             if (net && chat_net_drop_count() != s_drops_sent) { s_drops_sent = chat_net_drop_count(); s_log_urgent = true; }
             chat_ui_set_wifi(net);
-            if (!s_menu_open && !s_busy) show_idle();
+            if (!s_menu_open && !s_busy && !s_chart_open) show_idle();
         }
     }
 }

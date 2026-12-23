@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     CHAT_UI_IDLE = 0,    // 等待按住 OK
@@ -34,10 +35,19 @@ void chat_ui_set_mood(int mood);                   // 回答時的表情：0 平
 void chat_ui_set_affection(int score, int floor);
 void chat_ui_set_story(bool on);                   // 劇情模式：畫面上青藍色的線全部換成黃色（關掉換回來）  // 好感度 0～100、保底（10 的倍數）；score < 0 = 不顯示愛心
 
-// 設定選單：n 列「名稱 …… 值」，sel 是目前選到的那一列；footer 顯示在最下面（可為 NULL）
-void chat_ui_show_menu(const char *title, int n, const char *const *names, const char *const *values,
-                       int sel, const char *footer);
-// 整個畫面只顯示一句話
+// 設定選單的一列（字串要一直有效：常數或 static）
+typedef enum { CHAT_ROW_STEP = 0, CHAT_ROW_TOGGLE, CHAT_ROW_ACTION, CHAT_ROW_DANGER, CHAT_ROW_INFO, CHAT_ROW_EXIT } chat_row_kind_t;
+typedef struct {
+    const char *name, *value, *tip;   // tip：選到時下面的說明
+    uint8_t kind, idx, count, icon;   // idx/count：目前第幾個選項、共幾個；icon：CHAT_ICON_*
+} chat_row_t;
+enum { CHAT_ICON_STORY, CHAT_ICON_SPEAK, CHAT_ICON_BRIGHT, CHAT_ICON_SCREEN, CHAT_ICON_SLEEP, CHAT_ICON_SPEED, CHAT_ICON_DEV,
+       CHAT_ICON_WIFI, CHAT_ICON_AFF, CHAT_ICON_BATTERY, CHAT_ICON_EXIT };
+#define CHAT_MENU_MAX 16
+void chat_ui_show_menu(const char *title, int n, const chat_row_t *rows, int sel);
+// 命盤頁（chart_ui.c 的資料要先準備好；換頁、換宮位後再叫一次就會重畫）
+void chat_ui_show_chart(void);
+// 整個畫面只顯示一句話；有空一行的話，後半段是按鍵說明（畫成確認視窗）
 void chat_ui_show_message(const char *text);
 
 // Wi-Fi 設定畫面

@@ -474,6 +474,14 @@ static int read_audio(reader_t *rd, uint8_t *buf, int len)
             }
             rd->text[rd->text_len] = '\0';
             if (rd->io->on_text) rd->io->on_text(rd->text);
+        } else if (h[0] == 'V') {   // v0.0.57 命盤頁的資料
+            while (n > 0) {
+                char tmp[128];
+                int k = frame_read(rd, tmp, n > sizeof(tmp) ? sizeof(tmp) : (int)n);
+                if (k <= 0) { rd->ended = true; return 0; }
+                if (rd->io->on_chart) rd->io->on_chart(tmp, k);
+                n -= k;
+            }
         } else if (h[0] == 'I') {   // 除錯資訊（開發者模式才會有）：記下來，不顯示
             char info[160];
             uint32_t k = 0;
@@ -923,7 +931,7 @@ static esp_err_t ws_send(ws_transport_opcodes_t op, void *data, int len)
 
 static esp_err_t ws_send_text(const char *fmt, ...)
 {
-    char m[256];
+    char m[384];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(m, sizeof(m), fmt, ap);
@@ -944,13 +952,13 @@ static const char *json_safe(const char *v, char *out, size_t cap)
 
 static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
-    char v[48], p[16], r[16];
+    char v[48], p[16], r[16], q[96];
     // vo：語音開關（0 = 只要文字）；sm：剛切的劇情模式（-1 = 沒切）
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d}",
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d,\"cp\":1,\"q\":\"%s\"}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
                         json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0,
                         io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1,
-                        io->battery, io->charging ? 1 : 0);
+                        io->battery, io->charging ? 1 : 0, json_safe(io->ask, q, sizeof(q)));
 }
 
 // 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）
@@ -1021,6 +1029,8 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     log_heap("tls");
     heap_check("tls");
 
+    if (io->ask) goto asked;   // 直接問一句話：不用錄音
+
     // 2. 開始錄音（連線已經好了，緩衝只是讓上傳跟錄音錯開一點）
     //    Wi-Fi 偶爾會卡 2～3 秒送不出去：記憶體夠就把緩衝加大到 3 秒，卡住時聲音先存著不丟
     rec.io = io;
@@ -1062,6 +1072,7 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
         result = ESP_ERR_NOT_FOUND;
         goto done;
     }
+asked:
     if (ws_send_text("{\"t\":\"end\",\"n\":%u}", (unsigned)s_turn) != ESP_OK) {
         set_error(io, "上傳中斷，請再試一次");
         goto done;
@@ -1172,6 +1183,7 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io)
         esp_err_t r = talk_ws(io);
         if (r != ESP_ERR_NOT_SUPPORTED) return r;
     }
+    if (io->ask) { set_error(io, "連不上伺服器，請確認網路"); return ESP_FAIL; }
     return talk_http(io);
 }
 

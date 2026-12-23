@@ -610,14 +610,15 @@ function header(title, right) {
   if (right) text(FONT.chakra, right, W - 9 - textW(FONT.chakra, right), 6, th.dim);
 }
 function footer(parts) {   // [[鍵, 說明], …]
-  let w = -10;
-  for (const [k, t] of parts) w += textW(FONT.cubic, k) + 9 + textW(FONT.cubic, t) + 14;
+  const gap = parts.length > 2 ? 8 : 14;
+  let w = -gap;
+  for (const [k, t] of parts) w += textW(FONT.cubic, k) + 9 + textW(FONT.cubic, t) + gap;
   let x = Math.round((W - w) / 2);
   for (const [k, t] of parts) {
     const kw = textW(FONT.cubic, k) + 5;
     rect(x, 302, kw, 14, th.line);
     text(FONT.cubic, k, x + 3, 303, th.frame);
-    x = text(FONT.cubic, t, x + kw + 4, 303, th.dim) + 14;
+    x = text(FONT.cubic, t, x + kw + 4, 303, th.dim) + gap;
   }
 }
 const menuFirst = (n, sel) => (n > MENU_VIS ? Math.max(0, Math.min(n - MENU_VIS, sel - Math.floor(MENU_VIS / 2))) : 0);
@@ -707,6 +708,123 @@ function drawProgress() {
   footer([["任意鍵", "返回"]]);
 }
 
+// ---- v40：命盤三頁（跟晞亞說「給我看星盤」叫出來；跟工牌同一個版面）----
+// 0 今日運勢、1 西洋星盤、2 紫微十二宮。▲▼ 換頁（紫微頁先換宮位，到底才換頁），確認＝叫晞亞講這一頁，按住 ▼ 離開
+let fort = null;   // { p, sel, d: 命盤資料, at: 最後按鍵時間 }
+const F_IDLE = 90000, YEL = "#FCEE0A", MUTC = { 祿: "#00FF9C", 權: "#00F0FF", 科: YEL, 忌: "#FF2A6D" };
+const F_SIGN = ["牡羊", "金牛", "雙子", "巨蟹", "獅子", "處女", "天秤", "天蠍", "射手", "摩羯", "水瓶", "雙魚"], F_SHORT = "羊牛雙蟹獅處秤蠍射摩瓶魚";
+const F_CELL = { 巳: [0, 0], 午: [0, 1], 未: [0, 2], 申: [0, 3], 辰: [1, 0], 酉: [1, 3], 卯: [2, 0], 戌: [2, 3], 寅: [3, 0], 丑: [3, 1], 子: [3, 2], 亥: [3, 3] };
+const fDay = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+const fName = (n) => (/宮$/.test(n) ? n : n + "宮");
+const tx = (t, x, y, c) => text(FONT.cubic, t, x, y, c), tw = (t) => textW(FONT.cubic, t), txc = (t, x, y, c) => tx(t, Math.round(x - tw(t) / 2), y, c), txr = (t, r, y, c) => tx(t, r - tw(t), y, c);
+async function openFort(page) {
+  try {
+    const r = await fetch("/web/chart/data", { credentials: "same-origin" });
+    const d = r.ok ? await r.json() : null;
+    if (!d || turn || rec) return;
+    menu = null;
+    fort = { p: page, sel: d.zw ? Math.max(0, d.zw.pal.findIndex((q) => q.soul)) : 0, d, at: Date.now() };
+  } catch (e) { /* 沒網路：留在對話畫面 */ }
+}
+function closeFort() { fort = null; showIdle(); }
+function fortKey(k) {
+  fort.at = Date.now();
+  if (k === "ok") {
+    const z = fort.d.zw, q = fort.p === 0 ? "我今天運勢怎樣？" : fort.p === 1 ? "我的星盤怎麼看？" : z ? `我命盤的${fName(z.pal[fort.sel].n)}怎麼看？` : "我的命盤怎麼看？";
+    fort = null;
+    ask(null, q);
+    return;
+  }
+  const d = k === "up" ? -1 : 1;
+  if (fort.p === 2 && fort.d.zw && fort.sel + d >= 0 && fort.sel + d < 12) { fort.sel += d; return; }
+  fort.p = (fort.p + d + 3) % 3;
+  if (fort.p === 2) fort.sel = d > 0 ? 0 : 11;
+}
+const fFoot = (a) => footer([["▲▼", a], ["確認", "聽她說"], ["按住▼", "離開"]]);
+function drawToday(c) {
+  const d = c.days[fDay()], z = c.zw;
+  header("今日運勢", fDay().slice(5).replace("-", "/"));
+  if (!d) { tx("今天的資料用完了。", 17, 44, th.ink); tx("打開網頁的命盤頁就會更新。", 17, 62, th.dim); fFoot("換頁"); return; }
+  const moon = /月亮在(..)(?:（你的第(\d+)宮）)?/.exec(d.t), mt = moon ? `月亮 ${moon[1]}${moon[2] ? `・第${moon[2]}宮` : ""}` : "";
+  let y = 32;
+  rect(8, y, 224, 42, th.card); rect(8, y, 2, 42, YEL);
+  if (z && d.ix) {
+    const p = z.pal[d.ix[3]], st = p.maj.map((q) => q[0]).join(" ") || "空宮";
+    tx("命宮走到", 17, y + 3, th.dim); bold(FONT.cubic, fName(p.n), 71, y + 3, YEL);
+    txr((/^流日(..)/.exec(d.t) || ["", ""])[1] + "日", 225, y + 3, th.dim); tx(st, 17, y + 22, th.ink); txr(mt, 225, y + 22, th.ink);
+    y += 49;
+    [...d.t.matchAll(/([^；、，。]{2})化([祿權科忌])在(.+?宮)/g)].slice(0, 4).forEach((m, i) => {
+      const x = 8 + (i % 2) * 113, yy = y + (i >> 1) * 27, col = MUTC[m[2]];
+      rect(x, yy, 111, 23, th.card); chip(x, yy, 21, 23, 5, col); txc(m[2], x + 11, yy + 5, th.bg);
+      tx(m[1], x + 27, yy + 5, th.ink); txr(m[3], x + 106, yy + 5, col);
+    });
+    y += 61;
+  } else { tx("今天的月亮", 17, y + 3, th.dim); tx(mt, 17, y + 22, th.ink); y += 52; }
+  const sect = (t) => { tx(t, 10, y, th.frame); rect(16 + tw(t), y + 7, 214 - tw(t), 1, th.line); y += 18; };
+  const tr = [...d.t.matchAll(/行運(.+?)本命(..)/g)];
+  sect("星象");
+  if (!tr.length) { tx("今天沒有特別的相位", 20, y, th.dim); y += 17; }
+  for (const m of tr) { rect(11, y + 6, 3, 3, th.frame); tx(`${m[1]} 本命${m[2]}`, 20, y, th.ink); y += 17; }
+  const re = /逆行中：(.+?)。/.exec(d.t);
+  if (re) {
+    y += 5; sect("逆行中");
+    let x = 10;
+    for (const n of re[1].split("、")) { const w = tw(n) + 12; if (x + w > 232) { x = 10; y += 21; } chipLine(x, y, w, 18, 4, th.rec); tx(n, x + 6, y + 2, th.rec); x += w + 5; }
+  }
+  fFoot("換頁");
+}
+function circle(cx, cy, r, c) { let x = r, y = 0, e = 1 - r; while (x >= y) { for (const [a, b] of [[x, y], [y, x], [-x, y], [-y, x], [x, -y], [y, -x], [-x, -y], [-y, -x]]) rect(cx + a, cy + b, 1, 1, c); y++; if (e < 0) e += 2 * y + 1; else { x--; e += 2 * (y - x) + 1; } } }
+function drawWheel(c) {
+  const w = c.west, cx = 120, cy = 139, ref = w.asc == null ? 0 : w.asc, G = "#2B3A4C";
+  header("西洋星盤", "2 / 3");
+  const at = (l, r) => { const q = (180 + l - ref) * Math.PI / 180; return [cx + r * Math.cos(q), cy - r * Math.sin(q)]; };
+  const ray = (l, a, b, col) => { const p = at(l, a), q = at(l, b); line(p[0], p[1], q[0], q[1], col); };
+  for (const r of [108, 90, 50]) circle(cx, cy, r, G);
+  for (let i = 0; i < 12; i++) { ray(i * 30, 108, 50, G); const p = at(i * 30 + 15, 99); txc(F_SHORT[i], p[0], Math.round(p[1]) - 8, th.frame); }
+  for (const q of w.aspects) if (q.t !== "合") { const p = at(w.planets[q.a].lon, 49), r = at(w.planets[q.b].lon, 49); line(p[0], p[1], r[0], r[1], q.t === "三分" || q.t === "六合" ? "#0A7F88" : "#8A1B40"); }
+  if (w.asc != null) { ray(w.mc, 90, 50, th.ink); ray(w.asc, 90, 50, YEL); }
+  const put = [];
+  for (const p of [...w.planets].sort((a, b) => a.lon - b.lon)) {   // 太近的往內錯開
+    let k = 0;
+    while (k < 2 && put.some((o) => { const d = Math.abs(o.l - p.lon); return o.k === k && Math.min(d, 360 - d) < 11 + k * 2; })) k++;
+    put.push({ l: p.lon, k });
+    const q = at(p.lon, 82 - k * 13), x = Math.round(q[0]), y = Math.round(q[1]);
+    rect(x - 6, y - 7, 13, 14, th.bg); txc(p.k, x, y - 8, p.retro ? th.rec : th.ink);
+  }
+  const sg = (l) => F_SIGN[Math.floor(l / 30)] + Math.floor(l % 30) + "°";
+  const box = [["太陽", w.planets[0].lon, th.ink], ["月亮", w.planets[1].lon, th.ink], ["上升", w.asc, YEL]];
+  box.forEach(([n, l, col], i) => { const x = 8 + i * 75; rect(x, 254, 74, 40, th.card); rect(x, 254, 2, 40, col); tx(n, x + 8, 257, th.dim); tx(l == null ? "不知道" : sg(l), x + 8, 274, l == null ? th.dim : col); });
+  fFoot("換頁");
+}
+function drawZiwei(c) {
+  const z = c.zw;
+  if (!z) { header("紫微十二宮", "3 / 3"); tx("沒有出生時間，排不出紫微。", 17, 44, th.ink); tx("到網頁的命盤頁補上時間就有。", 17, 62, th.dim); fFoot("換頁"); return; }
+  rect(0, 0, W, H, th.bg);
+  const d = c.days[fDay()], ix = (d && d.ix) || [], LT = [["限", "#6B8794"], ["年", th.rec], ["月", "#00F0FF"], ["日", YEL]];
+  z.pal.forEach((p, i) => {
+    const [r, k] = F_CELL[p.eb], x = k * 60, y = r * 74 + 2, on = i === fort.sel;
+    rect(x + 1, y + 1, 58, 72, on ? "#0B2A33" : "#0A0D15");
+    if (p.soul || on) { const col = on ? th.frame : th.rec; rect(x + 1, y + 1, 58, 1, col); rect(x + 1, y + 72, 58, 1, col); rect(x + 1, y + 1, 1, 72, col); rect(x + 58, y + 1, 1, 72, col); }
+    if (!p.maj.length) tx("空宮", x + 5, y + 4, th.dim);
+    p.maj.forEach((q, j) => { const e = tx(q[0], x + 5, y + 4 + j * 16, YEL); if (q[2]) { rect(e + 2, y + 5 + j * 16, 14, 14, MUTC[q[2]]); tx(q[2], e + 3, y + 4 + j * 16, th.bg); } });
+    let rx = x + 56;
+    LT.forEach(([t, col], j) => { if (ix[j] === i) { rect(rx - 14, y + 39, 14, 14, col); tx(t, rx - 13, y + 38, th.bg); rx -= 16; } });
+    tx(p.n, x + 5, y + 56, on ? th.frame : th.ink); tx(p.eb, x + 43, y + 56, th.dim);
+  });
+  const p = z.pal[fort.sel], o = z.pal[(fort.sel + 6) % 12];
+  rect(62, 78, 116, 144, th.card); brackets(62, 78, 116, 144, 9, th.frame);
+  bold(FONT.cubic, fName(p.n) + (p.body ? "・身" : ""), 70, 84, th.frame); txr(p.hs + p.eb, 171, 84, th.dim); rect(70, 101, 100, 1, th.line);
+  tx(p.maj.length ? "主星" : "借星", 70, 106, th.dim); tx((p.maj.length ? p : o).maj.map((q) => q[0]).join(" "), 100, 106, YEL);
+  tx("輔星", 70, 124, th.dim);
+  const mi = p.min.map((q) => q[0]);
+  if (!mi.length) tx("無", 100, 124, th.dim);
+  for (let k = 0; k < Math.min(6, mi.length); k += 2) tx(mi.slice(k, k + 2).join(" "), 100, 124 + k * 8, th.ink);
+  tx("大限", 70, 175, th.dim); tx(`${p.rng[0]}～${p.rng[1]} 歲`, 100, 175, th.ink);
+  rect(70, 194, 100, 1, th.line); tx(`屬${z.zodiac}・${z.ju}`, 70, 199, th.dim);
+  fFoot("換宮");
+}
+function drawFort() { [drawToday, drawWheel, drawZiwei][fort.p](fort.d); }
+
 // ---- 螢幕開關、亮度 ----
 let screenOff = false, lastInput = Date.now();
 function applyBright() { cv.style.filter = screenOff ? "brightness(0)" : "brightness(" + BRIGHT[set.bri] / 100 + ")"; }
@@ -718,11 +836,12 @@ function wakeInput() {   // 有按鍵：記下時間。螢幕關著就打開（�
 
 function render() {
   ctx.imageSmoothingEnabled = false;
-  if (!menu) drawMain();
+  if (fort) drawFort();
+  else if (!menu) drawMain();
   else if (menu.page === "msg") drawMessage(menu.msg);
   else if (menu.page === "prog") drawProgress();
   else drawMenu();
-  if (CRT) return CRT(glitchLeft > 0 && !menu ? 6 : 0, S, set.crt);
+  if (CRT) return CRT(glitchLeft > 0 && !menu && !fort ? 6 : 0, S, set.crt);
   flat2d.imageSmoothingEnabled = false;
   flat2d.drawImage(low, 0, 0, cv.width, cv.height);
 }
@@ -844,6 +963,7 @@ function showOpts(list) {
   }));
 }
 async function ask(body, typed) {
+  fort = null;
   interrupt();
   showOpts([]);
   audioInit();
@@ -860,6 +980,7 @@ async function ask(body, typed) {
     showIdle();
     loadState();
     if (pendingTalk) { pendingTalk = false; startRec(); }
+    else if (t.page != null) openFort(t.page);   // v40：她說完就把那一頁叫出來
   };
   t.player = speakOn && audioEl ? makePlayer(() => { if (!t.dead) setState(ST.SPEAK, "回答中"); },
     () => { t.audioDone = true; finish(); }) : null;
@@ -906,6 +1027,8 @@ async function ask(body, typed) {
           if (f.length >= 4) setStory(f[3] === "1", false);
         } else if (m.t === "C") {
           if (Array.isArray(m.o)) showOpts(m.o);
+        } else if (m.t === "V") {
+          if (m.p >= 0 && m.p <= 2) t.page = m.p | 0;
         } else if (m.t === "A") {
           if (t.player) t.player.push(Uint8Array.from(atob(m.b), (c) => c.charCodeAt(0)));
         }
@@ -1059,6 +1182,13 @@ function keyDown(k) {
   if (wakeInput()) return;
   if (egg) { egg = null; faceFrame = -1; }
   if (menu) { menuKey(k); return; }
+  if (fort) {   // 上下鍵放開才算（按住 ▼ 2 秒＝離開）
+    if (k === "ok") { fortKey(k); return; }
+    fort.at = Date.now(); fort.dn = k;
+    clearTimeout(holdTimer);
+    if (k === "down") holdTimer = setTimeout(() => { if (fort && held.down) { fort.dn = null; closeFort(); } }, HOLD_MS);
+    return;
+  }
   if (k === "ok") {
     poke = true;
     if (set.mode === 1) {   // 按一下模式：聆聽中再按一下＝結束
@@ -1093,6 +1223,7 @@ function keyUp(k) {
   $(k === "up" ? "kUp" : k === "down" ? "kDn" : "kOk").classList.remove("down");
   if (k === "ok" && set.mode === 0 && rec) stopRec(true);
   if (k !== "ok") clearTimeout(holdTimer);
+  if (fort && k !== "ok" && fort.dn === k) { fort.dn = null; fortKey(k); }
 }
 function bindKey(el, k) {
   el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.setPointerCapture && el.setPointerCapture(e.pointerId); keyDown(k); });
@@ -1111,9 +1242,9 @@ function holdKey(id, fn) {
   el.addEventListener("pointercancel", up);
   el.addEventListener("contextmenu", (e) => e.preventDefault());
 }
-holdKey("kHu", () => { if (menu) closeMenu(); interrupt(); if (rec) stopRec(false); location.href = "/web/game"; });
-holdKey("kHd", () => { if (menu) closeMenu(); else openMenu(); });
-setInterval(() => { const t = menu ? "離開" : "設定"; if ($("kHd").textContent !== t) $("kHd").textContent = t; }, 200);
+holdKey("kHu", () => { fort = null; if (menu) closeMenu(); interrupt(); if (rec) stopRec(false); location.href = "/web/game"; });
+holdKey("kHd", () => { if (fort) closeFort(); else if (menu) closeMenu(); else openMenu(); });
+setInterval(() => { const t = menu || fort ? "離開" : "設定"; if ($("kHd").textContent !== t) $("kHd").textContent = t; }, 200);
 const KEYMAP = { ArrowUp: "up", ArrowDown: "down", " ": "ok" };
 document.addEventListener("keydown", (e) => {
   if (e.target === $("in") || e.target === $("pw")) return;
@@ -1132,7 +1263,7 @@ document.addEventListener("keyup", (e) => {
 window.addEventListener("blur", () => { for (const k of ["up", "down", "ok"]) keyUp(k); });
 
 // ---- 設定選單的操作 ----
-function openMenu() { interrupt(); if (rec) stopRec(false); menuY = -1; menu = { sel: 0, page: "menu", confirm: 0 }; }
+function openMenu() { fort = null; interrupt(); if (rec) stopRec(false); menuY = -1; menu = { sel: 0, page: "menu", confirm: 0 }; }
 function closeMenu() { menu = null; showIdle(); }
 function menuMsg(msg, ms, then) {
   menu.page = "msg"; menu.msg = msg;
@@ -1185,6 +1316,15 @@ function menuActivate(row) {
 cv.addEventListener("pointerdown", (e) => {   // 手機上直接點選單的那一列
   audioInit();
   if (wakeInput()) return;
+  if (fort) {   // 點宮位選那一宮，點其他地方換下一頁
+    const r = cv.getBoundingClientRect(), k = Math.floor((e.clientX - r.left) / r.width * W / 60), j = Math.floor(((e.clientY - r.top) / r.height * H - 2) / 74);
+    const i = fort.p === 2 && fort.d.zw ? fort.d.zw.pal.findIndex((q) => F_CELL[q.eb][0] === j && F_CELL[q.eb][1] === k) : -1;
+    fort.at = Date.now();
+    if (i >= 0) fort.sel = i;
+    else if (fort.p !== 2) fort.p++;
+    else fort.p = 0;
+    return;
+  }
   if (!menu) return;
   if (menu.page !== "menu") { menuKey("ok"); return; }
   const r = cv.getBoundingClientRect(), y = (e.clientY - r.top) / r.height * H;
@@ -1210,7 +1350,8 @@ function tick() {
   }
   if (turn || rec) lastInput = now;
   levelTick();
-  if (!menu) faceTick();
+  if (fort && now - fort.at > F_IDLE) closeFort();   // 一分半沒按鍵：回對話
+  if (!menu && !fort) faceTick();
   render();
 }
 

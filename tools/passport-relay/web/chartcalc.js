@@ -70,6 +70,8 @@
   }
 
   const stars = (p) => p.majorStars.map((s) => s.name).join("、");
+  const opp = (a, p) => a.palaces[(a.palaces.indexOf(p) + 6) % 12];
+  const starsOf = (a, p) => stars(p) || `空宮，借${palaceSay(opp(a, p).name)}的${stars(opp(a, p))}`;   // v40：空宮借對面那一宮
   const palaceSay = (n) => (/宮$/.test(n) ? n : n + "宮");
   function ziwei(iztro, birth) {
     const c = clock(birth), yd = birth.yd === "exact" ? "exact" : "normal";
@@ -90,7 +92,7 @@
     const p = a.palaces[x.index];
     const where = (name) => { const q = a.palaces.find((o) => [...o.majorStars, ...o.minorStars].some((s) => s.name === name)); return q ? palaceSay(q.name) : ""; };
     const m = x.mutagen.map((s, i) => { const w = where(s); return w ? `${s}化${MUT[i]}在${w}` : ""; }).filter(Boolean);
-    return `${label}${x.heavenlyStem}${x.earthlyBranch}，命宮走到本命${palaceSay(p.name)}（${stars(p) || "沒有主星"}）；${m.join("、")}。`;
+    return `${label}${x.heavenlyStem}${x.earthlyBranch}，命宮走到本命${palaceSay(p.name)}（${starsOf(a, p)}）；${m.join("、")}。`;
   }
 
   function natalText(west, zw, a) {
@@ -101,9 +103,9 @@
     if (asp.length) out.push("主要相位：" + asp.map((x) => `${P[x.a].n}${x.t}${P[x.b].n}`).join("、") + "。");
     if (zw) {
       const all = a.palaces, body = all.find((p) => p.isBodyPalace), soul = all.find((p) => p.name === "命宮");
-      const bright = (p) => p.majorStars.map((s) => s.name + (s.mutagen ? "化" + s.mutagen : "")).concat(p.minorStars.filter((s) => s.mutagen).map((s) => s.name + "化" + s.mutagen)).join("、") || "沒有主星";
+      const bright = (p) => p.majorStars.map((s) => s.name + (s.mutagen ? "化" + s.mutagen : "")).concat(p.minorStars.filter((s) => s.mutagen).map((s) => s.name + "化" + s.mutagen)).join("、");
       out.push(`紫微斗數（${zw.yd === "exact" ? "立春" : "農曆年"}換年）：${zw.gz.split(" ")[0]}年、屬${zw.zodiac}、${zw.ju}，命宮在${soul.earthlyBranch}、身宮在${palaceSay(body.name)}。`);
-      out.push("十二宮主星：" + all.map((p) => `${palaceSay(p.name)}${bright(p)}`).join("；") + "。");
+      out.push("十二宮主星：" + all.map((p) => `${palaceSay(p.name)}${p.majorStars.length ? "" : starsOf(a, p) + (bright(p) ? "、" : "")}${bright(p)}`).join("；") + "。");
     }
     return out.join("\n");
   }
@@ -117,7 +119,7 @@
     const west = western(A, birth);
     let a = null, zw = null;
     if (birth.time) ({ a, zw } = ziwei(iztro, birth));
-    const out = { v: 1, made: today, birth, west, zw, natal: natalText(west, zw, a), decadal: "", days: {}, months: {}, years: {} };
+    const out = { v: 1, rev: 2, made: today, birth, west, zw, natal: natalText(west, zw, a), decadal: "", days: {}, months: {}, years: {} };
 
     const fill = (date) => {   // 紫微：流年、流月的文字（同一段只寫一次），回傳這天的資料
       const h = a.horoscope(date, 6);   // 6 = 午時（台灣中午）
