@@ -74,7 +74,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v45";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v47";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const PC_UPLOAD = 16000 * 2 * 62;   // v45 語音輸入：一次最多一分鐘
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
@@ -1648,7 +1648,7 @@ async function handleWeb(request, env, url) {
     return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
-  const pcOp = request.method === "POST" && /^\/web\/pc\/(list|add|del|rekey)$/.exec(url.pathname);
+  const pcOp = request.method === "POST" && /^\/web\/pc\/(list|add|del|rekey|pager|auto)$/.exec(url.pathname);
   if (pcOp) return talkRoom(env, id).fetch(new Request("https://room/pcweb?op=" + pcOp[1], { method: "POST", body: await request.text() }));
   if (request.method === "GET" && url.pathname === "/web/log") return readLog(env, id);
   if (request.method === "GET" && url.pathname === "/web/heard") return handleHeard(env, id);

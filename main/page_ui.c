@@ -230,18 +230,52 @@ static void draw_player(ud_t *u)
     ud_footer(u, kv, 3);
 }
 
-static void draw_typing(ud_t *u)
+// v0.0.60 語音輸入：固定用綠色（不跟主題），看顏色就知道狀態。綠＝正常、紅＝錄音中、黃＝沒成功，要人處理
+#define TY_GRN 0x2BFF6A
+#define TY_YEL 0xFCEE0A
+static bool st_is(const char *head) { return strncmp(s_tst, head, strlen(head)) == 0; }
+static void draw_typing(ud_t *t)
 {
-    ud_header(u, "語音輸入", "");
+    ud_t v = *t, *u = &v;
+    u->frame = TY_GRN; u->ink = 0xE4FFEC; u->dim = 0x5F9A74; u->line = 0x15361F;
+    static const char *const OK_ST[] = { "按住確認", "連線中", "傳送中", "聽寫中", "送出", "已送出", "已輸入" };
+    bool rec = st_is("錄音中"), typed = st_is("已輸入"), good = false;
+    for (size_t i = 0; i < sizeof(OK_ST) / sizeof(OK_ST[0]); i++) good |= st_is(OK_ST[i]);
+    bool warn = !rec && !good, idle = st_is("按住確認");
+    uint32_t c = rec ? u->rec : warn ? TY_YEL : TY_GRN;
+
+    int tw = ud_w(u, "語音輸入") + 24;
+    ud_chip(u, 8, 6, tw, 18, 5, u->frame);
+    ud_text(u, 20, 8, "語音輸入", u->bg);
+    ud_rect(u, 12 + tw, 23, 220 - tw, 1, u->line);
+    ud_rect(u, 12 + tw, 23, 18, 1, u->frame);
     ud_right(u, 231, 6, s_tname, u->dim);
-    ud_chip(u, 8, 34, 224, 30, 7, u->frame);
-    ud_center(u, 120, 41, s_tst, u->bg);
-    ud_rect(u, 8, 72, 224, 222, u->card);
-    ud_rect(u, 8, 72, 2, 222, u->frame);
-    if (s_ttx[0]) ud_wrap(u, 18, 80, 206, s_ttx, u->ink);
-    else ud_wrap(u, 18, 80, 206, "先在電腦上點一下要輸入的地方，再按住確認講話。\n\n放開後，字就會出現在電腦上。看過沒問題，短按確認送出。", u->dim);
-    const char *kv[] = { "按住", "說話", "短按", "送出", "按住▼", "離開" };
-    ud_footer(u, kv, 3);
+    ud_brackets(u, 8, 32, 224, 264, 26, c);
+
+    // 「狀態，下一步」：下一步要按鍵或再說一次的，才放到下面的大按鈕
+    char head[64];
+    const char *k = strstr(s_tst, "，"), *next = NULL;
+    if (idle) next = s_tst;
+    else if (k && (strstr(k, "按") || strstr(k, "，再"))) next = k + strlen("，");
+    snprintf(head, sizeof(head), "%.*s", next && !idle ? (int)(k - s_tst) : (int)strlen(s_tst), s_tst);
+    ud_rect(u, 20, 47, 8, 8, c);
+    ud_text(u, 34, 43, idle ? "待命" : head, c);
+    ud_rect(u, 20, 64, 200, 1, u->line);
+    if (rec) {
+        int sec = LV_CLAMP(0, num(s_tst + strlen("錄音中 ")), 60);
+        ud_right(u, 220, 43, "最長 60 秒", u->dim);
+        ud_rect(u, 20, 63, 200 * sec / 60, 3, c);
+    }
+    if (s_ttx[0]) ud_wrap(u, 20, 74, 202, s_ttx, typed || warn ? u->ink : u->dim);   // 還沒送出是亮的，送出後變暗
+    else ud_wrap(u, 20, 74, 202, "先在電腦點一下輸入框，再開始說話。", u->dim);
+    if (next) {
+        if (idle) ud_chip_line(u, 20, 256, 200, 28, 7, c);
+        else ud_chip(u, 20, 256, 200, 28, 7, c);
+        ud_center(u, 120, 262, next, idle ? c : u->bg);
+    }
+    const char *kr[] = { "放開", "打到電腦" }, *kv[] = { "按住", typed ? "接著說" : "說話", "按住▼", "離開" };
+    if (rec) ud_footer(u, kr, 1);
+    else ud_footer(u, kv, 2);
 }
 
 void page_ui_draw(ud_t *u)

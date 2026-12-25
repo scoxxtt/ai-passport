@@ -175,6 +175,15 @@ function Send-Keys([scriptblock]$do) {   # 先關輸入法再送；等對方收�
     $ime = [PLink]::ImeOff()
     try { $ok = & $do; if ($ime -ne [IntPtr]::Zero) { Start-Sleep -Milliseconds 300 }; return $ok } finally { [PLink]::ImeBack($ime) }
 }
+function Test-Claude { if ($NoType) { return $env:PCLINK_APP -like "claude*" }; return (Get-Fg).app -like "claude*" }
+function Do-Say([string]$s, [bool]$auto) {   # 打進去；開了「講完直接送出」而且是 Claude 的視窗，就順便送出
+    $r = Do-Type $s
+    if (-not $r.ok -or -not $auto -or -not (Test-Claude)) { return $r }
+    if (-not $NoType) { Start-Sleep -Milliseconds 250 }
+    $e = Do-Enter
+    if ($e.ok) { return @{ ok = $true; sent = $true } }
+    return @{ ok = $true; why = $e.why }
+}
 function Do-Type([string]$s) {
     if ($NoType) { $script:last = @{ t = Get-Date }; return @{ ok = $true } }
     $f = Get-Fg
@@ -185,8 +194,34 @@ function Do-Type([string]$s) {
     $script:last = @{ h = $f.h; id = $f.id; t = Get-Date }
     return @{ ok = $true }
 }
+function Test-Answered($a) {   # 那次同意處理完了沒：看對話紀錄，要求同意之後有新的結果，而且沒有還在等的動作。看不出來就當作還在等
+    try {
+        if (-not $a.tp -or -not (Test-Path -LiteralPath $a.tp)) { return $false }
+        $fs = New-Object IO.FileStream($a.tp, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $cut = $fs.Length -gt 4MB
+            if ($cut) { [void]$fs.Seek(-4MB, [IO.SeekOrigin]::End) }
+            $lines = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() -split "`n"
+        } finally { $fs.Dispose() }
+        if ($cut) { $lines = $lines | Select-Object -Skip 1 }
+        $open = @{}; $new = $false
+        foreach ($l in $lines) {
+            if ($l -notmatch '"tool_use"|"tool_result"') { continue }
+            $o = $l | ConvertFrom-Json
+            foreach ($c in @($o.message.content)) {
+                if ($c.type -eq "tool_use") { $open["$($c.id)"] = 1 }
+                elseif ($c.type -eq "tool_result") {
+                    $open.Remove("$($c.tool_use_id)")
+                    if (([datetime]$o.timestamp).ToUniversalTime() -gt $a.t.ToUniversalTime()) { $new = $true }
+                }
+            }
+        }
+        return ($new -and $open.Count -eq 0)
+    } catch { return $false }
+}
 function Do-Enter {   # 只送出剛剛打進去的那段：換了視窗、換了輸入框、或 Claude 在等同意，都不按
     if (-not $script:last -or ((Get-Date) - $script:last.t).TotalMinutes -gt 5) { return @{ ok = $false; why = "還沒有輸入東西" } }
+    foreach ($k in @($script:asks.Keys)) { if (Test-Answered $script:asks[$k]) { $script:asks.Remove($k) } }
     if ($script:asks.Count) { return @{ ok = $false; why = "Claude 在等你同意，回電腦按" } }
     if (-not $NoType) {
         $f = Get-Fg
@@ -262,7 +297,7 @@ function Read-Events {
             $sess[$sid].t = ([datetime]$e.t).ToUniversalTime(); $sess[$sid].s = "$($e.s)"; $script:asks.Remove($sid); & $drop
             [void](Send-Msg @{ t = "clear"; sid = $sid })
         } elseif ($e.ev -eq "Notification" -and $e.kind -match "permission|needs_input|elicitation_(url_)?dialog") {
-            $script:asks[$sid] = Get-Date; & $drop
+            $script:asks[$sid] = @{ t = [datetime]$e.t; tp = "$($e.tp)" }; & $drop
             if (-not $old) { [void]$wait.Add(@{ sid = $sid; k = "ask"; t = Get-Date }) }
         } elseif ($e.ev -eq "Stop") {
             $script:asks.Remove($sid); & $drop
@@ -270,7 +305,7 @@ function Read-Events {
             if ($long -and -not $old) { [void]$wait.Add(@{ sid = $sid; k = "done"; t = Get-Date }) } else { [void](Send-Msg @{ t = "clear"; sid = $sid }) }
         }
     }
-    foreach ($k in @($script:asks.Keys)) { if (((Get-Date) - $script:asks[$k]).TotalMinutes -gt 30) { $script:asks.Remove($k) } }
+    foreach ($k in @($script:asks.Keys)) { if (((Get-Date).ToUniversalTime() - $script:asks[$k].t.ToUniversalTime()).TotalHours -gt 4) { $script:asks.Remove($k) } }
     for ($i = $wait.Count - 1; $i -ge 0; $i--) {
         $w = $wait[$i]; $x = $sess[$w.sid]
         if (((Get-Date) - $w.t).TotalMinutes -gt 20) { $wait.RemoveAt($i); continue }
@@ -308,7 +343,7 @@ try {
                         $m = $t | ConvertFrom-Json; $r = $null
                         try {
                             if ($m.t -eq "idle") { $r = @{ ms = $(if ($NoType) { [int]$env:PCLINK_IDLE } else { [PLink]::IdleMs() }) } }
-                            elseif ($m.t -eq "type") { $r = Do-Type "$($m.s)"; Log "type $("$($m.s)".Length) chars: $($r.ok) $($r.why)" }
+                            elseif ($m.t -eq "type") { $r = Do-Say "$($m.s)" ([bool]$m.auto); Log "type $("$($m.s)".Length) chars: $($r.ok) sent=$([bool]$r.sent) $($r.why)" }
                             elseif ($m.t -eq "enter") { $r = Do-Enter; Log "enter: $($r.ok) $($r.why)" }
                         } catch { Log "error: $($_.Exception.Message)"; $r = @{ ok = $false; why = "小程式出錯了，看紀錄" } }
                         if ($r) { $r.t = "re"; $r.id = $m.id; [void](Send-Msg $r) }

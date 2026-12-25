@@ -49,7 +49,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.59"
+#define FW_VERSION        "0.0.60"
 #define TEXT_FIX_CAP      1100
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
@@ -545,7 +545,7 @@ static void typing_show(const char *status, const char *text)
     if (!bsp_lvgl_lock(1000)) return;
     page_ui_typing_text(status, text);
     bsp_lvgl_unlock();
-    chat_ui_redraw_rows(30, 296);
+    chat_ui_redraw_rows(30, 319);
 }
 // 語音輸入時，狀態寫在那一頁上，不動後面的對話畫面
 static void talk_state(chat_ui_state_t st, const char *t)

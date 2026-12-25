@@ -10,7 +10,7 @@ try {
         if ($p.Length -gt 40) { $p = $p.Substring(0, 40) }
         $kind = "$($j.notification_type)"
         if (-not $kind -and "$($j.message)" -match "permission|approval") { $kind = "permission_prompt" }
-        $o = @{ ev = "$($j.hook_event_name)"; sid = "$($j.session_id)"; dir = ("$($j.cwd)" -split "[\\/]" | Where-Object { $_ } | Select-Object -Last 1); kind = $kind; s = $p; t = (Get-Date).ToString("o") }
+        $o = @{ ev = "$($j.hook_event_name)"; sid = "$($j.session_id)"; dir = ("$($j.cwd)" -split "[\\/]" | Where-Object { $_ } | Select-Object -Last 1); kind = $kind; tp = "$($j.transcript_path)"; s = $p; t = (Get-Date).ToString("o") }
         $n = Join-Path $dir ("{0}-{1}" -f (Get-Date).Ticks, $PID)
         [IO.File]::WriteAllText("$n.tmp", ($o | ConvertTo-Json -Compress), $utf8)
         Move-Item "$n.tmp" "$n.json"
