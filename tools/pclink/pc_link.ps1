@@ -122,6 +122,18 @@ public static class PLink {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GTI g);
   [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint fl, uint ms, out IntPtr r);
+  static long Ime(IntPtr w, int cmd, int val) { IntPtr r; return SendMessageTimeout(w, 0x283, (IntPtr)cmd, (IntPtr)val, 2, 500, out r) == IntPtr.Zero ? 0 : r.ToInt64(); }
+  // 注音這類輸入法開著時，會扣住全形標點、吃掉 Enter：打字前先關，打完用 ImeBack 還原。回傳 0 表示本來就沒開
+  public static IntPtr ImeOff() {
+    GTI g = new GTI(); g.size = Marshal.SizeOf(typeof(GTI));
+    IntPtr h = GetGUIThreadInfo(0, ref g) && g.focus != IntPtr.Zero ? g.focus : GetForegroundWindow();
+    IntPtr w = ImmGetDefaultIMEWnd(h);
+    if (w == IntPtr.Zero || Ime(w, 5, 0) == 0) return IntPtr.Zero;
+    Ime(w, 6, 0); return w;
+  }
+  public static void ImeBack(IntPtr w) { if (w != IntPtr.Zero) Ime(w, 6, 1); }
   static INPUT K(ushort vk, ushort scan, uint fl) { INPUT i = new INPUT(); i.type = 1; i.u.ki.vk = vk; i.u.ki.scan = scan; i.u.ki.flags = fl; return i; }
   public static bool ModDown() { foreach (int k in new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C }) if ((GetAsyncKeyState(k) & 0x8000) != 0) return true; return false; }
   public static bool Type(string s) {
@@ -159,13 +171,17 @@ function Get-Fg {   # 現在在最前面的視窗、游標在哪個輸入框
     return $r
 }
 $script:last = $null; $script:asks = @{}
+function Send-Keys([scriptblock]$do) {   # 先關輸入法再送；等對方收完才還原，太早還原又會被攔
+    $ime = [PLink]::ImeOff()
+    try { $ok = & $do; if ($ime -ne [IntPtr]::Zero) { Start-Sleep -Milliseconds 300 }; return $ok } finally { [PLink]::ImeBack($ime) }
+}
 function Do-Type([string]$s) {
     if ($NoType) { $script:last = @{ t = Get-Date }; return @{ ok = $true } }
     $f = Get-Fg
     if ($f.pw) { return @{ ok = $false; why = "這是密碼欄，我不打" } }
     if (-not $f.edit) { return @{ ok = $false; why = "先在電腦點一下輸入框" } }
     if ([PLink]::ModDown()) { return @{ ok = $false; why = "鍵盤有鍵按著，再說一次" } }
-    if (-not [PLink]::Type($s)) { return @{ ok = $false; why = "這個視窗不讓我打字" } }
+    if (-not (Send-Keys { [PLink]::Type($s) })) { return @{ ok = $false; why = "這個視窗不讓我打字" } }
     $script:last = @{ h = $f.h; id = $f.id; t = Get-Date }
     return @{ ok = $true }
 }
@@ -176,7 +192,7 @@ function Do-Enter {   # 只送出剛剛打進去的那段：換了視窗、換�
         $f = Get-Fg
         if ($f.h -ne $script:last.h -or $f.id -ne $script:last.id -or -not $f.edit) { return @{ ok = $false; why = "輸入框換了，回電腦按" } }
         if ([PLink]::ModDown()) { return @{ ok = $false; why = "鍵盤有鍵按著，再按一次" } }
-        if (-not [PLink]::Enter()) { return @{ ok = $false; why = "這個視窗不讓我按" } }
+        if (-not (Send-Keys { [PLink]::Enter() })) { return @{ ok = $false; why = "這個視窗不讓我按" } }
     }
     $script:last = $null
     return @{ ok = $true }
@@ -190,8 +206,8 @@ if ($SelfTest) {
     $form.Show(); $form.Activate(); [void]$box.Focus(); & $wait 800
     $want = "測試一下，Claude 你好。123"
     if ([PLink]::GetForegroundWindow() -ne $form.Handle) { "FAIL window not in front (click it and run again)"; $form.Close(); exit 1 }
-    [void][PLink]::Type($want); & $wait 500
-    $ok1 = $box.Text -eq $want; [void][PLink]::Enter(); & $wait 300
+    $ime = [PLink]::ImeOff(); [void][PLink]::Type($want); & $wait 500
+    $ok1 = $box.Text -eq $want; [void][PLink]::Enter(); & $wait 300; [PLink]::ImeBack($ime)
     "type: $(if ($ok1) { 'OK' } else { 'FAIL got=' + $box.Text })"; "enter: $(if ($script:hit) { 'OK' } else { 'FAIL' })"
     $form.Close(); exit $(if ($ok1 -and $script:hit) { 0 } else { 1 })
 }
