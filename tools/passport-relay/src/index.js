@@ -60,7 +60,7 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
-import { podCmd, podGet, podRun } from "./pod.js";   // v41：Podcast
+import { podCmd, podGet, podNames, podRun } from "./pod.js";   // v41：Podcast
 import { diaryCmd, diaryLog, diaryRun, diaryWrite } from "./diary.js";   // v41：晞亞的日記
 import { choiceById, choiceMatch, choicePick, CHOICE_TTL, CHOICE_ASK_RE } from "./choices.js";   // v38：選項對話
 import { testItems, testJudge, TEST_MINUTES } from "./storytest.js";
@@ -73,7 +73,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v42";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v43";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -1128,7 +1128,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
         if (!heardBad && heard !== "…") await choiceAuto();
       }
     } else {
-    [heard, hist] = await Promise.all([text ? text : transcribe(env, wavBytes, trace), loadHistory(env, hid), affReady()]);
+    [heard, hist] = await Promise.all([text ? text : podP.then((p) => { if (pages) trace.names = podNames(p); return transcribe(env, wavBytes, trace); }), loadHistory(env, hid), affReady()]);
     console.log(text ? "web text" : "stt ok", Date.now() - t0, "ms:", heard.slice(0, 60), "| history", hist.length);
     storyReady(heard);
     if (cancelled()) throw new Error(CANCELLED);
@@ -2272,7 +2272,7 @@ async function groqTranscribe(env, wavBytes, model, trace) {
   fd.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
   fd.append("model", model);
   fd.append("language", "zh");
-  fd.append("prompt", "以下是台灣人用繁體中文說的話。");
+  fd.append("prompt", "以下是台灣人用繁體中文說的話。" + (trace && trace.names && trace.names.length ? `常聽的節目有${trace.names.join("、")}。` : ""));
   fd.append("response_format", "json");
   const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
     method: "POST",
