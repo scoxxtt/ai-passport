@@ -21,6 +21,12 @@ const podPut = (store, id, p) => {
 // ---- 聽懂要做什麼 ----
 const NUM = { 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
 const num = (t) => (/^\d+$/.test(t) ? +t : t === "半" ? 0.5 : t.length === 1 ? NUM[t] || 0 : /^十/.test(t) ? 10 + (NUM[t[1]] || 0) : /十$/.test(t) ? NUM[t[0]] * 10 : /十/.test(t) ? NUM[t[0]] * 10 + (NUM[t[2]] || 0) : 0);
+const cn = (t) => {   // 第幾集：36、三十六、一百零二
+  if (/^\d+$/.test(t)) return +t;
+  let n = 0, d = 0;
+  for (const c of t) { if (c === "百") { n += (d || 1) * 100; d = 0; } else if (c === "十") { n += (d || 1) * 10; d = 0; } else d = c === "零" ? 0 : NUM[c] || 0; }
+  return n + d;
+};
 const norm = (s) => String(s || "").toLowerCase().replace(/[\s，。！!？?、「」『』《》\-_＿|｜:：.·]/g, "");
 const subHit = (p, q) => {
   const n = norm(q);
@@ -33,7 +39,7 @@ export function podCmd(text, p) {
   if (c) return { op: c[1], i: +(c[2] || 0) };
   if (raw.startsWith("#pod got ")) {   // v42 瀏覽器找到的節目
     try { const o = JSON.parse(raw.slice(9)); if (!/^(add|find)$/.test(o.op)) return null;
-      return { op: o.op, q: cut(clean(o.q), 90), ep: o.ep ? +o.ep : null, latest: !!o.latest, all: (Array.isArray(o.l) ? o.l : []).slice(0, 6).filter((x) => x && web(x.f)).map((x) => ({ n: clean(x.n), f: web(x.f) })) }; } catch (e) { return null; }
+      return { op: o.op, q: cut(clean(o.q), 90), ep: o.ep ? +o.ep : null, nth: +o.nth || 0, latest: !!o.latest, all: (Array.isArray(o.l) ? o.l : []).slice(0, 6).filter((x) => x && web(x.f)).map((x) => ({ n: clean(x.n), f: web(x.f) })) }; } catch (e) { return null; }
   }
   if (raw.startsWith("#")) return null;
   if (/^https?:\/\/\S+$/i.test(raw)) return /rss|feed|\.xml/i.test(raw) && web(raw) ? { op: "url", u: web(raw) } : null;   // v42 直接貼節目的 RSS 網址
@@ -49,18 +55,23 @@ export function podCmd(text, p) {
   if ((m = /^(幫我)?(?:取消追蹤|取消訂閱|退訂)(.+)$/.exec(q)) || (m = /^(幫我)?(?:把|將)(.+?)從(我的)?節目(清單|裡面?)?(刪掉|移除|拿掉|刪除)$/.exec(q))) return { op: "del", q: m[2] };
   if (/嗎$|怎麼|為什麼|是什麼|好聽|推薦|不想|不要|[你妳](有|在|也|會)/.test(q)) { if (!/^(我的節目|我追的|節目|今天有|有).{0,4}(什麼|沒有)?新/.test(q)) return null; }
   if (/^(打開|開|看|給我看|叫出)?(我的|我追的|我常聽的)(podcast|播客|節目)(清單|列表)?$/i.test(q) || /^(打開|開|我要聽|我想聽|想聽|聽|播)(podcast|播客)$/i.test(q) || /^(我的|我追的)?(節目|podcast|播客)?(今天)?有(什麼|沒有)新(的)?(集|集數|節目|一集)(嗎)?$/i.test(q) || /^(我追的|我的節目|節目|podcast|播客)(今天)?有(什麼|沒有)新的?(嗎)?$/i.test(q) || (p.subs.length && /^(今天)?有(什麼|沒有)新的(嗎)?$/.test(q))) return { op: "list" };
-  if ((m = /^(?:幫我|請|我要|我想|想|可以)?(?:放|播放?|聽|打開|開)(?:一下)?(.+)$/i.exec(q))) {
-    let rest = m[1], ep = null, latest = false, hint = false, e;
-    if ((e = /(?:的)?(?:第)?(\d{1,4})集$/.exec(rest)) || (e = /(?:的)?ep\.?(\d{1,4})$/i.exec(rest))) { ep = +e[1]; hint = true; rest = rest.slice(0, e.index); }
+  if ((m = /^(?:幫我|請|我要|我想|想|可以)?(?:放|[播撥]放?|聽|打開|開)(?:一下)?(.+)$/i.exec(q))) {
+    let rest = m[1], ep = null, nth = 0, latest = false, hint = false, e;
+    const N = "(\\d{1,4}|[零一二兩三四五六七八九十百]{1,7})";
+    if ((e = new RegExp("(?:的)?(?:倒數|倒数|到數)(?:第)?" + N + "集?$").exec(rest))) { nth = cn(e[1]); hint = true; rest = rest.slice(0, e.index); }   // 倒數第二集＝第二新
+    else if ((e = /(?:的)?(?:上一|前一|上)集$/.exec(rest))) { nth = -1; hint = true; rest = rest.slice(0, e.index); }
+    else if ((e = new RegExp("(?:的)?第" + N + "集$").exec(rest))) { ep = cn(e[1]); hint = true; rest = rest.slice(0, e.index); }
+    else if ((e = /(?:的)?(\d{1,4})集$/.exec(rest)) || (e = /(?:的)?ep\.?(\d{1,4})$/i.exec(rest))) { ep = +e[1]; hint = true; rest = rest.slice(0, e.index); }
     else if ((e = /(?:的)?(?:最新|最近|新)(?:的)?(?:那)?(?:一)?集?(?:的)?$/.exec(rest))) { latest = true; hint = /集/.test(e[0]) || /最新/.test(e[0]); rest = rest.slice(0, e.index); }
     const r2 = rest.replace(new RegExp("(的|這個|那個)?" + PW + "$", "i"), "");
     if (r2 !== rest) { hint = true; rest = r2; }
     const r3 = rest.replace(new RegExp("^" + PW + "(的|裡的)?", "i"), "");   // 「播放 Podcast 島錄」
     if (r3 !== rest) { hint = true; rest = r3; }
+    if (!rest && (nth || ep) && p.last && p.eps && p.eps.n === p.last.n) return { op: "sub", s: { n: p.eps.n, f: p.eps.f }, ep, nth };   // 正在聽的節目：「放上一集」
     if (!rest) return hint ? { op: "list" } : null;
     const s = subHit(p, rest) || known(p, rest);
-    if (s) return latest || ep ? { op: "sub", s, ep } : { op: "sub", s, show: true };
-    if (hint && rest.length <= 24) return { op: "find", q: rest, ep, latest };
+    if (s) return latest || ep || nth ? { op: "sub", s, ep, nth } : { op: "sub", s, show: true };
+    if (hint && rest.length <= 24) return { op: "find", q: rest, ep, nth, latest };
     return null;
   }
   return null;
@@ -97,10 +108,12 @@ export function parseFeed(xml, want) {
     const url = u && web(ent(u[1]));
     if (!url) continue;
     const t = clean(tag(x, "title"));
-    if (want && !new RegExp(`(^|\\D)0*${want}(\\D|$)`).test(t)) continue;
+    const sure = want && new RegExp(`(ep\\.?|#|[(（])\\s*0*${want}(\\D|$)|第\\s*0*${want}\\s*[集期話回]`, "i").test(t);
+    if (want && !sure && !new RegExp(`(^|\\D)0*${want}(\\D|$)`).test(t)) continue;
     const d = Date.parse(tag(x, "pubDate"));
     out.eps.push({ t, d: isNaN(d) ? "" : tw(d), s: secs(tag(x, "itunes:duration")), u: url, k: hash(tag(x, "guid") || url), mp3: !type || /mpeg|mp3/i.test(type[1]) || /\.mp3(\?|$)/i.test(url) });
-    if (out.eps.length >= (want ? 1 : MAX_EPS)) break;
+    if (sure) { out.eps = out.eps.slice(-1); break; }   // 標題寫明「EP1、第 1 集、(1)」的優先
+    if (!want && out.eps.length >= MAX_EPS) break;
   }
   return out;
 }
@@ -118,7 +131,9 @@ export async function feed(url, want = 0) {
     if (n > cap) break;
   }
   rd.cancel().catch(() => {});
-  return parseFeed(x, want);
+  const f = parseFeed(x, want);
+  if (want && f.eps.length > 1) f.eps = want === 1 ? f.eps.slice(-1) : f.eps.slice(0, 1);
+  return f;
 }
 export async function search(q, k, sec) {   // Podcast Index：免費的公開節目目錄
   const t = String(Math.floor(Date.now() / 1000)), h = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(k + sec + t));
@@ -132,7 +147,7 @@ export async function search(q, k, sec) {   // Podcast Index：免費的公開�
 const rows = (L) => L.map((f) => f.map((x) => clean(x)).join("\t")).join("\n") + "\n";
 const hm = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} 時 ${String(Math.floor(s / 60) % 60).padStart(2, "0")} 分` : `${Math.max(1, Math.round(s / 60))} 分`);
 const when = (d) => (!d ? "" : d === tw(Date.now()) ? "今天" : d.slice(0, 4) === tw(Date.now()).slice(0, 4) ? md(d) : d.slice(0, 4));
-const noShow = (t, show) => t.replace(new RegExp("^[【\\[《(（]?" + show.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[】\\]》)）]?[\\s:：|｜-]*"), "") || t;
+const noShow = (t, show) => t.replace(((q) => new RegExp("^(?:[【\\[《(（]\\s*" + q + "\\s*[】\\]》)）]|" + q + "(?![】\\]》)）]))[\\s:：|｜-]*"))(show.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "") || t;
 const pct = (p, e) => { const g = p.prog[e.k]; return !g ? 0 : g.d ? 100 : e.s ? Math.max(1, Math.min(99, Math.round(g.s * 100 / e.s))) : 1; };
 function listPage(p, title, list) {
   const L = [["K", "0", title, `${list.length} 個`]];
@@ -272,6 +287,11 @@ export async function podRun(c, store, id, io) {
     await keep(Math.max(0, r.pos), r.end);
     return r.end ? `（放完 ${show}：${e.t}）` : "";
   };
+  const playNth = (n, show) => {   // 倒數第 n 集；-1＝上一集（正在聽這個節目就往前一集，不然是第二新的）
+    const L = p.eps.l, at = n < 0 && p.last && p.last.n === show ? L.findIndex((e) => e.k === p.last.k) : -1;
+    const e = L[n < 0 ? (at < 0 ? 1 : at + 1) : n - 1], g = e && p.prog[e.k];
+    return e ? play(e, show, g && !g.d ? g.s : 0) : no(`[思考]太前面了，我這邊只翻得到最新 ${L.length} 集。說第幾集，我直接去找。`);
+  };
   const resume = (d = 0) => { const l = p.last, g = l && p.prog[l.k]; return l ? play(l.ep, l.n, Math.max(0, (g ? g.s : 0) + d)) : no("[思考]你還沒有聽到一半的。"); };
   try {
     if (c.op === "list") {
@@ -315,6 +335,7 @@ export async function podRun(c, store, id, io) {
     if (c.op === "sub") {
       if (c.ep) { const e = (await feed(c.s.f, c.ep)).eps[0]; return e ? play(e, c.s.n, (p.prog[e.k] && !p.prog[e.k].d && p.prog[e.k].s) || 0) : no(`[思考]${c.s.n}第 ${c.ep} 集，我沒找到。`); }
       if (!(await open(c.s))) return no("[思考]這個節目沒有可以聽的集數。");
+      if (c.nth) return playNth(c.nth, c.s.n);
       if (c.show) { await io.text(`${c.s.n}，挑一集。`); await io.page(epPage(p)); return ""; }
       const e = p.eps.l[0], g = p.prog[e.k];
       return play(e, c.s.n, g && !g.d ? g.s : 0);
@@ -338,7 +359,7 @@ export async function podRun(c, store, id, io) {
         else if (!all) {
           all = [];
           if (io.key && io.secret) try { all = await search(c.q || p.last.n, io.key.trim(), io.secret.trim()); } catch (e) { why = String(e.message || e); console.log("pod search failed", why); }
-          if (!all.length && !io.badge) { await io.text("我找找。"); await io.page("F\n", { find: { op: c.op, q: c.q || p.last.n, ep: c.ep || 0, latest: c.latest ? 1 : 0 } }); return ""; }
+          if (!all.length && !io.badge) { await io.text("我找找。"); await io.page("F\n", { find: { op: c.op, q: c.q || p.last.n, ep: c.ep || 0, nth: c.nth || 0, latest: c.latest ? 1 : 0 } }); return ""; }
           if (!all.length && (why || !io.key)) return no("[思考]這個我這邊查不到，用網頁加一次，之後就能叫我放。");
         }
         if (!all.length) return no(`[思考]「${cut(c.q, 120)}」我沒找到。換個說法試試，或去網頁打字。`);
@@ -357,6 +378,7 @@ export async function podRun(c, store, id, io) {
         remember(p, s, c.q);
         if (c.ep) { const e = (await feed(s.f, c.ep)).eps[0]; return e ? play(e, s.n, 0) : no(`[思考]${s.n}第 ${c.ep} 集，我沒找到。`); }
         if (!(await open(s))) return no("[思考]這個節目沒有可以聽的集數。");
+        if (c.nth) return playNth(c.nth, s.n);
         if (c.latest) return play(p.eps.l[0], s.n, 0);
         await io.text(`${s.n}，挑一集。`); await io.page(epPage(p));
         return "";

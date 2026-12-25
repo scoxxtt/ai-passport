@@ -73,7 +73,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v43";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v44";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -191,12 +191,11 @@ export default {
         return new Response("TTS failed: " + String(e.message || e) + "\n", { status: 502 });
       }
     }
-    // 遠端除錯：工牌 POST 上傳系統紀錄；GET /log?id=工牌ID 查看（保留 7 天、最近約 24KB）
+    // 遠端除錯：工牌 POST 上傳系統紀錄；登入網頁後開 /web/log 查看（保留 7 天、最近約 24KB）
     if (url.pathname === "/log") return handleLog(request, env, url);
     if (url.pathname === "/ws") return handleWs(request, env, url);
     if (url.pathname === "/storytest") return handleStoryTest(request, env, url);
     if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
-    if (request.method === "GET" && url.pathname === "/heard") return handleHeard(env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
     }
@@ -280,8 +279,9 @@ async function handleLog(request, env, url) {
     else await appendLog(env, id, text);
     return new Response("ok\n");
   }
-  const id = (url.searchParams.get("id") || "").toLowerCase();
-  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+  return new Response("請先登入網頁，再開 /web/log\n", { status: 403, headers: { "content-type": "text/plain; charset=utf-8" } });   // v44：只知道工牌 ID 不能看
+}
+async function readLog(env, id) {
   const old = env.MEM ? (await env.MEM.get("log:" + id)) || "" : "";
   const now = env.TALK ? await (await talkRoom(env, id).fetch(new Request("https://room/log"))).text() : "";
   const log = old + now || "（還沒有紀錄）";
@@ -1619,6 +1619,8 @@ async function handleWeb(request, env, url) {
     return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
+  if (request.method === "GET" && url.pathname === "/web/log") return readLog(env, id);
+  if (request.method === "GET" && url.pathname === "/web/heard") return handleHeard(env, id);
   if (url.pathname === "/web/chart/data") {   // v38 命盤：跟聊天同一個房間，她聊天時直接讀得到
     if (!["GET", "PUT", "DELETE"].includes(request.method)) return json({ error: "method" }, 405);
     let body;
@@ -1795,10 +1797,8 @@ async function storyTestDone(state, test) {
   await state.storage.put("stest", t);
 }
 
-// 開發者模式：伺服器收到的最後一段錄音，瀏覽器開 /heard?id=工牌ID 就能聽（判斷是麥克風還是辨識的問題）
-async function handleHeard(env, url) {
-  const id = (url.searchParams.get("id") || "").toLowerCase();
-  if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+// 開發者模式：伺服器收到的最後一段錄音，登入網頁後開 /web/heard 就能聽（判斷是麥克風還是辨識的問題）
+async function handleHeard(env, id) {
   if (!env.TALK) return new Response("需要 Durable Object（TALK）\n", { status: 500 });
   return talkRoom(env, id).fetch(new Request("https://room/heard"));
 }
@@ -1806,6 +1806,10 @@ async function handleHeard(env, url) {
 export class TalkRoom {
   constructor(state, env) { this.env = env; this.state = state; }
   async fetch(request) {
+    if (!this.v44) {   // v44：以前只靠 ID 就聽得到的那段錄音，刪掉一次
+      this.v44 = true;
+      if (!(await this.state.storage.get("wiped44"))) { await this.state.storage.delete("lastwav"); await this.state.storage.put("wiped44", 1); }
+    }
     const url = new URL(request.url);
     if (url.pathname === "/log") {
       const env = { ...this.env, STORE: this.state.storage };
