@@ -26,6 +26,7 @@
 #include "chat_settings.h"
 #include "chat_ui.h"
 #include "chart_ui.h"
+#include "page_ui.h"
 #include "adv_art.h"
 #include "adv_ui.h"
 #include "esp_log.h"
@@ -48,7 +49,7 @@
 
 static const char *TAG = "chat_app";
 
-#define FW_VERSION        "0.0.57"
+#define FW_VERSION        "0.0.58"
 #define MENU_HOLD_MS      2000    // 下鍵按住多久打開選單
 #define MENU_TIMEOUT_US   (30LL * 1000 * 1000)
 #define DIM_PCT           5       // 變暗時的亮度：跟選單最暗的 5% 一樣（scott：變暗時都是最低亮度）
@@ -108,6 +109,13 @@ static int64_t s_egg_t[4];
 static volatile bool s_menu_open;
 static volatile bool s_chart_open;   // 命盤頁開著
 static int64_t s_chart_used_us;
+// v0.0.58 播放 Podcast
+static volatile bool s_playing;       // 正在播（播放器畫面）
+static volatile bool s_play_leave;    // 按住下鍵：停掉、回對話
+static volatile bool s_play_dark;     // 播著、螢幕關了
+static volatile bool s_ok_held;
+static int s_play_ms, s_play_draw_ms;
+#define PLAY_DARK_US (60LL * 1000 * 1000)
 #define CHART_TIMEOUT_US (90LL * 1000 * 1000)
 static volatile bool s_in_setup_ui;
 static volatile bool s_going_to_sleep;
@@ -219,7 +227,17 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         if (ev == BSP_BTN_PRESS) s_up_held = true;
         else if (ev == BSP_BTN_RELEASE) s_up_held = false;
     }
+    if (btn == BSP_BTN_OK) {
+        if (ev == BSP_BTN_PRESS) s_ok_held = true;
+        else if (ev == BSP_BTN_RELEASE) s_ok_held = false;
+    }
     if (!s_up_held && !s_down_held) s_combo = false;
+    if (s_play_dark && ev == BSP_BTN_PRESS) {   // 播著、螢幕關了：這一下只把螢幕打開，聲音不停
+        s_play_dark = false;
+        touch_activity();
+        screen_set(SCR_ON);
+        return;
+    }
     if (ev == BSP_BTN_PRESS) {
         bool was_off = s_screen == SCR_OFF;
         touch_activity();
@@ -247,6 +265,11 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     // 命盤頁：上下換頁／換宮位，確認＝叫晞亞講，按住下鍵 2 秒離開
     if (s_chart_open) {
         if (ev != BSP_BTN_PRESS) return;
+        if (page_ui_player() && btn != BSP_BTN_OK) {   // 播放器（暫停中）：上下鍵是音量
+            vol_event_t v = btn == BSP_BTN_UP ? VOL_UP : VOL_DOWN;
+            if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
+            return;
+        }
         if (btn == BSP_BTN_DOWN) {
             vol_event_t v = VOL_CHART;
             if (s_vol_queue) xQueueSend(s_vol_queue, &v, 0);
@@ -257,6 +280,10 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     }
 
     if (btn == BSP_BTN_OK) {
+        if (s_playing) {   // 播著：按一下暫停（按住就接著說話，見 do_talk 最後）
+            if (ev == BSP_BTN_PRESS) interrupt_now();
+            return;
+        }
         if (ev == BSP_BTN_PRESS) chat_ui_poke();   // 按確認鍵：叫出對話框
         if (s_in_setup_ui) {   // Wi-Fi 設定頁：按確認鍵返回（有已儲存的網路才有效）
             if (ev == BSP_BTN_PRESS) chat_net_cancel_setup();
@@ -293,7 +320,7 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
         memmove(s_egg_t, s_egg_t + 1, 3 * sizeof(s_egg_t[0]));
         s_egg_k[3] = btn == BSP_BTN_UP ? 1 : 2;
         s_egg_t[3] = esp_timer_get_time();
-        bool egg = s_egg_k[0] == 1 && s_egg_k[1] == 2 && s_egg_k[2] == 1 && s_egg_k[3] == 2 &&
+        bool egg = !s_playing && s_egg_k[0] == 1 && s_egg_k[1] == 2 && s_egg_k[2] == 1 && s_egg_k[3] == 2 &&
                    s_egg_t[3] - s_egg_t[0] < EGG_SEQ_US;
         if (egg) {   // 這一下照樣減音量：上下上下一加一減，最後音量不變
             memset(s_egg_k, 0, sizeof(s_egg_k));
@@ -423,6 +450,7 @@ static void volume_apply(int delta)
     bsp_audio_set_volume((uint8_t)s_volume);
     xSemaphoreGive(s_audio_lock);
     chat_ui_set_volume(s_volume);
+    if (s_playing || (s_chart_open && page_ui_player())) { page_ui_volume(s_volume); chat_ui_redraw_rows(4, 26); }
 }
 
 static void volume_task(void *arg)
@@ -437,12 +465,19 @@ static void volume_task(void *arg)
             send_ev(held >= MENU_HOLD_MS ? EV_CHART_CLOSE : EV_CHART_DOWN);
             continue;
         }
-        int before = s_volume;
+        int before = s_volume;   // 播放器右上角也有音量
         volume_apply(e == VOL_UP ? 10 : -10);
         int delta = s_volume - before;
 
         // 下鍵按住 2 秒 → 設定選單；上鍵按住 2 秒 → 冒險畫面（剛剛調的音量還原）
-        if (!s_busy) {
+        if (s_playing || (s_chart_open && page_ui_player())) {   // 播放器：按住下鍵 2 秒離開
+            int ms = 0;
+            while (e == VOL_DOWN && s_down_held && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
+            if (e == VOL_DOWN && ms >= MENU_HOLD_MS) {
+                if (delta) volume_apply(-delta);
+                if (s_playing) { s_play_leave = true; interrupt_now(); } else send_ev(EV_CHART_CLOSE);
+            }
+        } else if (!s_busy) {
             volatile bool *held = e == VOL_DOWN ? &s_down_held : &s_up_held;
             int ms = 0;
             while (*held && !s_combo && ms < MENU_HOLD_MS) { vTaskDelay(pdMS_TO_TICKS(50)); ms += 50; }
@@ -514,6 +549,18 @@ static esp_timer_handle_t s_test_intr_timer;
 static void test_intr_fire(void *arg) { (void)arg; if (s_answering) interrupt_now(); }
 static void cb_speaking(void)
 {
+    if (chart_ui_ready() && page_ui_player()) {   // v0.0.58：這一輪是 Podcast，換成播放器
+        s_answering = true;
+        s_intr_us = 0;
+        s_play_ms = s_play_draw_ms = 0;
+        s_play_leave = false;
+        s_last_input_us = esp_timer_get_time();
+        page_ui_volume(s_volume);
+        page_ui_play_state(1);
+        s_playing = true;
+        chat_ui_show_chart();
+        return;
+    }
     s_answering = true;
     if (s_intr_us) {   // 上一句被打斷：從按下確認鍵到聽到這一句（中間包含你講話的時間）
         ESP_LOGI(TAG, "dev: interrupt -> first audio %d ms (includes speaking)",
@@ -529,7 +576,34 @@ static void cb_speaking(void)
     }
     chat_ui_set_state(CHAT_UI_SPEAKING, "回答中");
 }
-static void cb_level(int lv) { chat_ui_set_level(lv); }
+static void cb_level(int lv)
+{
+    if (s_playing) {
+        static int k, mx;
+        if (lv > mx) mx = lv;
+        if (++k >= 5) { page_ui_level(mx); k = 0; mx = 0; }   // 約 0.13 秒一根
+        return;
+    }
+    chat_ui_set_level(lv);
+}
+
+// 播放器：每一小段聲音播出去就來一次（約 26 毫秒）
+static void cb_played(int ms)
+{
+    if (!s_playing) return;
+    s_play_ms = ms;
+    if (s_play_dark) return;
+    if (ms - s_play_draw_ms < 260) return;
+    int old = s_play_draw_ms / 1000;
+    s_play_draw_ms = ms;
+    page_ui_play_ms(ms);
+    chat_ui_redraw_rows(44, 136);
+    if (ms / 1000 != old) chat_ui_redraw_rows(214, 246);
+    if (esp_timer_get_time() - s_last_input_us > PLAY_DARK_US) {   // 一分鐘沒按鍵：關背光，繼續播（不走一般的關螢幕：那會關掉連線）
+        s_play_dark = true;
+        bsp_display_backlight(0);
+    }
+}
 
 static void show_idle(void)
 {
@@ -544,6 +618,7 @@ static void on_net_status(const char *st)
     if (!s_busy && !chat_net_connected()) chat_ui_set_state(CHAT_UI_OFFLINE, st);
 }
 
+static void back_to_main(void);
 static const char *s_ask;   // 不錄音，直接問這句（命盤頁的「聽她說」）
 static esp_err_t talk_once(bool tap)
 {
@@ -568,6 +643,7 @@ static esp_err_t talk_once(bool tap)
         .on_level = cb_level,
         .on_mood = cb_mood,
         .on_chart = chart_ui_feed,
+        .on_played = cb_played,
         .ask = s_ask,
         .aff_reset = s_aff_rst,
         .speak_off = !settings_speak(),
@@ -584,6 +660,15 @@ static esp_err_t talk_once(bool tap)
     s_text_spoke = false;
     chart_ui_free();   // 上一次的命盤資料
     esp_err_t r = chat_relay_talk(&io);
+    if (s_playing) {   // 停在哪記著；斷線也當成暫停，按確認鍵就接著播
+        s_playing = false;
+        page_ui_play_ms(s_play_ms);
+        page_ui_play_state(s_interrupt || r != ESP_OK ? 0 : 2);
+        if (s_play_dark) { s_play_dark = false; screen_set(SCR_ON); }
+        s_answering = false;
+        if (s_play_leave) { back_to_main(); chart_ui_free(); }
+        return ESP_OK;
+    }
     if (r != ESP_OK || s_interrupt) chart_ui_free();
     snprintf(s_last_err, sizeof(s_last_err), "%s", err);
     s_answering = false;
@@ -596,6 +681,12 @@ static esp_err_t talk_once(bool tap)
 }
 
 static void chart_show(void);
+// 播放器：確認鍵按住超過半秒＝要說話；放開了就是一般的按一下
+static bool play_ok_talk(void)
+{
+    for (int i = 0; i < 10 && s_ok_held; i++) vTaskDelay(pdMS_TO_TICKS(50));
+    return s_ok_held;
+}
 static void do_talk(void)
 {
     if (!chat_net_connected()) {
@@ -630,6 +721,7 @@ static void do_talk(void)
         }
         s_holding = false;
     }
+    if (page_ui_player() && s_ok_held && play_ok_talk()) { s_holding = true; s_talk_pending = true; tap = false; }   // 按住確認鍵停下來：直接跟她說話
     if (!failed) show_idle();
     s_audio_used_us = esp_timer_get_time();
     s_last_input_us = esp_timer_get_time();
@@ -637,7 +729,7 @@ static void do_talk(void)
     bool again = s_talk_pending && s_holding && !tap;
     s_talk_pending = false;
     s_busy = false;
-    if (again) { chart_ui_free(); send_ev(EV_TALK); }   // 回答剛結束時就按住了：直接開始下一次錄音
+    if (again) { if (page_ui_player()) back_to_main(); chart_ui_free(); send_ev(EV_TALK); }   // 回答剛結束時就按住了：直接開始下一次錄音
     else if (!failed && s_test_clip < 0 && chart_ui_ready()) chart_show();   // 她說完了：把命盤頁叫出來
 }
 
@@ -675,6 +767,12 @@ static void chart_event(app_event_t e)
     if (e == EV_CHART_CLOSE) { chart_close(); return; }
     if (e == EV_CHART_OK) {
         static char q[64];
+        if (page_ui_player() && play_ok_talk()) {   // 暫停中按住確認鍵：跟她說話
+            chart_close();
+            s_holding = true;
+            do_talk();
+            return;
+        }
         chart_ui_question(q, sizeof(q));
         chart_close();
         s_ask = q;
@@ -881,7 +979,7 @@ static void power_check(void)
         s_menu_used_us = now;
         menu_draw();
     }
-    if (s_chart_open && now - s_chart_used_us > CHART_TIMEOUT_US) chart_close();   // 一分半沒按鍵：回對話
+    if (s_chart_open && now - s_chart_used_us > (page_ui_player() ? 10 * 60 * 1000000LL : CHART_TIMEOUT_US)) chart_close();   // 一分半沒按鍵：回對話
     if (s_menu_open && now - s_menu_used_us > MENU_TIMEOUT_US) { s_aff_confirm = 0; menu_close(); }
 
     // 插著線（充電中，或接著電腦 USB）：只變到最暗，不關螢幕、不休眠

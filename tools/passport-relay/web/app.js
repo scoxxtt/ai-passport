@@ -726,9 +726,10 @@ async function openFort(page) {
     fort = { p: page, sel: d.zw ? Math.max(0, d.zw.pal.findIndex((q) => q.soul)) : 0, d, at: Date.now() };
   } catch (e) { /* 沒網路：留在對話畫面 */ }
 }
-function closeFort() { fort = null; showIdle(); }
+function closeFort() { fort = null; podStop(); showIdle(); }
 function fortKey(k) {
   fort.at = Date.now();
+  if (fort.pg) { pgKey(k); return; }
   if (k === "ok") {
     const z = fort.d.zw, q = fort.p === 0 ? "我今天運勢怎樣？" : fort.p === 1 ? "我的星盤怎麼看？" : z ? `我命盤的${fName(z.pal[fort.sel].n)}怎麼看？` : "我的命盤怎麼看？";
     fort = null;
@@ -823,7 +824,110 @@ function drawZiwei(c) {
   rect(70, 194, 100, 1, th.line); tx(`屬${z.zodiac}・${z.ju}`, 70, 199, th.dim);
   fFoot("換宮");
 }
-function drawFort() { [drawToday, drawWheel, drawZiwei][fort.p](fort.d); }
+function drawFort() { if (fort.pg) { drawPg(fort); return; } [drawToday, drawWheel, drawZiwei][fort.p](fort.d); }
+
+// ---- v41：日記、Podcast 清單、播放器（跟工牌的 page_ui.c 同一份資料、同一個版面）----
+let podEl = null, podAt = 0;   // 播 Podcast 用的播放器（直接播節目原本的網址）
+const podWave = new Array(32).fill(0);
+function openPg(m) {
+  const rows = String(m.s).split("\n").filter(Boolean).map((l) => l.split("\t"));
+  if (!rows.length || turn || rec) return;
+  menu = null;
+  fort = { pg: rows[0][0], r: rows, sel: 0, at: Date.now(), n: rows.filter((q) => /^[esir]$/.test(q[0])).length };
+  if (fort.pg !== "P") return;
+  podEl = podEl || new Audio();
+  podEl.preload = "auto";
+  podEl.src = m.u;
+  fort.src = m.u; fort.pos = +m.pos || 0; fort.st = 1;
+  const el = podEl, f = fort;
+  el.onloadedmetadata = () => { if (f.pos > 0) el.currentTime = f.pos; };
+  el.onended = () => { f.st = 2; podSave(); };
+  el.onerror = () => { if (fort === f && f.st === 1) { f.st = 0; f.bad = 1; } };
+  setVolumeOut();
+  el.play().catch(() => { f.st = 0; });
+  podAt = Date.now();
+}
+function podSave() {   // 告訴伺服器聽到哪：工牌和網頁接得起來
+  if (!podEl || !podEl.currentTime) return;
+  fetch("/web/chat?vo=0", { method: "POST", credentials: "same-origin", keepalive: true, headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "#pod pos " + Math.floor(podEl.currentTime) }) }).catch(() => {});
+}
+function podStop() { if (podEl && podEl.src && !podEl.paused) { podEl.pause(); podSave(); } }
+addEventListener("pagehide", podStop);
+function pgKey(k) {
+  const f = fort;
+  if (f.pg === "P") {
+    if (k !== "ok") { volumeApply(k === "up" ? 10 : -10); return; }
+    if (f.st === 2) { fort = null; ask(null, "#pod list"); return; }
+    if (f.st === 1) { f.st = 0; podEl.pause(); podSave(); } else { f.bad = 0; f.st = 1; podEl.play().catch(() => { f.st = 0; f.bad = 1; }); }
+    return;
+  }
+  if (k !== "ok") { f.sel = (f.sel + (k === "up" ? -1 : 1) + f.n) % f.n; return; }
+  const q = f.pg === "D" ? "#diary " + f.sel : (+f.r[0][1] ? "#pod play " : "#pod open ") + f.sel;
+  fort = null;
+  ask(null, q);
+}
+const hms = (n) => { n = Math.max(0, Math.floor(n)); const z = (v) => String(v).padStart(2, "0"); return n >= 3600 ? `${Math.floor(n / 3600)}:${z(Math.floor(n / 60) % 60)}:${z(n % 60)}` : `${z(Math.floor(n / 60))}:${z(n % 60)}`; };
+function drawPg(f) { (f.pg === "D" ? drawDiary : f.pg === "K" ? drawPods : drawPlayer)(f); }
+function drawDiary(f) {
+  let i = -1, k = -1;
+  while (++i < f.r.length) if (f.r[i][0] === "e" && ++k === f.sel) break;
+  const e = f.r[i];
+  header("晞亞的日記", ""); txr(e[1], 231, 6, th.dim);
+  rect(8, 31, 224, 264, th.card); rect(8, 31, 2, 264, th.frame);
+  for (let j = 0; j < 12; j++) rect(18, 71 + j * 17, 206, 1, "#18232F");
+  tx("心情", 18, 36, th.dim); chip(46, 35, tw(e[2]) + 12, 17, 4, ["#00FF9C", "#00F0FF", YEL, "#FF2A6D"][e[3] & 3]); tx(e[2], 52, 36, th.bg);
+  for (let j = 0; ++i < f.r.length && j < 12; j++) {
+    const [t, v] = f.r[i], y = 56 + j * 17;
+    if (t === "x") rect(18, y + 1, Math.max(12, Math.min(206, +v)), 13, "#2A3644");
+    else if (t === "l" || t === "y") tx(v || "", 18, y, t === "y" ? "#FF2A6D" : th.ink);
+    else break;
+  }
+  if (+e[4]) { ["##.##", "#####", "#####", ".###.", "..#.."].forEach((q, y) => [...q].forEach((c, x) => { if (c === "#") rect(19 + x, 266 + y, 1, 1, "#FF2A6D"); })); tx(`好感度 ${e[4]} 解鎖`, 29, 261, "#FF2A6D"); }
+  tx(`${f.sel + 1} / ${f.n} 篇`, 18, 277, th.dim);
+  footer([["▲▼", "換天"], ["確認", "聽她念"], ["按住▼", "離開"]]);
+}
+function drawPods(f) {
+  const h = f.r[0], eps = +h[1], last = f.r[f.r.length - 1], res = last[0] === "r" ? last : null, items = f.n - (res ? 1 : 0), rh = eps ? 53 : 54;
+  const vis = !eps && (res || items <= 4) ? 4 : 5, mx = Math.max(0, items - vis), first = f.sel >= items ? mx : Math.max(0, Math.min(mx, f.sel - vis + 1));
+  f.lay = { first, vis, rh, items };
+  header(h[2], ""); txr(h[3], 231, 6, th.dim);
+  if (items > vis) { const tr = vis * rh - 5, q = Math.floor(tr * vis / items); rect(235, 32, 1, tr, th.line); rect(234, 32 + Math.floor((tr - q) * first / mx), 3, q, th.frame); }
+  for (let j = first; j < items && j < first + vis; j++) {
+    const r = f.r[j + 1], y = 32 + (j - first) * rh, on = j === f.sel, ink = on ? th.bg : th.ink, sub = on ? "#0B3A42" : th.dim;
+    if (on) chip(8, y, 224, rh - 5, 7, th.frame); else rect(8, y, 224, rh - 5, th.card);
+    if (eps) {
+      const pc = +r[3];
+      tx(r[1], 18, y + 6, pc >= 100 && !on ? th.dim : ink); tx(r[2], 18, y + 25, sub);
+      if (pc >= 100) txr("聽過", 222, y + 25, sub); else if (pc > 0) { rect(162, y + 31, 60, 4, on ? "#0B8A96" : th.line); rect(162, y + 31, Math.max(2, Math.floor(60 * pc / 100)), 4, on ? th.bg : YEL); }
+    } else {
+      if (on) bold(FONT.cubic, r[1], 20, y + 7, ink); else tx(r[1], 20, y + 7, ink);
+      tx(r[2], 20, y + 27, sub);
+      if (r[3] === "新集") { chip(186, y + 6, 34, 17, 4, "#FF2A6D"); tx(r[3], 191, y + 7, "#E8F6FF"); } else txr(r[3], 222, y + 7, sub);
+    }
+  }
+  if (res) {
+    const on = f.sel === items;
+    if (on) chip(8, 252, 224, 43, 7, YEL); else { rect(8, 252, 224, 43, th.card); rect(8, 252, 2, 43, YEL); }
+    tx("接著聽", 17, 256, on ? th.bg : YEL); txr(res[2], 225, 256, on ? th.bg : th.dim); tx(res[1], 17, 275, on ? th.bg : th.ink);
+  }
+  footer([["▲▼", "選擇"], ["確認", eps || (res && f.sel === items) ? "播放" : "打開"], ["按住▼", "離開"]]);
+}
+function drawPlayer(f) {
+  const p = f.r[0], len = podEl && isFinite(podEl.duration) && podEl.duration > 0 ? podEl.duration : +p[5], pos = Math.min(len || 1e9, (podEl && podEl.currentTime) || f.pos), now = Date.now();
+  if (f.st === 1 && now - podAt > 130) { podAt = now; podWave.push(podEl && !podEl.paused && podEl.readyState > 2 ? 15 + Math.random() * 75 : 0); podWave.shift(); }   // 別的網站的聲音讀不到音量，波形只是裝飾
+  if (f.st === 1) f.at = now;   // 播著就不會自己關掉
+  header(f.st === 1 ? "播放中" : f.st === 2 ? "播完了" : "暫停", "");
+  for (let i = 0; i < 10; i++) rect(172 + i * 6, 18 - i, 4, 3 + i, volume > i * 10 ? th.frame : th.line);
+  brackets(12, 34, 216, 112, 12, th.frame);
+  podWave.forEach((v, i) => { const q = 3 + Math.floor((f.st === 1 ? v : 0) * 84 / 100); for (let k = 0; k < q; k += 5) rect(24 + i * 6, 90 - (q >> 1) + k, 4, 3, f.st !== 1 ? th.line : i > 26 ? th.ink : th.frame); });
+  bold(FONT.cubic, p[2], 16, 156, YEL); tx(p[3], 16, 175, th.ink); tx(p[4], 16, 193, th.dim);
+  const w = len > 0 ? Math.floor(208 * pos / len) : 0;
+  rect(16, 220, 208, 4, th.line); rect(16, 220, w, 4, th.frame); rect(14 + w, 216, 5, 12, th.ink);
+  tx(hms(pos), 16, 230, th.ink); if (len > 0) txr(hms(len), 224, 230, th.dim);
+  rect(8, 254, 224, 40, th.card); rect(8, 254, 2, 40, "#FF2A6D");
+  tx(f.bad ? "「播不出來，再按一次確認。」" : f.st === 1 ? p[7] : f.st === 2 ? "「播完了。換一個？」" : p[8], 17, 258, th.ink); tx("跟我說話的時候會先停下來", 17, 276, th.dim);
+  footer([["▲▼", "音量"], ["確認", f.st === 1 ? "暫停" : f.st === 2 ? "選節目" : "繼續"], ["按住▼", "離開"]]);
+}
 
 // ---- 螢幕開關、亮度 ----
 let screenOff = false, lastInput = Date.now();
@@ -964,10 +1068,11 @@ function showOpts(list) {
 }
 async function ask(body, typed) {
   fort = null;
+  podStop();
   interrupt();
   showOpts([]);
   audioInit();
-  const t = { ctrl: new AbortController(), text: typed ? "你問：" + typed + "\n" : "", ended: false, audioDone: false, dead: false, spoke: false };
+  const t = { ctrl: new AbortController(), text: typed && typed[0] !== "#" ? "你問：" + typed + "\n" : "", ended: false, audioDone: false, dead: false, spoke: false };
   turn = t;
   poke = true;
   setState(ST.THINK, typed ? "思考中…" : "傳送中…");
@@ -976,10 +1081,11 @@ async function ask(body, typed) {
   const finish = () => {
     if (t.dead || !t.ended || (speakOn && !t.audioDone)) return;
     turn = null;
-    if (!t.text.replace(/^你問：.*\n/, "").trim()) { setAnswer(t.text + "（沒有回應）"); }
+    if (!t.pg && !t.text.replace(/^你問：.*\n/, "").trim()) { setAnswer(t.text + "（沒有回應）"); }
     showIdle();
     loadState();
     if (pendingTalk) { pendingTalk = false; startRec(); }
+    else if (t.pg) openPg(t.pg);   // v41 日記、Podcast
     else if (t.page != null) openFort(t.page);   // v40：她說完就把那一頁叫出來
   };
   t.player = speakOn && audioEl ? makePlayer(() => { if (!t.dead) setState(ST.SPEAK, "回答中"); },
@@ -1028,7 +1134,8 @@ async function ask(body, typed) {
         } else if (m.t === "C") {
           if (Array.isArray(m.o)) showOpts(m.o);
         } else if (m.t === "V") {
-          if (m.p >= 0 && m.p <= 2) t.page = m.p | 0;
+          if (m.s) t.pg = m;
+          else if (m.p >= 0 && m.p <= 2) t.page = m.p | 0;
         } else if (m.t === "A") {
           if (t.player) t.player.push(Uint8Array.from(atob(m.b), (c) => c.charCodeAt(0)));
         }
@@ -1174,6 +1281,7 @@ function volumeApply(d) {
   localStorage.setItem("vol", String(volume));
   setVolumeOut();
 }
+setInterval(() => { if (podEl) { podEl.volume = volume / 100; if (!fort || fort.pg !== "P") podStop(); } }, 200);   // 離開播放器就停
 function keyDown(k) {
   if (held[k]) return;
   held[k] = true;
@@ -1316,6 +1424,12 @@ function menuActivate(row) {
 cv.addEventListener("pointerdown", (e) => {   // 手機上直接點選單的那一列
   audioInit();
   if (wakeInput()) return;
+  if (fort && fort.pg) {   // v41：點清單的那一列＝打開；日記點一下換天；播放器點一下暫停／繼續
+    const r = cv.getBoundingClientRect(), y = (e.clientY - r.top) / r.height * H, l = fort.lay;
+    if (fort.pg === "K") { const i = l.items < fort.n && y >= 252 ? l.items : l.first + Math.floor((y - 32) / l.rh); if (y >= 32 && i < fort.n) { fort.sel = i; fortKey("ok"); } }
+    else fortKey(fort.pg === "D" ? "down" : "ok");
+    return;
+  }
   if (fort) {   // 點宮位選那一宮，點其他地方換下一頁
     const r = cv.getBoundingClientRect(), k = Math.floor((e.clientX - r.left) / r.width * W / 60), j = Math.floor(((e.clientY - r.top) / r.height * H - 2) / 74);
     const i = fort.p === 2 && fort.d.zw ? fort.d.zw.pal.findIndex((q) => F_CELL[q.eb][0] === j && F_CELL[q.eb][1] === k) : -1;
@@ -1348,7 +1462,7 @@ function tick() {
     const off = SCREEN_S[set.scr];
     if (off && !screenOff && !turn && !rec && now - lastInput > off * 1000) { screenOff = true; applyBright(); }
   }
-  if (turn || rec) lastInput = now;
+  if (turn || rec || (fort && fort.pg === "P" && fort.st === 1)) lastInput = now;
   levelTick();
   if (fort && now - fort.at > F_IDLE) closeFort();   // 一分半沒按鍵：回對話
   if (!menu && !fort) faceTick();

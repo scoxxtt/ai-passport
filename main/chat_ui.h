@@ -47,6 +47,8 @@ enum { CHAT_ICON_STORY, CHAT_ICON_SPEAK, CHAT_ICON_BRIGHT, CHAT_ICON_SCREEN, CHA
 void chat_ui_show_menu(const char *title, int n, const chat_row_t *rows, int sel);
 // 命盤頁（chart_ui.c 的資料要先準備好；換頁、換宮位後再叫一次就會重畫）
 void chat_ui_show_chart(void);
+// v0.0.58：只重畫這一頁 y1～y2 這一條（播放器的波形、時間）
+void chat_ui_redraw_rows(int y1, int y2);
 // 整個畫面只顯示一句話；有空一行的話，後半段是按鍵說明（畫成確認視窗）
 void chat_ui_show_message(const char *text);
 

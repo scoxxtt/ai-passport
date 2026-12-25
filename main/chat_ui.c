@@ -1716,6 +1716,16 @@ void chat_ui_show_chart(void)
     bsp_lvgl_unlock();
 }
 
+void chat_ui_redraw_rows(int y1, int y2)
+{
+    if (!bsp_lvgl_lock(20)) return;   // 畫面正忙就跳過這一次，不要卡住聲音
+    if (s_page && s_scr) {
+        lv_area_t a = { 0, y1, SCR_W - 1, y2 };
+        lv_obj_invalidate_area(s_scr, &a);
+    }
+    bsp_lvgl_unlock();
+}
+
 // 訊息頁：第一行粗體；空一行以後是按鍵說明（第一個按鈕紅色）
 static void message_page(ud_t *u)
 {

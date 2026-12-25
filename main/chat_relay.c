@@ -552,6 +552,7 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
     int fill = 0;
     bool eof = false, need = false;
     int frames = 0;
+    int64_t played_us = 0;
     for (;;) {
         if (stopped(io)) break;   // 使用者按確認鍵打斷：馬上停
         // 補資料：緩衝少於一半、或解碼器說資料不夠時就讀。
@@ -605,6 +606,10 @@ static esp_err_t play_mp3(reader_t *rd, const chat_relay_io_t *io)
             if (frames++ == 0 && io->on_speaking) io->on_speaking();
             if (io->on_level) io->on_level(pcm_level(pcm, n));
             if (rs_push(rs, pcm, n, fi.samprate) != ESP_OK) break;
+            if (fi.samprate > 0) {
+                played_us += (int64_t)n * 1000000 / fi.samprate;
+                if (io->on_played) io->on_played((int)(played_us / 1000));
+            }
         }
         // 把用掉的部分移掉
         int used = (int)(p - in);
@@ -954,7 +959,7 @@ static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
     char v[48], p[16], r[16], q[96];
     // vo：語音開關（0 = 只要文字）；sm：剛切的劇情模式（-1 = 沒切）
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d,\"cp\":1,\"q\":\"%s\"}",
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d,\"cp\":2,\"q\":\"%s\"}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
                         json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0,
                         io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1,

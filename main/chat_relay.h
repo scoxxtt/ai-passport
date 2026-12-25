@@ -24,6 +24,7 @@ typedef struct {
     void (*on_level)(int level);     // 播放中的音量 0～100（給嘴巴動畫），可為 NULL
     void (*on_mood)(const char *m);  // 伺服器送來的表情與好感度 "<表情>,<分數>,<保底>,<劇情模式>"，可為 NULL
     void (*on_chart)(const char *data, int len);   // v0.0.57 命盤頁的資料（一段一段來），可為 NULL
+    void (*on_played)(int ms);       // v0.0.58：這一輪的聲音已經播了多久，可為 NULL
     const char *ask;                 // v0.0.57：不錄音，直接問這句話（命盤頁的「聽她說」）；平常是 NULL
     bool aff_reset;                  // 使用者在設定裡重設了好感度：這一輪請伺服器歸零
     bool speak_off;                  // 設定「語音」關掉：請伺服器只回文字、不合成語音

@@ -1,6 +1,7 @@
 // main/chart_ui.c —— 見 chart_ui.h
 // 資料格式（passport-relay 的 chartBadge）：一行一筆，欄位用 tab 分開，第一欄是種類。
 #include "chart_ui.h"
+#include "page_ui.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@ static const char *const MUT_N[4] = { "祿", "權", "科", "忌" };
 
 void chart_ui_free(void)
 {
+    page_ui_free();
     free(s_raw); free(s_c);
     s_raw = NULL; s_c = NULL; s_len = 0;
 }
@@ -42,7 +44,7 @@ void chart_ui_free(void)
 void chart_ui_feed(const char *data, int len)
 {
     if (!data) { chart_ui_free(); return; }
-    if (s_c || len <= 0 || s_len + len > RAW_MAX) return;
+    if (s_c || page_ui_active() || len <= 0 || s_len + len > RAW_MAX) return;
     char *n = realloc(s_raw, s_len + len + 1);
     if (!n) { chart_ui_free(); return; }
     s_raw = n;
@@ -92,7 +94,12 @@ static void parse_line(chart_t *c, char **f, int n)
 
 bool chart_ui_ready(void)
 {
-    if (s_c) return true;
+    if (s_c || page_ui_active()) return true;
+    if (s_raw && s_len > 2 && strchr("DKP", s_raw[0])) {   // v0.0.58：日記、Podcast
+        if (page_ui_parse(s_raw)) return true;
+        chart_ui_free();
+        return false;
+    }
     if (!s_raw || s_len < 4 || s_raw[0] != 'V') { chart_ui_free(); return false; }
     s_c = calloc(1, sizeof(*s_c));
     if (!s_c) { chart_ui_free(); return false; }
@@ -112,6 +119,7 @@ bool chart_ui_ready(void)
 
 void chart_ui_move(int d)
 {
+    if (page_ui_active()) { page_ui_move(d); return; }
     if (!s_c) return;
     if (s_c->page == 2 && s_c->has_zw && s_c->sel + d >= 0 && s_c->sel + d < 12) { s_c->sel = (uint8_t)(s_c->sel + d); return; }
     s_c->page = (uint8_t)((s_c->page + d + 3) % 3);
@@ -120,6 +128,7 @@ void chart_ui_move(int d)
 
 void chart_ui_question(char *out, size_t cap)
 {
+    if (page_ui_active()) { page_ui_question(out, cap); return; }
     if (!s_c || s_c->page == 0) snprintf(out, cap, "我今天運勢怎樣？");
     else if (s_c->page == 1) snprintf(out, cap, "我的星盤怎麼看？");
     else if (s_c->has_zw) snprintf(out, cap, "我命盤的%s怎麼看？", s_c->p[s_c->sel].name);
@@ -298,6 +307,7 @@ static void draw_ziwei(ud_t *u, chart_t *c)
 
 void chart_ui_draw(ud_t *u)
 {
+    if (page_ui_active()) { page_ui_draw(u); return; }
     if (!s_c) return;
     if (s_c->page == 0) draw_today(u, s_c);
     else if (s_c->page == 1) draw_wheel(u, s_c);

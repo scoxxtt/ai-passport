@@ -3,6 +3,7 @@ idf_component_register(
          "chat_ui.c"
          "ui_draw.c"
          "chart_ui.c"
+         "page_ui.c"
          "chat_net.c"
          "chat_relay.c"
          "chat_settings.c"
