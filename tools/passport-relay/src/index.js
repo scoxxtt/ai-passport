@@ -73,7 +73,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v41";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v42";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -930,7 +930,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
     }
     if (choice.pod || choice.diary) {   // v41 Podcast、日記
       const io = {
-        badge: !env.WEB_CHAT, cancelled, say: async (t) => { for (const x of sentences(t)) await say(x); },
+        badge: !env.WEB_CHAT, key: env.PODCAST_KEY, secret: env.PODCAST_SECRET, cancelled, say: async (t) => { for (const x of sentences(t)) await say(x); },
         text: async (t) => { await sendMood(false); await frame("T", enc.encode(t)); },
         page: async (t, extra) => { await sendMood(false); await frame("V", enc.encode(env.WEB_CHAT ? JSON.stringify({ s: t, ...extra }) : t)); },
         audio: (b) => frame("A", b),
@@ -1713,7 +1713,8 @@ function webChat(env, id, state, request) {
       } else {
         let o = {};
         try { o = JSON.parse(await request.text()); } catch (e) {}
-        text = String(o.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
+        text = String(o.text || "").replace(/\s+/g, " ").trim();
+        text = text.slice(0, text.startsWith("#pod got ") ? 3000 : 200);   // v42：瀏覽器找到的節目清單比較長
         if (!text) { await line({ t: "T", s: "你要說什麼？" }); await line({ t: "E" }); return; }
         if (o.vo === 0) q.set("vo", "0");
       }

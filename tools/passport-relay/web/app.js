@@ -829,7 +829,17 @@ function drawFort() { if (fort.pg) { drawPg(fort); return; } [drawToday, drawWhe
 // ---- v41：日記、Podcast 清單、播放器（跟工牌的 page_ui.c 同一份資料、同一個版面）----
 let podEl = null, podAt = 0;   // 播 Podcast 用的播放器（直接播節目原本的網址）
 const podWave = new Array(32).fill(0);
+async function podFind(o) {   // v42：伺服器查不到的節目，改由瀏覽器問 Apple 的公開目錄
+  let l = [];
+  try {
+    const r = await fetch("https://itunes.apple.com/search?media=podcast&country=TW&limit=6&term=" + encodeURIComponent(o.q), { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    l = ((await r.json()).results || []).filter((x) => x.feedUrl).map((x) => ({ n: String(x.collectionName).slice(0, 60), f: x.feedUrl }));
+  } catch (e) { if (!turn && !rec) setAnswer("節目目錄沒有回應（" + (e.message || e) + "）。可以直接貼節目的 RSS 網址。"); return; }
+  if (!turn && !rec) ask(null, "#pod got " + JSON.stringify({ ...o, l }));
+}
 function openPg(m) {
+  if (m.find) { if (!turn && !rec) podFind(m.find); return; }
   const rows = String(m.s).split("\n").filter(Boolean).map((l) => l.split("\t"));
   if (!rows.length || turn || rec) return;
   menu = null;

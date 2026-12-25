@@ -1,4 +1,5 @@
-// v41：Podcast。節目從 Apple 的公開目錄找，集數讀節目自己的公開 RSS，音檔照原始網址串流（不下載、不存）。
+// v41：Podcast。集數讀節目自己的公開 RSS，音檔照原始網址串流（不下載、不存）。
+// v42：找節目的順序：內建的 → Podcast Index（要 PODCAST_KEY、PODCAST_SECRET）→ 網頁版由瀏覽器問 Apple（Apple 會擋雲端伺服器）。
 // 工牌：伺服器一段一段抓音檔，照播放速度從原本的語音連線送過去。網頁：直接給網址讓瀏覽器播。
 import { clean, cut, md, tw, pick } from "./pageutil.js";
 
@@ -28,7 +29,12 @@ const subHit = (p, q) => {
 export function podCmd(text, p) {
   const raw = String(text || "").trim(), c = /^#pod (list|open|play|at|pos)(?: (\d+))?$/.exec(raw);
   if (c) return { op: c[1], i: +(c[2] || 0) };
+  if (raw.startsWith("#pod got ")) {   // v42 瀏覽器找到的節目
+    try { const o = JSON.parse(raw.slice(9)); if (!/^(add|find)$/.test(o.op)) return null;
+      return { op: o.op, q: cut(clean(o.q), 90), ep: o.ep ? +o.ep : null, latest: !!o.latest, all: (Array.isArray(o.l) ? o.l : []).slice(0, 6).filter((x) => x && web(x.f)).map((x) => ({ n: clean(x.n), f: web(x.f) })) }; } catch (e) { return null; }
+  }
   if (raw.startsWith("#")) return null;
+  if (/^https?:\/\/\S+$/i.test(raw)) return /rss|feed|\.xml/i.test(raw) && web(raw) ? { op: "url", u: web(raw) } : null;   // v42 直接貼節目的 RSS 網址
   const q = raw.replace(/[\s，。！!、「」『』《》]/g, "").replace(/[？?]$/, "");
   if (!q || q.length > 40) return null;
   let m;
@@ -48,7 +54,7 @@ export function podCmd(text, p) {
     const r2 = rest.replace(new RegExp("(的|這個|那個)?" + PW + "$", "i"), "");
     if (r2 !== rest) { hint = true; rest = r2; }
     if (!rest) return hint ? { op: "list" } : null;
-    const s = subHit(p, rest);
+    const s = subHit(p, rest) || known(rest);
     if (s) return latest || ep ? { op: "sub", s, ep } : { op: "sub", s, show: true };
     if (hint && rest.length <= 24) return { op: "find", q: rest, ep, latest };
     return null;
@@ -62,6 +68,13 @@ const ent = (s) => s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/
 const tag = (x, n) => { const m = new RegExp(`<${n}(?:\\s[^>]*)?>([\\s\\S]*?)</${n}>`, "i").exec(x); return m ? ent(m[1]).trim() : ""; };
 const secs = (t) => (/^\d+$/.test(t) ? +t : String(t).split(":").reduce((a, b) => a * 60 + (parseInt(b, 10) || 0), 0));
 const hash = (s) => { let h = 5381; for (const c of s) h = ((h * 33) ^ c.codePointAt(0)) >>> 0; return h.toString(36); };
+// 常聽的節目直接記網址，不用搜尋
+const KNOWN = [
+  { n: "呱吉", f: "https://feeds.soundon.fm/podcasts/ecd31076-d12d-46dc-ba11-32d24b41cca5.xml", a: ["新資料夾"] },
+  { n: "台灣通勤第一品牌", f: "https://anchor.fm/s/1ea77470/podcast/rss", a: ["台通", "通勤第一品牌"] },
+  { n: "雪克唄杯＿雪瑞Ｘ唄姬ㄉ烏托邦", f: "https://feeds.soundon.fm/podcasts/fd1ab5d2-1ea3-4178-b9dd-6cf7828761c3.xml", a: ["好口貝", "雪克唄杯"] },
+];
+const known = (q) => { const n = norm(q); return KNOWN.find((s) => [s.n, ...s.a].some((a) => norm(a) === n)) || null; };
 const web = (u) => { try { const x = new URL(u); return /^https?:$/.test(x.protocol) && !/^(localhost|127\.|10\.|192\.168\.|169\.254\.|\[)/.test(x.hostname) ? x.href : ""; } catch (e) { return ""; } };
 export function parseFeed(xml, want) {
   const head = xml.split(/<item[\s>]/i)[0], out = { n: clean(tag(head, "title")), eps: [] };
@@ -93,10 +106,12 @@ export async function feed(url, want = 0) {
   rd.cancel().catch(() => {});
   return parseFeed(x, want);
 }
-export async function search(q) {
-  const r = await fetch("https://itunes.apple.com/search?media=podcast&country=TW&limit=6&term=" + encodeURIComponent(q), { headers: { "user-agent": UA }, signal: AbortSignal.timeout(8000) });
+export async function search(q, k, sec) {   // Podcast Index：免費的公開節目目錄
+  const t = String(Math.floor(Date.now() / 1000)), h = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(k + sec + t));
+  const r = await fetch("https://api.podcastindex.org/api/1.0/search/byterm?max=6&q=" + encodeURIComponent(q), {
+    headers: { "user-agent": UA, "x-auth-key": k, "x-auth-date": t, authorization: [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("") }, signal: AbortSignal.timeout(5000) });
   if (!r.ok) throw new Error("search " + r.status);
-  return ((await r.json()).results || []).filter((x) => web(x.feedUrl)).map((x) => ({ n: clean(x.collectionName), f: web(x.feedUrl) }));
+  return ((await r.json()).feeds || []).filter((x) => web(x.url) && !x.dead).map((x) => ({ n: clean(x.title), f: web(x.url) }));
 }
 
 // ---- 排成畫面（一行一筆、tab 分欄；工牌 page_ui.c 和網頁 app.js 照同一份畫）----
@@ -219,7 +234,9 @@ export async function podRun(c, store, id, io) {
     }));
     for (const s of p.subs) s.nw = !!(s.d && !p.prog[s.k] && Date.now() - Date.parse(s.d) < 4 * 86400000);
   };
-  const open = async (s) => { const f = await feed(s.f); p.eps = { n: s.n, f: s.f, l: f.eps }; await save(); return p.eps.l.length; };
+  const open = async (s) => {
+    if (p.eps && p.eps.f === s.f && p.eps.l.length && Date.now() - (p.eps.at || 0) < 5 * 60 * 1000) return p.eps.l.length;   // 剛抓過就不重抓
+    const f = await feed(s.f); p.eps = { n: s.n, f: s.f, l: f.eps, at: Date.now() }; await save(); return p.eps.l.length; };
   const play = async (e, show, pos) => {
     if (!e.mp3 && io.badge) return no("[思考]這集的檔案不是 MP3，我這邊播不了。用網頁可以。");
     if (e.s && pos > e.s - 20) pos = 0;
@@ -287,15 +304,32 @@ export async function podRun(c, store, id, io) {
       const e = p.eps.l[0], g = p.prog[e.k];
       return play(e, c.s.n, g && !g.d ? g.s : 0);
     }
+    if (c.op === "url") {
+      const f = await feed(c.u);
+      if (!f.eps.length) return no("[思考]這個網址裡沒有可以聽的集數。");
+      if (p.subs.some((x) => x.f === c.u)) return no(`[平常]${f.n}本來就在了。`);
+      if (p.subs.length >= MAX_SUBS) return no(`[冷淡]最多記 ${MAX_SUBS} 個，先拿掉一個。`);
+      p.subs.push({ n: f.n || "沒有名字的節目", f: c.u, a: [] }); await save();
+      return no(`[開心]好，${f.n}加進去了。`);
+    }
     if (c.op === "add" || c.op === "addcur" || c.op === "find") {
       if (c.op === "addcur" && !p.last && !p.eps) return no("[思考]哪一個？你跟我說節目名字。");
       let hit;
       if (c.op === "addcur") hit = p.eps && (!p.last || p.eps.n === p.last.n) ? p.eps : p.eps || null;
       if (!hit) {
-        const all = await search(c.q || (p.last && p.last.n));
+        let all = c.all || null, why = "";
+        const kn = all ? null : known(c.q || (p.last && p.last.n));
+        if (kn) all = [kn];
+        else if (!all) {
+          all = [];
+          if (io.key && io.secret) try { all = await search(c.q || p.last.n, io.key.trim(), io.secret.trim()); } catch (e) { why = String(e.message || e); console.log("pod search failed", why); }
+          if (!all.length && !io.badge) { await io.text("我找找。"); await io.page("F\n", { find: { op: c.op, q: c.q || p.last.n, ep: c.ep || 0, latest: c.latest ? 1 : 0 } }); return ""; }
+          if (!all.length && (why || !io.key)) return no("[思考]這個我這邊查不到，用網頁加一次，之後就能叫我放。");
+        }
         if (!all.length) return no(`[思考]「${cut(c.q, 120)}」我沒找到。換個說法試試，或去網頁打字。`);
         const n = norm(c.q || p.last.n), ex = all.filter((x) => norm(x.n) === n), near = all.filter((x) => norm(x.n).includes(n));
         hit = ex[0] || (near.length === 1 && near[0]) || (all.length === 1 && all[0]);
+        if (kn) hit = kn;
         if (!hit) {
           p.list = (near.length ? near : all).slice(0, 5); await save();
           const t = c.op === "add" ? "[思考]有好幾個，先打開對的那個，再跟我說「把這個加到我的節目」。" : "[思考]有好幾個，你要哪個？";
@@ -314,7 +348,8 @@ export async function podRun(c, store, id, io) {
       const old = p.subs.find((x) => x.f === hit.f);
       if (old) return no(`[平常]${old.n}本來就在了。`);
       if (p.subs.length >= MAX_SUBS) return no(`[冷淡]最多記 ${MAX_SUBS} 個，先拿掉一個。`);
-      p.subs.push({ n: hit.n, f: hit.f, a: c.q && norm(c.q) !== norm(hit.n) ? [c.q] : [] }); await save();
+      const al = [...(hit.a || [])]; if (c.q && norm(c.q) !== norm(hit.n) && !al.some((a) => norm(a) === norm(c.q))) al.push(c.q);
+      p.subs.push({ n: hit.n, f: hit.f, a: al }); await save();
       return no(`[開心]好，${hit.n}加進去了。`);
     }
   } catch (e) {
