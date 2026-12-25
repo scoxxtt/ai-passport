@@ -58,7 +58,12 @@ int ud_w(ud_t *u, const char *s) { return text_w(u->f, s); }
 static int draw_text(ud_t *u, const lv_font_t *f, int x, int y, int w, const char *s, uint32_t c, bool wrap)
 {
     if (!s || !s[0]) return x;
-    int tw = wrap ? w : text_w(f, s), h = wrap ? 64 : lv_font_get_line_height(f);
+    int tw = wrap ? w : text_w(f, s), h = lv_font_get_line_height(f);
+    if (wrap) {
+        lv_point_t p;
+        lv_text_get_size(&p, s, f, 0, 2, w, LV_TEXT_FLAG_NONE);
+        h = p.y;
+    }
     if (out_of_view(u, x, y, x + tw + 1, y + h)) return x + tw;
     lv_draw_label_dsc_t d;
     lv_draw_label_dsc_init(&d);

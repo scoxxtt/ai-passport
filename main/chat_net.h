@@ -12,6 +12,8 @@ esp_err_t chat_net_init(void);
 
 // 工牌 ID：Wi-Fi MAC 的 12 位小寫十六進位，例如 "a1b2c3d4e5f6"。
 void chat_net_device_id(char *out, size_t cap);
+// v0.0.59：這台工牌自己的鑰匙（64 個十六進位字）。第一次用時隨機產生、存起來；一般刷機不會不見
+void chat_net_badge_key(char out[65]);
 
 // 自動連線時回報「連線到 XXX…」之類的進度（可為 NULL）。
 void chat_net_set_status_cb(chat_net_status_cb_t cb);

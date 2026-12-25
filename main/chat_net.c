@@ -18,6 +18,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
@@ -436,6 +437,25 @@ void chat_net_device_id(char *out, size_t cap)
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(out, cap, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void chat_net_badge_key(char out[65])
+{
+    static char key[65];
+    if (!key[0]) {
+        nvs_handle_t h;
+        if (nvs_open("badge", NVS_READWRITE, &h) == ESP_OK) {
+            size_t n = sizeof(key);
+            if (nvs_get_str(h, "key", key, &n) != ESP_OK || strlen(key) != 64) {
+                uint8_t r[32];
+                esp_fill_random(r, sizeof(r));   // Wi-Fi 開著時才叫，亂數是真的
+                for (int i = 0; i < 32; i++) snprintf(key + i * 2, 3, "%02x", r[i]);
+                if (nvs_set_str(h, "key", key) != ESP_OK || nvs_commit(h) != ESP_OK) key[0] = 0;   // 存不起來就不用：不然重開就換一把，伺服器會不認
+            }
+            nvs_close(h);
+        }
+    }
+    memcpy(out, key, sizeof(key));
 }
 
 void chat_net_save_network(const char *ssid, const char *pass)

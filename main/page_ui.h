@@ -15,6 +15,11 @@ void page_ui_move(int d);
 void page_ui_question(char *out, size_t cap);
 void page_ui_draw(ud_t *u);
 
+// v0.0.59 語音輸入：伺服器送一次「W\t電腦名稱」進入，之後畫面都由這裡管，直到 page_ui_typing_end
+bool page_ui_typing(void);
+void page_ui_typing_text(const char *status, const char *text);   // NULL＝不變。要先鎖住畫面
+void page_ui_typing_end(void);
+
 void page_ui_play_state(int st);      // 0 暫停、1 播放中、2 播完了
 void page_ui_play_ms(int ms);         // 這一次已經播了多久（從起點算）
 void page_ui_level(int lv);           // 音量 0～100，給波形

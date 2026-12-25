@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum {
@@ -49,6 +50,8 @@ void chat_ui_show_menu(const char *title, int n, const chat_row_t *rows, int sel
 void chat_ui_show_chart(void);
 // v0.0.58：只重畫這一頁 y1～y2 這一條（播放器的波形、時間）
 void chat_ui_redraw_rows(int y1, int y2);
+// v0.0.59：把字型畫不出來的字換掉（顯示伺服器來的字之前用）
+void chat_ui_fix_text(const char *in, char *out, size_t cap);
 // 整個畫面只顯示一句話；有空一行的話，後半段是按鍵說明（畫成確認視窗）
 void chat_ui_show_message(const char *text);
 

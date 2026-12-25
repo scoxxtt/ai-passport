@@ -95,7 +95,7 @@ static void parse_line(chart_t *c, char **f, int n)
 bool chart_ui_ready(void)
 {
     if (s_c || page_ui_active()) return true;
-    if (s_raw && s_len > 2 && strchr("DKP", s_raw[0])) {   // v0.0.58：日記、Podcast
+    if (s_raw && s_len > 2 && strchr("DKPW", s_raw[0])) {   // v0.0.58：日記、Podcast
         if (page_ui_parse(s_raw)) return true;
         chart_ui_free();
         return false;

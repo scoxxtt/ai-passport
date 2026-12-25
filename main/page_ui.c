@@ -25,7 +25,23 @@ static uint8_t s_wave[WAVE], s_wi;
 static const char *str(const char *s) { return s ? s : ""; }
 static int num(const char *s) { return s ? atoi(s) : 0; }
 
-bool page_ui_active(void) { return s_p != NULL; }
+static bool s_typing;
+static char s_tname[40], s_tst[64], s_ttx[400];
+
+bool page_ui_typing(void) { return s_typing; }
+void page_ui_typing_end(void) { s_typing = false; }
+void page_ui_typing_text(const char *status, const char *text)
+{
+    if (status) snprintf(s_tst, sizeof(s_tst), "%s", status);
+    if (!text) return;
+    size_t n = strlen(text);
+    if (n < sizeof(s_ttx)) { memcpy(s_ttx, text, n + 1); return; }
+    const char *p = text + n - (sizeof(s_ttx) - 4);   // 太長：只留最後面，看得到剛講的
+    while (((uint8_t)*p & 0xC0) == 0x80) p++;
+    snprintf(s_ttx, sizeof(s_ttx), "…%s", p);
+}
+
+bool page_ui_active(void) { return s_p != NULL || s_typing; }
 bool page_ui_player(void) { return s_p && s_p->kind == 'P'; }
 
 void page_ui_free(void) { free(s_p); s_p = NULL; }
@@ -33,6 +49,13 @@ void page_ui_free(void) { free(s_p); s_p = NULL; }
 bool page_ui_parse(char *raw)
 {
     page_ui_free();
+    if (raw[0] == 'W') {
+        const char *n = strchr(raw, '\t');
+        snprintf(s_tname, sizeof(s_tname), "%.*s", n ? (int)strcspn(n + 1, "\t\n") : 0, n ? n + 1 : "");
+        page_ui_typing_text("按住確認說話", "");
+        s_typing = true;
+        return true;
+    }
     s_p = calloc(1, sizeof(*s_p));
     if (!s_p) return false;
     s_p->kind = raw[0];
@@ -207,8 +230,23 @@ static void draw_player(ud_t *u)
     ud_footer(u, kv, 3);
 }
 
+static void draw_typing(ud_t *u)
+{
+    ud_header(u, "語音輸入", "");
+    ud_right(u, 231, 6, s_tname, u->dim);
+    ud_chip(u, 8, 34, 224, 30, 7, u->frame);
+    ud_center(u, 120, 41, s_tst, u->bg);
+    ud_rect(u, 8, 72, 224, 222, u->card);
+    ud_rect(u, 8, 72, 2, 222, u->frame);
+    if (s_ttx[0]) ud_wrap(u, 18, 80, 206, s_ttx, u->ink);
+    else ud_wrap(u, 18, 80, 206, "先在電腦上點一下要輸入的地方，再按住確認講話。\n\n放開後，字就會出現在電腦上。看過沒問題，短按確認送出。", u->dim);
+    const char *kv[] = { "按住", "說話", "短按", "送出", "按住▼", "離開" };
+    ud_footer(u, kv, 3);
+}
+
 void page_ui_draw(ud_t *u)
 {
+    if (s_typing) { draw_typing(u); return; }
     if (!s_p) return;
     if (s_p->kind == 'D') draw_diary(u);
     else if (s_p->kind == 'K') draw_list(u);

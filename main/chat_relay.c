@@ -35,6 +35,9 @@ static const char *TAG = "chat_relay";
 #define SAMPLE_RATE      16000
 #define CHUNK_BYTES      640            // 20ms
 #define MAX_RECORD_MS    12000
+#define MAX_TYPE_MS      60000          // 語音輸入：一次最多一分鐘
+#define TAP_MS           350            // 比這短＝短按
+#define TAIL_MS          400            // 放開後多錄一點，句尾才不會不見；這段時間又按下去就當作沒放開
 #define TEXT_CAP         1024
 #define PLAY_BYTES       1024
 // 緩衝裡存的是 μ-law（每個樣本 1 byte），同樣記憶體能多存一倍時間。
@@ -57,6 +60,7 @@ typedef struct {
     volatile bool overflow;    // 緩衝滿過（連線太慢，掉了一些聲音）
     volatile uint32_t dropped; // 因為緩衝滿而丟掉的聲音（bytes，16000 = 1 秒）
     volatile int rec_ms;       // 錄了多久
+    volatile bool tap;         // 短按：不送出
     volatile bool no_speech;   // 自動模式：一直沒聽到人聲
     volatile char end;         // 錄音怎麼結束的：r 放開／q 安靜下來／m 到上限／s 被停／t 測試聲音放完
     volatile int vad_thr;      // 自動模式用的音量門檻（查「被切」用）
@@ -66,7 +70,7 @@ typedef struct {
 // 每 20ms 一格：音量超過門檻連續 3 格 = 開始說話；開始後安靜 0.8 秒 = 說完。
 // 門檻 = 開頭 0.3 秒的背景音量 × 3（最低 VAD_MIN_LEVEL），太吵的環境會比較難判斷。
 #define VAD_MIN_LEVEL     700
-#define VAD_END_QUIET     60     // 60 × 20ms = 1.2 秒（以前 0.8 秒，講話中間換氣停一下就被當成說完）
+#define VAD_END_QUIET     90     // 90 × 20ms = 1.8 秒（以前 0.8、1.2 秒，想一下就被當成說完）
 #define VAD_FLOOR_MAX     500    // 背景音量最多算到這麼大（以前 1200：一按就開口講，會把自己的聲音當背景，門檻變超高）
 #define VAD_NO_SPEECH_MS  6000
 
@@ -103,11 +107,18 @@ static void recorder_task(void *arg)
     int loud = 0, quiet = 0;
     bool started = false;
     size_t clip_pos = 0;
+    int rel = -1;   // 什麼時候放開的
     for (;;) {
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
         if (r->stop) { r->end = 's'; break; }
-        if (!*r->io->holding) { r->end = 'r'; break; }
-        if (ms >= MAX_RECORD_MS) { r->end = 'm'; break; }
+        if (*r->io->holding) {
+            rel = -1;
+        } else {
+            if (r->io->tap && rel < 0 && ms < TAP_MS) { r->tap = true; r->end = 'p'; break; }
+            if (rel < 0) rel = ms;
+            if (r->io->vad || r->io->test_clip || rel < 300 || ms - rel >= TAIL_MS) { r->end = 'r'; break; }
+        }
+        if (ms >= (r->io->pc ? MAX_TYPE_MS : MAX_RECORD_MS)) { r->end = 'm'; break; }
         if (bsp_audio_read(chunk, CHUNK_BYTES) != ESP_OK) { r->end = 'e'; break; }   // 照樣讀麥克風：速度跟真的錄音一樣
         if (r->io->test_clip) {
             // 自動測試：把麥克風的聲音換成預錄的問題，放完就結束（像放開按鍵）
@@ -147,7 +158,7 @@ static void recorder_task(void *arg)
             if (r->io->on_seconds) r->io->on_seconds(sec + 1);
         }
     }
-    if (!r->stop && !r->no_speech && r->io->on_recorded) r->io->on_recorded();
+    if (!r->stop && !r->no_speech && !r->tap && r->io->on_recorded) r->io->on_recorded();
     r->done = true;
     vTaskDelete(NULL);
 }
@@ -374,6 +385,22 @@ static int ws_msg_begin(int timeout_ms, uint8_t *turn, uint8_t *type, int *len)
 static void (*s_aff_cb)(const char *);
 void chat_relay_set_aff_cb(void (*cb)(const char *)) { s_aff_cb = cb; }
 
+static volatile bool s_pager, s_notice;
+bool chat_relay_pager(void) { return s_pager; }
+bool chat_relay_notice(void) { return s_notice; }
+void chat_relay_notice_clear(void) { s_notice = false; }
+
+// 呼叫器：輪號 0、種類 N，內容一個字：x＝沒接電腦、0＝有接、1＝有通知
+static int ws_notice(int len)
+{
+    char c;
+    if (len < 1) return 0;
+    if (ws_read_exact(&c, 1) < 0) return -1;
+    s_pager = c != 'x';
+    if (c == '1') s_notice = true;
+    return ws_skip(len - 1);
+}
+
 static void ws_drain(int max)
 {
     while (s_ws_open && max-- > 0 && esp_transport_poll_read(s_ws, 0) > 0) {
@@ -381,6 +408,10 @@ static void ws_drain(int max)
         int len;
         int r = ws_msg_begin(200, &turn, &type, &len);
         if (r <= 0) break;
+        if (turn == 0 && type == 'N') {
+            if (ws_notice(len) < 0) break;
+            continue;
+        }
         if (turn == 0 && type == 'I' && len > 2 && len < 64) {   // 連上時伺服器送的好感度 "S:<分數>,<保底>,<劇情模式>"
             char m[64];
             if (ws_read_exact(m, len) < 0) break;
@@ -406,7 +437,7 @@ static bool ws_next_frame(const chat_relay_io_t *io, uint8_t *type, uint32_t *le
         if (r < 0) return false;
         if (r == 0) { waited += READ_POLL_MS; continue; }
         if (turn != s_turn || *type == 'P') {   // 上一輪（被打斷）的殘留，或背景保持連線的回音
-            if (ws_skip(n) < 0) return false;
+            if ((turn == 0 && *type == 'N' ? ws_notice(n) : ws_skip(n)) < 0) return false;
             continue;
         }
         *len = (uint32_t)n;
@@ -778,6 +809,9 @@ esp_err_t chat_relay_upload_log(const char *device_id, const char *text, int len
         if (slash) snprintf(slash, sizeof(url) - (size_t)(slash - url), "/log");
         esp_http_client_set_url(c, url);
         prep_request(c, HTTP_METHOD_POST);
+        char key[65];
+        chat_net_badge_key(key);
+        esp_http_client_set_header(c, "x-badge-key", key);
         esp_http_client_set_header(c, "x-device-id", device_id);
         esp_http_client_set_header(c, "content-type", "text/plain; charset=utf-8");
         radio_fast(true);
@@ -803,6 +837,9 @@ static void talk_headers(esp_http_client_handle_t c, const chat_relay_io_t *io)
     esp_http_client_set_timeout_ms(c, TALK_TIMEOUT_MS);
     prep_request(c, HTTP_METHOD_POST);
     esp_http_client_set_header(c, "content-type", "application/octet-stream");
+    char key[65];
+    chat_net_badge_key(key);
+    esp_http_client_set_header(c, "x-badge-key", key);
     esp_http_client_set_header(c, "x-device-id", io->device_id);
     esp_http_client_set_header(c, "x-sample-rate", "16000");
     esp_http_client_set_header(c, "x-encoding", "mulaw");
@@ -872,6 +909,16 @@ static bool ws_init(void)
     return true;
 }
 
+// v0.0.59：帶上這台工牌的鑰匙，伺服器只認有鑰匙的
+static void ws_set_key(void)
+{
+    char k[65], h[96];
+    chat_net_badge_key(k);
+    if (!k[0]) return;
+    snprintf(h, sizeof(h), "x-badge-key: %s\r\n", k);
+    esp_transport_ws_set_headers(s_ws, h);
+}
+
 // 連上常開連線。有存快速重連的憑證就用（幾百毫秒），沒有就完整握手（2～4 秒）。
 // 回傳 ESP_ERR_NOT_SUPPORTED：伺服器還是舊版，沒有常開入口。
 static esp_err_t ws_connect(const char *device_id)
@@ -882,6 +929,7 @@ static esp_err_t ws_connect(const char *device_id)
         char path[64];
         snprintf(path, sizeof(path), "/ws?id=%s", device_id);
         esp_transport_ws_set_path(s_ws, path);
+        ws_set_key();
         bool ticket = false;
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
         ticket = esp_transport_ssl_session_ticket_operation(s_ws_tls, ESP_TRANSPORT_SESSION_TICKET_USE) == ESP_OK;
@@ -890,6 +938,7 @@ static esp_err_t ws_connect(const char *device_id)
             ws_destroy();
             if (!ws_init()) return ESP_ERR_NO_MEM;
             esp_transport_ws_set_path(s_ws, path);
+            ws_set_key();
         }
 #endif
         radio_fast(true);
@@ -959,11 +1008,11 @@ static esp_err_t ws_start_turn(const chat_relay_io_t *io)
 {
     char v[48], p[16], r[16], q[96];
     // vo：語音開關（0 = 只要文字）；sm：剛切的劇情模式（-1 = 沒切）
-    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d,\"cp\":2,\"q\":\"%s\"}",
+    return ws_send_text("{\"t\":\"start\",\"n\":%u,\"v\":\"%s\",\"p\":\"%s\",\"r\":\"%s\",\"dev\":%d,\"edge\":%d,\"ar\":%d,\"vo\":%d,\"sm\":%d,\"bat\":%d,\"chg\":%d,\"cp\":3,\"pc\":%d,\"q\":\"%s\"}",
                         (unsigned)s_turn, json_safe(io->voice, v, sizeof(v)), json_safe(io->pitch, p, sizeof(p)),
                         json_safe(io->rate, r, sizeof(r)), io->dev ? 1 : 0, io->force_edge ? 1 : 0, io->aff_reset ? 1 : 0,
                         io->speak_off ? 0 : 1, io->story == 0 || io->story == 1 ? io->story : -1,
-                        io->battery, io->charging ? 1 : 0, json_safe(io->ask, q, sizeof(q)));
+                        io->battery, io->charging ? 1 : 0, io->pc ? 1 : 0, json_safe(io->ask, q, sizeof(q)));
 }
 
 // 一輪對話（常開連線）。回傳 ESP_ERR_NOT_SUPPORTED 表示伺服器沒有常開入口（呼叫端改用舊方式）
@@ -1054,7 +1103,9 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
     log_heap("rec");
 
     // 3. 邊錄邊送；順便把上一輪的殘留讀掉，不讓它塞住連線
+    bool held = false;
     for (;;) {
+        if (io->tap && !held && rec.rec_ms >= TAP_MS) { held = true; if (io->on_held) io->on_held(); }
         size_t n = xStreamBufferReceive(rec.sb, buf, PLAY_BYTES, pdMS_TO_TICKS(40));
         if (n > 0) {
             int64_t ts = esp_timer_get_time();
@@ -1072,9 +1123,9 @@ static esp_err_t talk_ws(const chat_relay_io_t *io)
         if (!s_ws_open) { set_error(io, "上傳中斷，請再試一次"); goto done; }
     }
     if (rec.overflow) ESP_LOGW(TAG, "prebuffer overflowed; some audio dropped");
-    if (rec.no_speech) {   // 自動模式一直沒人講話：這一輪取消，結束對話
+    if (rec.no_speech || rec.tap) {   // 自動模式一直沒人講話、或只是短按：這一輪取消
         ws_send_text("{\"t\":\"cancel\",\"n\":%u}", (unsigned)s_turn);
-        result = ESP_ERR_NOT_FOUND;
+        result = rec.tap ? ESP_ERR_INVALID_SIZE : ESP_ERR_NOT_FOUND;
         goto done;
     }
 asked:
@@ -1133,6 +1184,14 @@ done:
     return result;
 }
 
+bool chat_relay_has_data(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, 0) != pdTRUE) return false;
+    bool r = s_ws_open && esp_transport_poll_read(s_ws, 0) > 0;
+    xSemaphoreGive(s_lock);
+    return r;
+}
+
 // 背景：常開連線開著就保持（丟掉殘留、定時送一下），太久沒對話就關掉；
 // 剛開機、剛叫醒螢幕（force）或剛對話過但連線斷了，先在背景連好。
 static void ws_keep_warm(int idle_limit_s, bool force)
@@ -1143,7 +1202,8 @@ static void ws_keep_warm(int idle_limit_s, bool force)
     if (force) s_last_talk_us = now;
     if (idle_limit_s > WS_IDLE_S) idle_limit_s = WS_IDLE_S;
     if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;   // 正在對話
-    if (!s_last_talk_us || now - s_last_talk_us > (int64_t)idle_limit_s * 1000000) {
+    if (s_ws_open && now - s_ws_rx_us > WS_STALE_US) { ESP_LOGW(TAG, "ws stale, reconnecting"); ws_close(); }
+    if (!s_pager && (!s_last_talk_us || now - s_last_talk_us > (int64_t)idle_limit_s * 1000000)) {   // 接著電腦（呼叫器）：一直連著
         if (s_ws_open) { ESP_LOGI(TAG, "ws idle, closing"); ws_close(); }
     } else if (!s_ws_open) {
         heap_check("warm");
@@ -1161,9 +1221,9 @@ static void ws_keep_warm(int idle_limit_s, bool force)
 }
 
 // 螢幕關掉（或要休眠）時呼叫：常開連線馬上關掉省電，下次按鍵再連
-void chat_relay_idle_close(void)
+void chat_relay_idle_close(bool force)
 {
-    if (!s_lock) return;
+    if (!s_lock || (s_pager && !force)) return;
     if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
     if (s_ws_open) { ESP_LOGI(TAG, "ws closed (screen off)"); ws_close(); }
     xSemaphoreGive(s_lock);
@@ -1457,6 +1517,7 @@ static int game_frame(int64_t deadline, uint8_t *type, int *len)
         if (r < 0) return -1;
         if (r == 0) continue;
         if (turn != 0 || *type == 'P') { if (ws_skip(*len) < 0) return -1; continue; }
+        if (*type == 'N') { if (ws_notice(*len) < 0) return -1; continue; }
         if (*type == 'I') {   // 剛連上時伺服器送的好感度：照樣交給畫面
             char m[64];
             if (*len > 2 && *len < 64) {

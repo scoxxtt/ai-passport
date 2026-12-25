@@ -28,6 +28,9 @@ typedef struct {
     const char *ask;                 // v0.0.57：不錄音，直接問這句話（命盤頁的「聽她說」）；平常是 NULL
     bool aff_reset;                  // 使用者在設定裡重設了好感度：這一輪請伺服器歸零
     bool speak_off;                  // 設定「語音」關掉：請伺服器只回文字、不合成語音
+    bool pc;                         // v0.0.59 語音輸入：聽寫完打進電腦，不經過晞亞（一次最多一分鐘）
+    bool tap;                        // 按不到 0.35 秒就放開＝短按：不送出，回傳 ESP_ERR_INVALID_SIZE
+    void (*on_held)(void);           // tap 開著時：確定是按住（不是短按），可為 NULL
     int battery;                     // 電量 %（-1 = 不知道），伺服器用來讓她說「有點累」
     bool charging;                   // 插著充電線
     int story;                       // 剛在設定裡切了劇情模式：0/1 告訴伺服器；-1 = 沒切（照伺服器記的）
@@ -46,7 +49,14 @@ esp_err_t chat_relay_talk(const chat_relay_io_t *io);
 void chat_relay_keep_warm(int idle_limit_s, bool force);
 
 // 螢幕關掉時呼叫：常開連線馬上關掉省電（下次按鍵再連）。
-void chat_relay_idle_close(void);
+// 接著電腦（呼叫器）時不關，force = true（要休眠了）才關。
+void chat_relay_idle_close(bool force);
+
+// v0.0.59 呼叫器：伺服器說有接電腦（要一直保持連線）；有通知等著說；連線上有東西還沒讀
+bool chat_relay_pager(void);
+bool chat_relay_notice(void);
+void chat_relay_notice_clear(void);
+bool chat_relay_has_data(void);
 
 // 整個釋放連線用的記憶體（設定 Wi-Fi 前呼叫，那時記憶體最吃緊）。
 void chat_relay_release(void);

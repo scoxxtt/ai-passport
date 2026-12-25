@@ -1716,6 +1716,12 @@ void chat_ui_show_chart(void)
     bsp_lvgl_unlock();
 }
 
+void chat_ui_fix_text(const char *in, char *out, size_t cap)
+{
+    text_fix_missing_t miss;
+    text_fix2(in, out, cap, &miss);
+}
+
 void chat_ui_redraw_rows(int y1, int y2)
 {
     if (!bsp_lvgl_lock(20)) return;   // 畫面正忙就跳過這一次，不要卡住聲音

@@ -60,6 +60,7 @@
 
 import { Buffer } from "node:buffer"; // 原生 base64，比手寫迴圈快很多（免費方案每次只有 10ms CPU）
 import { stGet, stPut, stFix, storyRoute, parseStoryTag, STORY_TAG_STRIP, storyApply, storyProgress } from "./story.js";
+import { PC_HTML, PcLink, keyOk, pcCmd } from "./pclink.js";   // v45：語音輸入到電腦、呼叫器
 import { podCmd, podGet, podNames, podRun } from "./pod.js";   // v41：Podcast
 import { diaryCmd, diaryLog, diaryRun, diaryWrite } from "./diary.js";   // v41：晞亞的日記
 import { choiceById, choiceMatch, choicePick, CHOICE_TTL, CHOICE_ASK_RE } from "./choices.js";   // v38：選項對話
@@ -73,7 +74,8 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v44";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v45";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const PC_UPLOAD = 16000 * 2 * 62;   // v45 語音輸入：一次最多一分鐘
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
 
@@ -194,12 +196,17 @@ export default {
     // 遠端除錯：工牌 POST 上傳系統紀錄；登入網頁後開 /web/log 查看（保留 7 天、最近約 24KB）
     if (url.pathname === "/log") return handleLog(request, env, url);
     if (url.pathname === "/ws") return handleWs(request, env, url);
+    if (url.pathname === "/pc") {   // v45 電腦上的小程式連進來
+      const id = webDevice(env);
+      return deviceAllowed(env, id) && env.TALK ? talkRoom(env, id).fetch(request) : new Response("Forbidden\n", { status: 403 });
+    }
     if (url.pathname === "/storytest") return handleStoryTest(request, env, url);
     if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
     }
     const id = (request.headers.get("x-device-id") || "").toLowerCase();
+    if (deviceAllowed(env, id) && !(await badgeOk(request, env, id))) return new Response("Forbidden\n", { status: 403 });
     if (!deviceAllowed(env, id)) {
       return reply(env, `這台工牌還沒授權。請把 ID ${id || "?"} 加到 Cloudflare 的 DEVICE_IDS。`, null);
     }
@@ -273,7 +280,7 @@ async function askGemini(env, wavBytes) {
 async function handleLog(request, env, url) {
   if (request.method === "POST") {
     const id = (request.headers.get("x-device-id") || "").toLowerCase();
-    if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
+    if (!deviceAllowed(env, id) || !(await badgeOk(request, env, id))) return new Response("Forbidden\n", { status: 403 });
     const text = await request.text();
     if (env.TALK) await talkRoom(env, id).fetch(new Request("https://room/log", { method: "POST", body: text }));
     else await appendLog(env, id, text);
@@ -928,6 +935,18 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       if (chart && env.CHART_VIEW) await frame("V", enc.encode(env.WEB_CHAT ? String(choice.page) : chartBadge(chart, choice.page)));
       return t.replace(/^\[[^\]]*\]/, "");
     }
+    if (choice.pc) {   // v45 語音輸入、呼叫器
+      quiet = true;
+      if (choice.pc === "notice") {
+        const n = env.PC && (await env.PC.takeNotice());
+        if (n) { for (const x of sentences(n.say)) await say(x); await frame("T", enc.encode(n.show)); }
+        return "";
+      }
+      const o = env.PC ? await env.PC.openPage() : { t: env.WEB_CHAT ? "[平常]這個要在工牌上用。" : "[思考]工牌要更新才有這個。" };
+      if (o.page) await frame("V", enc.encode(o.page));
+      for (const x of sentences(o.t)) await say(x);
+      return "";
+    }
     if (choice.pod || choice.diary) {   // v41 Podcast、日記
       const io = {
         badge: !env.WEB_CHAT, key: env.PODCAST_KEY, secret: env.PODCAST_SECRET, cancelled, say: async (t) => { for (const x of sentences(t)) await say(x); },
@@ -972,6 +991,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
   const storyReady = (q) => {
     env = Object.create(env);
     if (pages) {   // v41：日記、Podcast（要畫得出這些畫面的韌體才開）
+      if (q === "#notice" || pcCmd(q)) { choice = { pc: q === "#notice" ? "notice" : "open" }; mg = null; return; }   // v45
       const dy = diaryCmd(q), pc = dy ? null : podCmd(q, pod);
       if (dy || pc) { choice = dy ? { diary: dy } : { pod: pc }; mg = null; return; }
     }
@@ -1538,11 +1558,17 @@ function streamAnswer(env, ctx, wavBytes, id) {
 // 伺服器 → 工牌：二進位 [輪號 & 255][種類 T/A/I/E][內容]，語音切成 1KB 以下；一連上先送 [0][I]"S:好感度,保底,劇情模式"
 //   每輪第一句前送 I "M:表情,好感度,保底,劇情模式"
 // 有綁 Durable Object（TALK）就交給它（每則訊息各自計 CPU，免費方案也撐得住），沒有就在這裡直接處理。
+// v45：知道工牌 ID 還不夠，要有工牌自己的鑰匙（韌體 0.0.59 起自動產生，見 pclink.js 的 keyOk）
+async function badgeOk(request, env, id) {
+  if (!env.TALK) return true;
+  const r = await talkRoom(env, id).fetch(new Request("https://room/key", { headers: { "x-badge-key": request.headers.get("x-badge-key") || "" } }));
+  return r.status === 200;
+}
 async function handleWs(request, env, url) {
   if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket\n", { status: 426 });
   const id = (url.searchParams.get("id") || "").toLowerCase();
   if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
-  if (env.TALK) return talkRoom(env, id).fetch(request);
+  if (env.TALK) return (await badgeOk(request, env, id)) ? talkRoom(env, id).fetch(request) : new Response("Forbidden\n", { status: 403 });
   return wsSession(env, id);
 }
 
@@ -1594,6 +1620,9 @@ async function handleWeb(request, env, url) {
   if (request.method === "GET" && url.pathname === "/web/app.js") {
     return new Response(WEB_APP.replaceAll("__VER__", VERSION), { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
   }
+  if (request.method === "GET" && url.pathname === "/web/pc") {   // v45 連接電腦：頁面本身沒有資料，動作要登入
+    return new Response(PC_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+  }
   if (request.method === "GET" && url.pathname === "/web/crt.js") {   // v39：三頁共用的 CRT 效果
     return new Response(WEB_CRT, { headers: { "content-type": "text/javascript; charset=utf-8", ...forever } });
   }
@@ -1619,6 +1648,8 @@ async function handleWeb(request, env, url) {
     return json({ ok: true }, 200, { "set-cookie": `pw=${await webToken(env, id)}; Path=/web; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict` });
   }
   if (!(await webAuthed(request, env, id))) return json({ error: "login" }, 401);
+  const pcOp = request.method === "POST" && /^\/web\/pc\/(list|add|del|rekey)$/.exec(url.pathname);
+  if (pcOp) return talkRoom(env, id).fetch(new Request("https://room/pcweb?op=" + pcOp[1], { method: "POST", body: await request.text() }));
   if (request.method === "GET" && url.pathname === "/web/log") return readLog(env, id);
   if (request.method === "GET" && url.pathname === "/web/heard") return handleHeard(env, id);
   if (url.pathname === "/web/chart/data") {   // v38 命盤：跟聊天同一個房間，她聊天時直接讀得到
@@ -1767,6 +1798,7 @@ async function handleStoryTest(request, env, url) {
   if (request.method !== "POST") return new Response("POST only\n", { status: 405 });
   if (!deviceAllowed(env, id)) return new Response("Forbidden\n", { status: 403 });
   if (!env.TALK) return new Response("需要 Durable Object（TALK）\n", { status: 500 });
+  if (!(await webAuthed(request, env, id)) && !(await badgeOk(request, env, id))) return new Response("Forbidden\n", { status: 403 });
   return talkRoom(env, id).fetch(new Request(`https://room/stest?id=${encodeURIComponent(id)}&on=${url.searchParams.get("on") === "1" ? 1 : 0}`, { method: "POST" }));
 }
 async function storyTestSet(state, id, on) {
@@ -1804,13 +1836,36 @@ async function handleHeard(env, id) {
 }
 
 export class TalkRoom {
-  constructor(state, env) { this.env = env; this.state = state; }
+  constructor(state, env) {
+    this.env = env; this.state = state; this.pc = new PcLink(state); this.sess = new Map();
+    // 工牌、電腦定時送的「我還在」由 Cloudflare 直接回，不用叫醒這個房間（閒著的連線才不會一直吃免費額度）
+    if (state.setWebSocketAutoResponse) state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"p"}', "p"));
+  }
+  session(ws) {   // 休眠醒來時，連線還在、記憶體沒了：重建一個空的
+    let s = this.sess.get(ws);
+    if (!s) this.sess.set(ws, (s = badgeSession(this.env, (ws.deserializeAttachment() || {}).id || "", this.state, ws, this.pc)));
+    return s;
+  }
+  async webSocketMessage(ws, data) {
+    if (data instanceof Blob) data = await data.arrayBuffer();
+    if ((ws.deserializeAttachment() || {}).pc) return typeof data === "string" ? this.pc.onPc(ws, data) : undefined;
+    return this.session(ws).message(data);
+  }
+  webSocketClose(ws, code) {
+    const s = this.sess.get(ws);
+    if (s) { s.close(); this.sess.delete(ws); }
+    try { ws.close(code === 1005 || code === 1006 ? 1000 : code); } catch (e) { /* 已經關了 */ }
+  }
+  webSocketError(ws) { this.webSocketClose(ws, 1000); }
   async fetch(request) {
     if (!this.v44) {   // v44：以前只靠 ID 就聽得到的那段錄音，刪掉一次
       this.v44 = true;
       if (!(await this.state.storage.get("wiped44"))) { await this.state.storage.delete("lastwav"); await this.state.storage.put("wiped44", 1); }
     }
     const url = new URL(request.url);
+    if (url.pathname === "/key") return new Response(null, { status: (await keyOk(this.state, request.headers.get("x-badge-key"))) ? 200 : 403 });
+    if (url.pathname === "/pc") return this.pc.accept(request);
+    if (url.pathname === "/pcweb") { let o = {}; try { o = await request.json(); } catch (e) { /* 沒有內容 */ } return json(await this.pc.web(url.searchParams.get("op"), o)); }
     if (url.pathname === "/log") {
       const env = { ...this.env, STORE: this.state.storage };
       if (request.method === "POST") { await appendLog(env, "dev", await request.text()); return new Response("ok\n"); }
@@ -1857,17 +1912,32 @@ export class TalkRoom {
       if (!w) return new Response("還沒有錄音（要在工牌開發者模式下問一題）\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
       return new Response(w, { headers: { "content-type": "audio/wav", "cache-control": "no-store" } });
     }
-    return wsSession(this.env, (url.searchParams.get("id") || "").toLowerCase(), this.state);
+    const id = (url.searchParams.get("id") || "").toLowerCase();
+    if (!this.state.acceptWebSocket) return wsSession(this.env, id, this.state);
+    for (const old of this.state.getWebSockets("badge")) try { old.close(4000, "replaced"); } catch (e) { /* 已經斷了 */ }   // 同一台只留最新的一條
+    const [client, server] = Object.values(new WebSocketPair());
+    this.state.acceptWebSocket(server, ["badge"]);
+    server.serializeAttachment({ id });
+    const s = this.session(server);
+    this.state.waitUntil(s.hello().then(() => this.pc.tellBadge(server)));
+    return new Response(null, { status: 101, webSocket: client });
   }
 }
 
-function wsSession(env, id, state = null) {
-  const pair = new WebSocketPair();
-  const [client, server] = Object.values(pair);
-  // 2026-03-17 之後的相容日期，二進位訊息預設變成 Blob（new Uint8Array(Blob) 會是空的，錄音全部不見）。
-  // 一定要在 accept() 之前改回 ArrayBuffer。
+function wsSession(env, id, state = null) {   // 沒有休眠功能時的舊接法（測試用）
+  const [client, server] = Object.values(new WebSocketPair());
+  // 2026-03-17 之後的相容日期，二進位訊息預設變成 Blob：一定要在 accept() 之前改回 ArrayBuffer
   server.binaryType = "arraybuffer";
   server.accept();
+  const s = badgeSession(env, id, state, server, null);
+  server.addEventListener("message", (ev) => s.message(ev.data));
+  server.addEventListener("close", s.close);
+  server.addEventListener("error", s.close);
+  s.hello();
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+function badgeSession(env, id, state, server, pc) {
   let cur = null;        // 正在收錄音的這一輪
   let running = null;    // 正在回答的那一輪
   let logNext = 0;       // 下一個二進位訊息是系統紀錄
@@ -1885,21 +1955,21 @@ function wsSession(env, id, state = null) {
     }
   };
   const cancel = (t) => { if (t && !t.cancelled) { t.cancelled = true; console.log("ws cancel turn", t.n); } };
-  server.addEventListener("message", (ev) => {
-    if (typeof ev.data !== "string") {
-      if (!(ev.data instanceof ArrayBuffer)) { console.log("ws: unexpected binary type", Object.prototype.toString.call(ev.data)); return; }
-      const u8 = new Uint8Array(ev.data);
+  const message = (data) => {   // 回傳 promise 的話，等它做完房間才能休眠
+    if (typeof data !== "string") {
+      if (!(data instanceof ArrayBuffer)) { console.log("ws: unexpected binary type", Object.prototype.toString.call(data)); return; }
+      const u8 = new Uint8Array(data);
       if (logNext) {
         logNext = 0;
         appendLog(state ? { ...env, STORE: state.storage } : env, state ? "dev" : id, new TextDecoder().decode(u8))
           .catch((e) => console.log("log save failed:", String(e.message || e)));
         return;
       }
-      if (cur && !cur.ended && cur.bytes + u8.length <= MAX_UPLOAD / 2) { cur.chunks.push(u8); cur.bytes += u8.length; }
+      if (cur && !cur.ended && cur.bytes + u8.length <= (cur.opts.pc ? PC_UPLOAD : MAX_UPLOAD) / 2) { cur.chunks.push(u8); cur.bytes += u8.length; }
       return;
     }
     let m;
-    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    try { m = JSON.parse(data); } catch (e) { return; }
     if (m.t === "start") {
       cancel(cur); cancel(running);
       cur = { n: m.n | 0, chunks: [], bytes: 0, ended: false, cancelled: false, opts: m };
@@ -1916,7 +1986,7 @@ function wsSession(env, id, state = null) {
       if (state) tenv.STORE = state.storage;   // 對話記憶存在這台工牌自己的儲存，不用 KV 額度
       if (state && env.TALK_WHERE === "off") tenv.AFF_LOCAL = true;   // 這個房間就是工牌 ID 本身
       const frame = async (type, data) => send(turn, type, data);
-      (async () => {
+      return (async () => {
         // v28：記下工牌是不是開著開發者模式（冒險的測試加速只有開著時能用）；有變才寫
         if (state && GDEV.get(id) !== !!turn.opts.dev) { GDEV.set(id, !!turn.opts.dev); state.storage.put("gdev", { on: !!turn.opts.dev, t: Date.now() }).catch(() => {}); if (env.TALK_WHERE !== "off") gameCall(env, id, "/game/gdev", { on: !!turn.opts.dev }).catch(() => {}); }   // v34：冒險存檔那個物件也要知道
         // 劇情燒機測試開著（電腦叫的）、工牌又在開發者模式：這一題換成測試題，不動真的進度
@@ -1928,6 +1998,7 @@ function wsSession(env, id, state = null) {
           if (turn.opts.ar) tenv.AFF_RESET = "1";   // 工牌設定裡按了重設好感度
           if (turn.opts.vo === 0) tenv.SPEAK_OFF = "1";   // 工牌設定「語音」關掉：只回文字
           if (turn.opts.sm === 0 || turn.opts.sm === 1) tenv.STORY_SM = String(turn.opts.sm);   // 工牌設定剛切了劇情模式
+          if (turn.opts.cp >= 3) tenv.PC = pc;   // 韌體 0.0.59 起：語音輸入、呼叫器
           if (turn.opts.cp >= 2) tenv.PAGES = "1";   // 韌體 0.0.58 起：日記、Podcast
           if (turn.opts.cp) tenv.CHART_VIEW = "1";   // 韌體 0.0.57 起：畫得出命盤頁
           if (typeof turn.opts.bat === "number") { tenv.BAT = turn.opts.bat; tenv.CHG = turn.opts.chg ? 1 : 0; }   // v0.0.51 起：電量（她會說想睡）
@@ -1938,6 +2009,16 @@ function wsSession(env, id, state = null) {
           return;
         }
         const ask = String(turn.opts.q || "").replace(/\s+/g, " ").trim().slice(0, 60);   // 命盤頁的「聽她說」：直接問一句話，沒有錄音
+        if (turn.opts.pc && pc) {   // v45 語音輸入：聽寫完打進電腦，不經過晞亞
+          let t;
+          try {
+            t = ask === "#enter" ? await pc.enter() : pcm.length < 16000 * 2 * 0.3 ? "太短了，按住再說一次\n"
+              : await pc.type(() => transcribe(tenv, wav(pcm, 16000), { type: true }), () => turn.cancelled);
+          } catch (e) { console.log("pc type failed:", String(e.message || e)); t = "聽寫失敗，再說一次\n"; }
+          send(turn, "T", new TextEncoder().encode(t));
+          send(turn, "E", new Uint8Array(0));
+          return;
+        }
         if (ask) {
           await runAnswer(tenv, null, id, frame, () => turn.cancelled, ask);
           return;
@@ -1962,7 +2043,7 @@ function wsSession(env, id, state = null) {
       // v33 工牌冒險：{"t":"g","since":時間} 讀狀態、{"t":"ga","a":{動作},"since":時間} 做一個動作
       // 回：輪號 0、種類 G 的文字（可能切成好幾段），最後一個空的 H 表示結束
       const bturn = { n: 0, cancelled: false };
-      (async () => {
+      return (async () => {
         const path = m.t === "ga" ? "/game/act" : "/game/state";
         const body = m.t === "ga" && m.a && typeof m.a === "object" ? m.a : null;
         const req = new Request("https://room" + path, body ? { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {});
@@ -1990,13 +2071,14 @@ function wsSession(env, id, state = null) {
       // 回一聲讓工牌知道連線還活著（輪號 0、種類 P）
       try { server.send(new Uint8Array([0, 80])); } catch (e) { /* 已經斷了 */ }
     }
-  });
+  };
   // 一連上就先送目前的好感度和劇情模式（輪號 0、I "S:分數,保底,模式"），工牌開機就能畫出愛心、切對顏色。
   // 只讀：不抽當天的心情、不寫入（每天的變化等第一次聊天才算）。還沒有分數就不送。
-  if (id && env.AFF !== "0") {
+  const hello = async () => {
+    if (!id || env.AFF === "0") return;
     const aenv = Object.create(env);
     if (state) { aenv.STORE = state.storage; if (env.TALK_WHERE === "off") aenv.AFF_LOCAL = true; }
-    Promise.all([affGet(aenv, id), env.STORY !== "0" ? stGet(aenv, id) : null]).then(([a, st]) => {
+    await Promise.all([affGet(aenv, id), env.STORY !== "0" ? stGet(aenv, id) : null]).then(([a, st]) => {
       if (!a || typeof a.score !== "number") return;
       const t = new TextEncoder().encode(`S:${a.score},${a.floor | 0},${st && st.mode ? 1 : 0}`);
       const out = new Uint8Array(2 + t.length);
@@ -2004,11 +2086,9 @@ function wsSession(env, id, state = null) {
       out.set(t, 2);
       try { server.send(out); } catch (e) { /* 已經斷了 */ }
     }).catch((e) => console.log("aff sync failed:", String(e.message || e).slice(0, 80)));
-  }
+  };
   const closeAll = () => { cancel(cur); cancel(running); if (BUDGET) azureBudgetSave(env, BUDGET.b, true); };
-  server.addEventListener("close", closeAll);
-  server.addEventListener("error", closeAll);
-  return new Response(null, { status: 101, webSocket: client });
+  return { message, hello, close: closeAll };
 }
 
 // 常開連線送來的語音設定（跟 x-voice 等標頭同樣的檢查）
@@ -2276,13 +2356,13 @@ async function groqTranscribe(env, wavBytes, model, trace) {
   fd.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
   fd.append("model", model);
   fd.append("language", "zh");
-  fd.append("prompt", "以下是台灣人用繁體中文說的話。" + (trace && trace.names && trace.names.length ? `常聽的節目有${trace.names.join("、")}。` : ""));
+  fd.append("prompt", "以下是台灣人用繁體中文說的話。" + (trace && trace.type ? "會夾雜英文，例如 Claude、GitHub、Podcast，句子有標點。" : "") + (trace && trace.names && trace.names.length ? `常聽的節目有${trace.names.join("、")}。` : ""));
   fd.append("response_format", "json");
   const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
     method: "POST",
     headers: { authorization: `Bearer ${env.GROQ_API_KEY}` },
     body: fd,
-    signal: AbortSignal.timeout(budgetMs(trace, 6000)),
+    signal: AbortSignal.timeout(trace && trace.type ? 15000 : budgetMs(trace, 6000)),
   });
   if (res.status === 429) groqCoolDown(model, res);
   if (!res.ok) throw new Error(`${res.status} stt ${(await res.text()).slice(0, 160)}`);
