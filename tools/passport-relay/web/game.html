@@ -647,11 +647,8 @@ function hitEnemy(frac, crit, nk = 0) {
   if (b.hp <= 0 && !b.dead) { b.dead = 0.8; if (Math.random() < 0.5) say(`${b.name}倒下了！`); }
 }
 const SKFX = { ovl: "過載脈衝", frz: "系統凍結", brn: "神經燒灼", fw: "防火牆", chn: "連鎖駭入", ice: "黑冰" };
-let lastGlitch = -1e9;   // v48：干擾閃光的冷卻，避免連放技能時一直閃
 function castSkill(id) {
-  const okGlitch = performance.now() - lastGlitch >= 8000;   // 最少間隔 8 秒
-  if (okGlitch) lastGlitch = performance.now();
-  battle.cast = { id, t: 0, gl: okGlitch };
+  battle.cast = { id, t: 0 };
   fx.push({ k: "sk_" + id, t: 0 });
   say(`晞亞使用了 ${SKFX[id]}！`, "#9FE8FF");
   if (id === "fw") return;
@@ -834,7 +831,7 @@ function hero(t) {
   }
   drawDrone(o, t);
   cover(SV.stage.scene);
-  if (b.cast && b.cast.gl && b.cast.t < 0.35) glitch(SKCOL[b.cast.id] || "#00F0FF", b.cast.t);
+  if (b.cast && b.cast.t < 0.35) glitch(SKCOL[b.cast.id] || "#00F0FF", b.cast.t);
 }
 const SKCOL = { ovl: "#00F0FF", frz: "#9FE8FF", brn: "#FF8A3D", fw: "#FCEE0A", chn: "#00FF9C", ice: "#B26BFF" };
 function castPt() { const P = heroPose(), o = heroOrigin(); return [o[0] + P.cast[0], o[1] + P.cast[1]]; }
@@ -1854,7 +1851,7 @@ function render(t) {
 }
 let skip = false;
 function present() {
-  if (CRT) { skip = !skip; if (!skip) CRT(battle.shake > 0 ? 5 : 0, S, crtLevel()); return; }   // 每兩格送一次，手機比較不燙
+  if (CRT) { skip = !skip; if (!skip) CRT(0, S, crtLevel()); return; }   // v49：震動時不再左右撕裂（波浪干擾）；每兩格送一次，手機比較不燙
   flat2d.imageSmoothingEnabled = false;
   flat2d.drawImage(low, 0, 0, cv.width, cv.height);
 }
