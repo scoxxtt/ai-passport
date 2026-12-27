@@ -74,7 +74,7 @@ import CHART_HTML from "../web/chart.html";   // v38：命盤頁（由 tools/mak
 import * as GA from "./gameart.js";   // v33：GAME_BADGE（工牌美術包）在家裡電腦打包時才有
 const GAME_ART = GA.GAME_ART;
 
-const VERSION = "v47";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
+const VERSION = "v50";   // 網頁版底部顯示的版本，也拿來讓瀏覽器重抓 app.js
 const PC_UPLOAD = 16000 * 2 * 62;   // v45 語音輸入：一次最多一分鐘
 const MAX_UPLOAD = 16000 * 2 * 15; // 最多 15 秒 16kHz 16-bit 錄音
 const RATE_MP3 = 0x0033504d; // "MP3\0"（小端序）
@@ -1003,6 +1003,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       env.STORY_PROMPT = route.prompt;
     }
     if (aff) env.AFF_PROMPT = affPrompt(aff, !!(route && route.story));
+    env._story = !!(route && route.story);   // v50：海龜湯這回合，讓回答端鎖強模型、不要上網查
     if (game && !(route && route.story) && game.prompt) env.GAME_PROMPT = game.prompt;
     if (!(route && route.story) && !TEST) {   // v37：一般模式才帶葬的筆記、她今天的小事、時間、小遊戲
       const np = notes ? notesPrompt(notes) : "";
@@ -1025,7 +1026,7 @@ async function runAnswer(env, wavBytes, id, frame, cancelled = () => false, text
       }
       env.NOTES_PROMPT = parts.filter(Boolean).join("\n");
     } else if (mg) mg = null;   // 進了劇情模式：小遊戲結束
-    if (game && route && route.story && st && st.q) {
+    if (game && route && route.story && st && st.q && !st.fresh) {   // v50：新題開場先給完整湯面，這一回合不確認線索
       gameQ = st.q;
       gameHit = gameHits(game, st, q);
       if (gameHit.length) {
@@ -2277,7 +2278,7 @@ async function groqStreamWith(env, model, heard, hist, onSentence, started, trac
   if (model.startsWith("openai/gpt-oss")) {
     body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
-    if (env.WEB_SEARCH !== "0") {
+    if (env.WEB_SEARCH !== "0" && !env._story) {
       body.tools = [{ type: "browser_search" }];
       body.tool_choice = "auto";
     }
@@ -2585,7 +2586,7 @@ async function groqChat(env, heard, hist = []) {
   if (model.startsWith("openai/gpt-oss")) {
     body.reasoning_effort = env.REASONING || "low";   // low：先想一下就開口，比 medium 快很多
     // Groq 內建的上網搜尋（只有 gpt-oss 系列支援）；設 WEB_SEARCH=0 可關掉
-    if (env.WEB_SEARCH !== "0") {
+    if (env.WEB_SEARCH !== "0" && !env._story) {
       body.tools = [{ type: "browser_search" }];
       body.tool_choice = "auto";
     }
