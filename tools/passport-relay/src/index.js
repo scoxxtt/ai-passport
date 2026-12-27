@@ -200,7 +200,7 @@ export default {
       const id = webDevice(env);
       return deviceAllowed(env, id) && env.TALK ? talkRoom(env, id).fetch(request) : new Response("Forbidden\n", { status: 403 });
     }
-    if (url.pathname === "/storytest") return handleStoryTest(request, env, url);
+    if (url.pathname === "/storytest" || url.pathname === "/web/storytest") return handleStoryTest(request, env, url);
     if (url.pathname === "/web" || url.pathname.startsWith("/web/")) return handleWeb(request, env, url);
     if (request.method !== "POST" || url.pathname !== "/chat") {
       return new Response("Not found\n", { status: 404 });
